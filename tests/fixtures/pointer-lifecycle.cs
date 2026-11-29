@@ -31,6 +31,7 @@ namespace DshTakeover {
       ReleaseDropsStaleWriterHeading();      cases++;
       SpawnAfterMergeStaysGone();            cases++;
       RepeatReleaseAfterMergeStaysGone();    cases++;
+      ReleaseFirstRebuildsVisible();         cases++;
       return "POINTER_LIFECYCLE_OK " + cases;
     }
 
@@ -157,16 +158,54 @@ namespace DshTakeover {
       if (calls[0] != 2) throw new Exception("spawn and release sample once each, calls=" + calls[0]);
     }
 
-    // 8: releasing a pointer that was never spawned must not create one.
+    // 8: a release row for an unknown pointer without any saved target cannot be
+    // placed anywhere, so it is ignored instead of inventing a position.
     static void ReleaseUnknownIgnored() {
       var resolver = new PointerAnchorResolver();
       var calls = new int[1];
       var evidence = new List<string>();
-      var res = Resolve(resolver, new List<MultiPointerAnimator.PointerTarget> { T("ghost", 50, 50, 2, "release", null, true) },
+      var res = Resolve(resolver, new List<MultiPointerAnimator.PointerTarget> { T("ghost", 0, 0, 2, "release", null, false) },
           Succeed(calls, new[] { 1, 2 }), delegate (string key) { return false; }, evidence);
-      if (res.Count != 0) throw new Exception("unknown release must be ignored");
+      if (res.Count != 0) throw new Exception("unknown release without a target must be ignored");
       if (calls[0] != 0) throw new Exception("unknown release must not sample");
       if (evidence.Count == 0) throw new Exception("unknown release must leave evidence");
+    }
+
+    // 8b: a short real action can end before the first poll, so the only row is
+    // already a release that still carries the writer's last real target while
+    // its opacity is 0. The resolver must rebuild a *visible* departure from the
+    // fresh cursor, then the merge row that fades back to that cursor.
+    static void ReleaseFirstRebuildsVisible() {
+      var resolver = new PointerAnchorResolver();
+      var calls = new int[1];
+      var evidence = new List<string>();
+      var row = T("short", 120, 80, 7, "release", null, true);
+      row.MotionMs = 1200.0;
+      row.Opacity = 0f;
+      Func<string, bool> live = delegate (string key) { return false; };
+      var res = Resolve(resolver, new List<MultiPointerAnimator.PointerTarget> { row },
+          Succeed(calls, new[] { 50, 60 }), live, evidence);
+      if (res.Count != 2) throw new Exception("a short release-first action must rebuild a departure and a merge, got " + res.Count);
+      if (calls[0] != 1) throw new Exception("release-first must take exactly one fresh cursor sample, calls=" + calls[0]);
+      var dispatch = res[0];
+      if (!dispatch.HasPoint || !dispatch.HasFrom) throw new Exception("the rebuilt departure must travel from the cursor to the saved target");
+      if (dispatch.FromPoint.x != 50 || dispatch.FromPoint.y != 60) throw new Exception("the rebuilt departure must start at the fresh cursor");
+      if (dispatch.Point.x != 120 || dispatch.Point.y != 80) throw new Exception("the rebuilt departure must keep the writer's last real target");
+      if (dispatch.CursorAnchor != null) throw new Exception("the rebuilt departure is a real travel, not a second release marker");
+      if (dispatch.RemoveWhenHidden) throw new Exception("the rebuilt departure must stay visible until its own merge");
+      if (dispatch.MotionMs != 1200.0) throw new Exception("the rebuilt departure must keep the writer's motion duration");
+      if (dispatch.Opacity < 0.999f) throw new Exception("the rebuilt departure must be visible even though the writer saved opacity 0, opacity=" + dispatch.Opacity);
+      var merge = res[1];
+      if (merge.CursorAnchor != "release") throw new Exception("the second row must be the merge marker");
+      if (merge.Point.x != 50 || merge.Point.y != 60) throw new Exception("the merge must aim at the fresh cursor");
+      if (merge.HasFrom) throw new Exception("the merge must start from the rendered departure, not the cursor");
+      if (!merge.RemoveWhenHidden) throw new Exception("the merge must hide once it settles");
+      if (merge.Opacity != 0f) throw new Exception("the merge marker must stay hidden after the fade");
+      if (!float.IsNaN(merge.HeadingDeg) || !merge.HeadingRestore) throw new Exception("the merge must restore the canonical heading");
+      var again = Resolve(resolver, new List<MultiPointerAnimator.PointerTarget> { row },
+          Succeed(calls, new[] { 50, 60 }), live, evidence);
+      if (again.Count != 0) throw new Exception("a repeated release-first row after the merge must stay gone");
+      if (calls[0] != 1) throw new Exception("the repeated row must not resample, calls=" + calls[0]);
     }
 
     // 9: repeating the same release seq never takes a second sample.
@@ -246,20 +285,43 @@ namespace DshTakeover {
       if (res.Count != 2) throw new Exception("both pointers must resolve");
     }
 
-    // 15: release tween + fade expire the motion without any writer sweep.
+    // 15: a real release row travels to the cursor sampled once its own segment
+    // finished, fades out, stays as a tombstone while its row is still written,
+    // and only the genuinely empty state read removes it.
     static void ReleaseFadesAndExpires() {
       var animator = new MultiPointerAnimator();
-      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { T("a", 0, 0, 1, null, null, true) }, 0.0);
-      var release = T("a", 100, 100, 2, null, null, true);
-      release.RemoveWhenHidden = true; release.Opacity = 0f; release.MotionMs = 200.0;
+      int[] samples = new int[1];
+      animator.Cursor = delegate (out Native.Point p) { samples[0]++; p = Pt(60, 80); return true; };
+      var spawn = T("a", 0, 0, 1, "spawn", null, true);
+      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { spawn }, 0.0);
+      var release = T("a", 0, 0, 2, "release", null, true);
+      release.RemoveWhenHidden = true; release.Opacity = 0f;
       animator.Sync(new List<MultiPointerAnimator.PointerTarget> { release }, 20.0);
       if (animator.Count != 1) throw new Exception("release must exist while fading");
-      animator.Advance(400.0);
-      if (animator.Count != 0) throw new Exception("release must expire after tween and fade");
+      if (!animator.AnyVisible) throw new Exception("a pending release row is visible");
+      double x, y;
+      animator.Advance(140.0);
+      if (samples[0] != 1) throw new Exception("the merge samples the cursor exactly once, got " + samples[0]);
+      animator.Advance(240.0);
+      if (!animator.TryGet(release.Key, out x, out y)) throw new Exception("the merge must be drawn");
+      Near(x, 30.0, "the merge runs from the rendered point toward the fresh cursor");
+      Near(y, 40.0, "the merge runs from the rendered point toward the fresh cursor");
+      float opacity;
+      if (!animator.TryGetOpacity(release.Key, out opacity)) throw new Exception("opacity must be readable");
+      if (opacity <= 0.001f || opacity >= 0.999f) throw new Exception("the merge must be halfway visible, got " + opacity);
+      animator.Advance(340.0);
+      if (!animator.TryGet(release.Key, out x, out y)) throw new Exception("the merge must land");
+      Near(x, 60.0, "the merge lands on the fresh cursor");
+      Near(y, 80.0, "the merge lands on the fresh cursor");
+      animator.Advance(360.0);
+      if (animator.Count != 1) throw new Exception("a settled row stays as a tombstone until its row really goes, got " + animator.Count);
+      if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("a settled pointer is neither visible nor animating");
+      animator.Sync(new List<MultiPointerAnimator.PointerTarget>(), 360.0);
+      if (animator.Count != 0) throw new Exception("the empty state read removes the tombstone");
     }
 
-    // 17: the return trip aims the tip at the real cursor sampled at release,
-    // derived by the animator from the point it is currently rendering.
+    // 17: the return trip aims the tip at the cursor sampled after the release
+    // segment finished, never at the sample the resolver took at release time.
     static void ReleaseAimsAtSampledCursor() {
       var animator = new MultiPointerAnimator();
       var spawn = T("a", 0, 0, 1, "spawn", null, true);
@@ -271,15 +333,35 @@ namespace DshTakeover {
       var resolver = new PointerAnchorResolver();
       var live = new List<MultiPointerAnimator.PointerTarget> { spawn };
       var release = T("a", 0, 0, 2, "release", null, true);
-      release.HeadingDeg = 90f; release.HeadingRestore = false;
+      release.HeadingRestore = false;
       var res = Resolve(resolver, new List<MultiPointerAnimator.PointerTarget> { release }, Succeed(calls, point), Live(live), null);
       if (res.Count != 1) throw new Exception("release must resolve");
-      animator.Sync(res, 0.0);
-      animator.Advance(400.0);
+      if (calls[0] != 1) throw new Exception("the resolver samples the cursor once at release");
+      int[] fresh = new int[1];
+      animator.Cursor = delegate (out Native.Point p) { fresh[0]++; p = Pt(0, 100); return true; };
+      animator.Sync(res, 20.0);
+      animator.Advance(220.0);
+      if (fresh[0] != 1) throw new Exception("the merge samples its own cursor once, got " + fresh[0]);
+      animator.Advance(320.0);
+      double x, y;
+      if (!animator.TryGet(release.Key, out x, out y)) throw new Exception("the merge must be drawn");
+      Near(x, 0.0, "the merge follows the fresh cursor, not the resolver sample");
+      Near(y, 50.0, "the merge follows the fresh cursor, not the resolver sample");
       float heading;
-      if (!animator.TryGetHeading("a\u001f1", out heading)) throw new Exception("release heading must be available");
-      // Rendered (0,0) -> sampled cursor (100,0) is straight right: 0 - (-135) = 135.
-      Near(heading, 135.0, "release must aim the tip at the sampled cursor");
+      if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must be available");
+      if (heading <= 0.5f || heading >= 224.5f) throw new Exception("the tip must tween toward the fresh cursor while merging, got " + heading);
+      animator.Advance(420.0);
+      if (!animator.TryGet(release.Key, out x, out y)) throw new Exception("the merge must land");
+      Near(x, 0.0, "the merge lands on the fresh cursor");
+      Near(y, 100.0, "the merge lands on the fresh cursor");
+      if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must survive landing");
+      Near(heading, 225.0, "the landed tip points at the fresh cursor");
+      animator.Advance(540.0);
+      if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must be readable after the tail");
+      Near(heading, 0.0, "the merged pointer returns to the canonical tip");
+      if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("the merged pointer is hidden once the tail ends");
+      if (animator.Count != 1) throw new Exception("the merged row stays as a tombstone while its row exists");
+      if (calls[0] != 1 || fresh[0] != 1) throw new Exception("each side samples the cursor exactly once");
     }
 
     // 18: a stale writer heading never survives a release; the resolver clears it
@@ -298,16 +380,37 @@ namespace DshTakeover {
       if (!res[0].HeadingRestore) throw new Exception("release must restore the canonical tip");
     }
 
-    // 16: expiry removes only the released marker, never the other agents.
+    // 16: expiring the released marker never disturbs another agent's pointer.
     static void ReleaseExpiryKeepsOtherPointers() {
       var animator = new MultiPointerAnimator();
-      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { T("a", 0, 0, 1, null, null, true), T("b", 50, 50, 1, null, null, true) }, 0.0);
-      var release = T("a", 100, 100, 2, null, null, true);
-      release.RemoveWhenHidden = true; release.Opacity = 0f; release.MotionMs = 200.0;
-      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { release, T("b", 50, 50, 1, null, null, true) }, 20.0);
-      animator.Advance(400.0);
-      if (animator.Count != 1) throw new Exception("expiry must remove only the released pointer");
-      if (!animator.ContainsKey("b\u001f1")) throw new Exception("other pointer must survive expiry");
+      int[] samples = new int[1];
+      animator.Cursor = delegate (out Native.Point p) { samples[0]++; p = Pt(10, 20); return true; };
+      var a = T("a", 10, 20, 1, "spawn", null, true);
+      var b = T("b", 50, 50, 1, "spawn", null, true);
+      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { a, b }, 0.0);
+      var release = T("a", 10, 20, 2, "release", null, true);
+      release.RemoveWhenHidden = true; release.Opacity = 0f;
+      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { release, b }, 20.0);
+      if (animator.Count != 2) throw new Exception("both pointers exist during the merge");
+      animator.Advance(140.0);
+      if (samples[0] != 1) throw new Exception("the merge samples the cursor once");
+      animator.Advance(240.0);
+      animator.Advance(350.0);
+      double x, y;
+      if (!animator.TryGet(b.Key, out x, out y)) throw new Exception("the other pointer must survive the merge");
+      Near(x, 50.0, "the other pointer keeps its position");
+      Near(y, 50.0, "the other pointer keeps its position");
+      float bob;
+      if (!animator.TryGetOpacity(b.Key, out bob)) throw new Exception("the other pointer keeps an opacity");
+      Near(bob, 1.0, "the other pointer stays fully visible");
+      animator.Advance(360.0);
+      if (!animator.Describe(release.Key).Contains("settled=1")) throw new Exception("the released marker settles, got " + animator.Describe(release.Key));
+      if (animator.Count != 2) throw new Exception("a settled marker stays until its row really goes, got " + animator.Count);
+      if (!animator.ContainsKey(b.Key)) throw new Exception("the other pointer is still there");
+      animator.Sync(new List<MultiPointerAnimator.PointerTarget> { b }, 360.0);
+      if (animator.Count != 1) throw new Exception("only the released marker expires");
+      if (!animator.ContainsKey(b.Key)) throw new Exception("the other pointer must survive expiry");
+      if (animator.ContainsKey(release.Key)) throw new Exception("the released marker must be gone");
     }
 
     // 19: after the pointer was merged back and the animator dropped it, a stale

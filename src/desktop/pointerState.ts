@@ -98,6 +98,9 @@ export interface PointerEntry {
 }
 
 export interface PointerStateDocument {
+  /** Hard-clear generation: bumped by every clear() so the native renderer can tell an
+   * explicit reset from a natural sweep that must not cut a live motion. */
+  revision: number
   pointers: PointerEntry[]
 }
 
@@ -114,6 +117,9 @@ export interface PointerStoreOptions {
   defaultMotionMs?: number
   /** Fade-out duration on release, ms. */
   releaseMs?: number
+  /** Extra ms a released row stays in the file after its own fade, so the native renderer
+   * can finish the deferred merge before the sweep removes the row (default 0 = legacy). */
+  releaseSettleMs?: number
   /** Opacity written at spawn (1 = visible immediately; 0 = seed invisible then reveal on first target). */
   spawnOpacity?: number
   /** Current mode epoch; events carrying an older epoch are expired and dropped. */
@@ -206,6 +212,7 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
   const palette = options.palette && options.palette.length > 0 ? options.palette : DEFAULT_PALETTE
   const defaultMotionMs = options.defaultMotionMs ?? 200
   const releaseMs = options.releaseMs ?? 200
+  const releaseSettleMs = options.releaseSettleMs ?? 0
   const spawnOpacity = options.spawnOpacity ?? 1
   const epochOf = options.epochOf ?? defaultEpochOf
   const defaultLabel = options.defaultLabel ?? ((_actor: ActionActor, ordinal: number) => 'Agent ' + ordinal)
@@ -215,7 +222,13 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
   // The native renderer must never see the same (id, epoch) appear again after its row was
   // deleted: that would look like a new pointer resurrecting an old one.
   const retiredKeys = new Set<string>()
+  // Highest lifetime ever accepted for an agent id, kept for the life of this store instance.
+  // Unlike retiredKeys it is never evicted: once a pointer and its native ghost are gone, a
+  // never-seen older lifetime must not arrive first and replace the newer one.
+  const lifetimeFloorById = new Map<string, number>()
   let nextOrdinal = 1
+  // Hard-clear generation written on every payload; natural sweep never bumps it.
+  let revision = 0
 
   function retire(key: string): void {
     retiredKeys.add(key)
@@ -268,6 +281,11 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
     for (const [, other] of pointers) {
       if (other.id === actor.agentId && other.epoch > epoch) return false
     }
+    // Fence a reused agent id to its highest accepted lifetime even after the row and its native
+    // ghost are gone. Checked before the retire/create below, so a rejected generation writes
+    // nothing and cannot take the newer pointer's place.
+    const floor = lifetimeFloorById.get(actor.agentId)
+    if (typeof floor === 'number' && Number.isFinite(epoch) && epoch < floor) return false
     // A reused agent id with a new lifetime must never inherit the old pointer's motion:
     // drop older-epoch rows for the same id before the new lifetime appears.
     for (const [otherKey, other] of pointers) {
@@ -298,6 +316,9 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
       releasing: false,
       releaseAt: 0,
     }
+    // Record only after every guard passed and the row really exists: queued/granted events and
+    // rejected generations never raise the fence.
+    if (Number.isFinite(epoch)) lifetimeFloorById.set(actor.agentId, epoch)
     pointers.set(key, live)
     return true
   }
@@ -434,7 +455,7 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
     live.sampleMs = Math.max(now, live.lastSampleMs)
     live.lastSampleMs = live.sampleMs
     live.releasing = true
-    live.releaseAt = live.sampleMs + releaseMs + RELEASE_SWEEP_MARGIN_MS
+    live.releaseAt = live.sampleMs + releaseMs + RELEASE_SWEEP_MARGIN_MS + releaseSettleMs
     return true
   }
 
@@ -452,9 +473,12 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
   }
 
   function clear(): boolean {
-    if (pointers.size === 0) return false
+    // Bump even when the table is empty: the native renderer keys hard clears off the
+    // revision, and an explicit stop must drop its ghosts/tombstones too.
+    revision += 1
+    const had = pointers.size > 0
     pointers.clear()
-    return true
+    return had
   }
 
   function snapshot(): PointerEntry[] {
@@ -464,7 +488,7 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
   }
 
   function payload(): string {
-    const doc: PointerStateDocument = { pointers: snapshot() }
+    const doc: PointerStateDocument = { revision, pointers: snapshot() }
     return JSON.stringify(doc)
   }
 
@@ -620,7 +644,9 @@ export function createPointerStateWriter(options: PointerStateWriterOptions): Po
     },
     clear(): boolean {
       const changed = store.clear()
-      if (changed) flush()
+      // Always flush: an empty-table clear still bumps the hard-clear revision, and the
+      // renderer must see that generation change to drop its ghosts/tombstones.
+      flush()
       return changed
     },
     flush,

@@ -46,6 +46,15 @@ namespace DshTakeover {
       SnapshotEchoKeepsRestoredHeading(); cases++;
       EchoDoesNotCutRestoreTail();       cases++;
       NewTargetTurnsDespiteStaleEcho();  cases++;
+      ReleaseFirstFadeStaysVisible();    cases++;
+      MergeEndAsksForFinalFrame();       cases++;
+      GhostDoesNotReviveOldRows();       cases++;
+      GhostMergedWithoutReleaseStaysRetired(); cases++;
+      PendingLatestReplacesAndClears();      cases++;
+      ExplicitClearHidesImmediately();       cases++;
+      MergeCursorFailureHidesWithoutPoint(); cases++;
+      HardClearRevisionIsReadFromDocument(); cases++;
+      LifetimeWatermarkOutlivesTheGhost(); cases++;
       return "POINTER_ANIMATION_OK " + cases.ToString();
     }
 
@@ -475,20 +484,47 @@ namespace DshTakeover {
     }
 
     // A mid-flight retarget aims the tip along the tween that is actually drawn
-    // (current rendered point -> new target), not along writer->writer.
+    // (current rendered point -> new target), not along writer->writer, and the
+    // running segment keeps its own start, deadline and destination until it lands.
     static void RetargetUsesRenderedHeading() {
       var a = new MultiPointerAnimator();
       Sync1(a, 0.0, Target("t", 0, 0, 0.0, float.NaN, false, 1f));
       a.Advance(0.0);
       Sync1(a, 0.0, Target("t", 100, 0, 200.0, float.NaN, false, 1f));
       a.Advance(100.0);
+      double mx, my;
+      Require(a.TryGet("t", out mx, out my), "the running segment must be drawn");
+      Near(mx, 50.0, 0.5, "the running segment is half way at 100 ms");
+      Near(my, 0.0, 0.5, "the running segment stays on its own line");
       Sync1(a, 100.0, Target("t", 50, 100, 200.0, float.NaN, false, 1f));
-      a.Advance(300.0);
+      a.Advance(150.0);
+      Require(a.TryGet("t", out mx, out my), "the first segment must keep running");
+      Near(mx, 75.0, 0.5, "a retarget must not restart the running segment");
+      Near(my, 0.0, 0.5, "a retarget must not bend the running segment");
       float heading;
       Require(a.TryGetHeading("t", out heading), "retarget heading must be available");
-      // Rendered point (50,0) -> (50,100) is straight down: 90 - (-135) = 225.
-      Near(heading, 225.0, 0.5, "retarget must follow the rendered travel vector");
-      // The writer's previous target (0,0) -> (50,100) would have given ~198.4.
+      // The running segment keeps its own current-heading curve: 0 -> 135 over the same
+      // 200 ms, so a mid-flight retarget must neither snap it to 135 nor re-aim it early.
+      Near(heading, 101.25, 0.5, "the running segment keeps its own current heading curve until it lands");
+      a.Advance(200.0);
+      Require(a.TryGet("t", out mx, out my), "the first segment must land before the next one starts");
+      Near(mx, 100.0, 0.5, "the first segment lands on its own target");
+      Near(my, 0.0, 0.5, "the first segment lands on its own line");
+      a.Advance(300.0);
+      Require(a.TryGet("t", out mx, out my), "the pending segment must be drawn");
+      Near(mx, 75.0, 0.5, "the pending segment starts from the rendered landing point");
+      Near(my, 50.0, 0.5, "the pending segment follows its own vector");
+      Require(a.TryGetHeading("t", out heading), "pending heading must be available");
+      // The heading still tweens toward the rendered travel vector here.
+      Require(heading > 135.5f && heading < 251.0f, "the pending segment must turn toward its own travel vector, got " + heading);
+      a.Advance(400.0);
+      Require(a.TryGet("t", out mx, out my), "the pending segment must land");
+      Near(mx, 50.0, 0.5, "the pending segment lands on the latest target");
+      Near(my, 100.0, 0.5, "the pending segment lands on the latest target");
+      Require(a.TryGetHeading("t", out heading), "landed heading must be available");
+      // Rendered travel (100,0) -> (50,100): atan2(100,-50)=116.565, +135 = 251.565.
+      Near(heading, 251.565, 0.5, "the landed pointer aims along its rendered travel vector");
+      // The writer's stale vector (0,0) -> (50,100) would have given ~198.43.
       Require(Math.Abs(heading - 198.43) > 5.0, "retarget must not reuse the writer's stale vector");
     }
 
@@ -700,6 +736,356 @@ namespace DshTakeover {
       // Rendered point (100,0) -> (100,100) is straight down: 90 - (-135) = 225.
       Near(heading, 225.0, 0.5, "a new target must turn along its own travel vector");
       Require(Math.Abs(heading - 45.0) > 5.0, "a new target must not reuse the stale echo");
+    }
+
+    // A short real action can end before the first poll, so the only row the
+    // writer ever saved is its release: the last real target with opacity 0.
+    // The resolver rebuilds a departure from the fresh cursor; the animator must
+    // draw that departure (not an invisible copy of opacity 0), reach the saved
+    // target, and only then merge to a new cursor sample over a visible fade.
+    static void ReleaseFirstFadeStaysVisible() {
+      var resolver = new PointerAnchorResolver();
+      int[] resolverSamples = new int[1];
+      CursorSampler resolverSampler = delegate (out Native.Point p) { resolverSamples[0]++; p = Pt(900, 500); return true; };
+      var row = Target("short", 120, 80, 1200.0, float.NaN, true, 0f);
+      row.Id = "short"; row.Lifetime = "1"; row.Key = "short\u001f1";
+      row.HasPoint = true; row.CursorAnchor = "release"; row.RemoveWhenHidden = true;
+      row.Seq = 7; row.SampleMs = 1030.0;
+      var resolved = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { row }, resolverSampler,
+          delegate (string key) { return false; }, null);
+      Require(resolved.Count == 2, "release-first must rebuild a departure and a merge row");
+      var a = new MultiPointerAnimator();
+      int[] cursorSamples = new int[1];
+      // The merge must reach a point sampled only after its own segment ends, not
+      // the departure sample the resolver already used.
+      a.Cursor = delegate (out Native.Point p) { cursorSamples[0]++; p = Pt(420, 350); return true; };
+      a.Sync(resolved, 0.0);
+      a.Advance(600.0);
+      double mx, my;
+      Require(a.TryGet("short\u001f1", out mx, out my), "the rebuilt departure must be drawn");
+      Near(mx, 510.0, 0.5, "release-first departure x at the midpoint");
+      Near(my, 290.0, 0.5, "release-first departure y at the midpoint");
+      float early;
+      Require(a.TryGetOpacity("short\u001f1", out early), "release-first departure opacity must be readable");
+      Require(early > 0.001f, "a rebuilt departure must stay visible although the writer saved opacity 0, got " + early);
+      Near(early, 1.0, 0.01, "the rebuilt departure travels fully visible");
+      Require(cursorSamples[0] == 0, "the merge must not sample the cursor before the departure segment finishes");
+      a.Advance(1200.0);
+      Require(a.TryGet("short\u001f1", out mx, out my), "the departure must land on its saved target");
+      Near(mx, 120.0, 0.5, "release-first departure lands on the saved x");
+      Near(my, 80.0, 0.5, "release-first departure lands on the saved y");
+      Require(cursorSamples[0] == 1, "the merge samples the real cursor once its own segment has finished");
+      a.Advance(1800.0);
+      Require(a.TryGet("short\u001f1", out mx, out my), "the merge must be drawn");
+      Near(mx, 270.0, 0.5, "merge x halfway to the fresh cursor sample");
+      Near(my, 215.0, 0.5, "merge y halfway to the fresh cursor sample");
+      float fading;
+      Require(a.TryGetOpacity("short\u001f1", out fading), "merge opacity must be readable");
+      Require(fading > 0.001f && fading < 0.999f, "the merge must fade through visible intermediate opacity, got " + fading);
+      Near(fading, 0.5, 0.05, "the merge fades linearly over its own 1200 ms");
+      a.Advance(2400.0);
+      Require(a.TryGet("short\u001f1", out mx, out my), "the merge must land on the fresh cursor");
+      Near(mx, 420.0, 0.5, "the merge lands on the cursor sampled after the departure, not the resolver sample");
+      Near(my, 350.0, 0.5, "the merge lands on the cursor sampled after the departure");
+      float merged;
+      Require(a.TryGetOpacity("short\u001f1", out merged), "merged opacity must be readable");
+      Require(merged <= 0.001f, "the merge arrives hidden, got " + merged);
+    }
+
+    // The step that finishes the fade must still ask the frame to present the
+    // final hidden state, and the released row stays as a tombstone (Count 1)
+    // while it is absent from every visible set. Otherwise the layer can keep
+    // the last half-faded frame on screen.
+    static void MergeEndAsksForFinalFrame() {
+      var a = new MultiPointerAnimator();
+      a.Cursor = delegate (out Native.Point p) { p = Pt(0, 0); return true; };
+      Sync1(a, 0.0, Target("m", 0, 0, 0.0, 0f, false, 1f));
+      var release = Target("m", 0, 0, 1200.0, 0f, false, 0f);
+      release.HasPoint = true; release.CursorAnchor = "release"; release.RemoveWhenHidden = true;
+      release.Seq = 2; release.SampleMs = 1200.0;
+      Sync1(a, 0.0, release);
+      a.Advance(0.0);
+      Require(a.Count == 1, "the release row must stay as one tombstone");
+      Require(a.AnyVisible, "the merge must be visible right after it starts");
+      Require(a.AnyAnimating, "the merge must be animating right after it starts");
+      bool signalled = a.Advance(1200.0);
+      Require(signalled, "the step that finishes the fade must still ask the frame for one final present");
+      Require(!a.AnyAnimating, "a finished merge must not report animation");
+      Require(!a.AnyVisible, "a finished merge must not stay visible");
+      Require(a.Count == 1, "the finished merge keeps its tombstone until the writer drops the row");
+      Require(!a.Advance(1216.0), "a settled tombstone has nothing new to present");
+      Require(!a.AnyVisible && !a.AnyAnimating, "a settled tombstone is invisible on the next tick too");
+      a.Sync(new List<MultiPointerAnimator.PointerTarget>(), 1216.0);
+      Require(a.Count == 0, "the settled tombstone disappears once the writer drops its row");
+    }
+
+    // After an unread release-first action has merged and its ghost is gone, a
+    // stale spawn or an old release version of the same key must not resurrect
+    // it. A new lifetime gets its own key and may appear independently.
+    static void GhostDoesNotReviveOldRows() {
+      var resolver = new PointerAnchorResolver();
+      var row = Target("short", 120, 80, 1200.0, float.NaN, true, 0f);
+      row.Id = "short"; row.Lifetime = "1"; row.Key = "short\u001f1";
+      row.HasPoint = true; row.CursorAnchor = "release"; row.RemoveWhenHidden = true;
+      row.Seq = 7; row.SampleMs = 1030.0;
+      var resolved = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { row },
+          delegate (out Native.Point p) { p = Pt(900, 500); return true; },
+          delegate (string key) { return false; }, null);
+      var a = new MultiPointerAnimator();
+      a.Cursor = delegate (out Native.Point p) { p = Pt(900, 500); return true; };
+      a.Sync(resolved, 0.0);
+      a.Advance(1200.0);
+      a.Advance(1800.0);
+      a.Advance(2400.0);
+      a.Sync(new List<MultiPointerAnimator.PointerTarget>(), 2400.0);
+      a.Advance(2416.0);
+      Require(a.Count == 0, "the ghost must be gone after it settles with no row");
+      Func<string, bool> live = delegate (string key) { return a.ContainsKey(key); };
+      var staleSpawn = Target("short", 120, 80, 1200.0, float.NaN, true, 1f);
+      staleSpawn.Id = "short"; staleSpawn.Lifetime = "1"; staleSpawn.Key = "short\u001f1";
+      staleSpawn.HasPoint = true; staleSpawn.HasFrom = true; staleSpawn.FromPoint = Pt(10, 10);
+      staleSpawn.CursorAnchor = "spawn"; staleSpawn.Seq = 3;
+      var revived = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { staleSpawn },
+          delegate (out Native.Point p) { p = Pt(900, 500); return true; }, live, null);
+      Require(revived.Count == 0, "a stale spawn row must not revive a merged pointer");
+      var staleRelease = Target("short", 120, 80, 1200.0, float.NaN, true, 0f);
+      staleRelease.Id = "short"; staleRelease.Lifetime = "1"; staleRelease.Key = "short\u001f1";
+      staleRelease.HasPoint = true; staleRelease.CursorAnchor = "release"; staleRelease.RemoveWhenHidden = true;
+      staleRelease.Seq = 7;
+      var repeated = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { staleRelease },
+          delegate (out Native.Point p) { p = Pt(900, 500); return true; }, live, null);
+      Require(repeated.Count == 0, "a repeated release row after the merge must not revive a ghost");
+      var newerLife = Target("short", 70, 60, 1200.0, float.NaN, true, 1f);
+      newerLife.Id = "short"; newerLife.Lifetime = "2"; newerLife.Key = "short\u001f2";
+      newerLife.HasPoint = true; newerLife.CursorAnchor = "spawn"; newerLife.Seq = 1;
+      var nextLife = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { newerLife },
+          delegate (out Native.Point p) { p = Pt(900, 500); return true; }, live, null);
+      Require(nextLife.Count == 1, "a new lifetime gets its own key and may appear");
+      Require(nextLife[0].Key == "short\u001f2", "the new lifetime must keep its own key");
+      a.Sync(nextLife, 2416.0);
+      Require(!a.ContainsKey("short\u001f1"), "the old key must stay retired");
+      Require(a.ContainsKey("short\u001f2"), "the new lifetime is drawn independently");
+    }
+
+    // A writer poll can miss a release row entirely: the row simply disappears
+    // from the state file. The animator turns it into a ghost, merges it, settles
+    // and forgets it, so neither the resolver nor the animator ever saw a release
+    // row. A late spawn of that same key must still not become visible again, and
+    // the next lifetime of the same agent must appear normally.
+    static void GhostMergedWithoutReleaseStaysRetired() {
+      var resolver = new PointerAnchorResolver();
+      int[] samples = new int[1];
+      CursorSampler sampler = delegate (out Native.Point p) { samples[0]++; p = Pt(900, 500); return true; };
+      var spawn = Target("g", 120, 80, 1200.0, float.NaN, false, 1f);
+      spawn.Id = "g"; spawn.Lifetime = "1"; spawn.Key = "g\u001f1";
+      spawn.HasPoint = true; spawn.HasFrom = true; spawn.FromPoint = Pt(900, 500);
+      spawn.CursorAnchor = "spawn"; spawn.Seq = 5; spawn.SampleMs = 500.0;
+      var resolved = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { spawn }, sampler,
+          delegate (string key) { return false; }, null);
+      Require(resolved.Count == 1, "the spawn row must seed one pointer");
+      var a = new MultiPointerAnimator();
+      int[] cursorSamples = new int[1];
+      a.Cursor = delegate (out Native.Point p) { cursorSamples[0]++; p = Pt(300, 600); return true; };
+      a.Sync(resolved, 0.0);
+      a.Advance(600.0);
+      double x, y;
+      Require(a.TryGet("g\u001f1", out x, out y), "the pointer travels before the row disappears");
+      Near(x, 510.0, 0.5, "travel x at the midpoint");
+      Near(y, 290.0, 0.5, "travel y at the midpoint");
+      a.Sync(new List<MultiPointerAnimator.PointerTarget>(), 600.0);
+      a.Advance(1200.0);
+      Require(cursorSamples[0] == 1, "the ghost merge samples the cursor only after its own segment finished");
+      a.Advance(2400.0);
+      a.Advance(2416.0);
+      Require(a.Count == 0, "a ghost that settled without its row must be gone");
+      Func<string, bool> live = delegate (string key) { return a.ContainsKey(key); };
+      var late = Target("g", 120, 80, 1200.0, float.NaN, false, 1f);
+      late.Id = "g"; late.Lifetime = "1"; late.Key = "g\u001f1";
+      late.HasPoint = true; late.HasFrom = true; late.FromPoint = Pt(10, 10);
+      late.CursorAnchor = "spawn"; late.Seq = 5; late.SampleMs = 400.0;
+      var lateRows = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { late }, sampler, live, null);
+      a.Sync(lateRows, 2416.0);
+      Require(samples[0] == 1, "a repeated spawn must not resample the cursor");
+      Require(!a.AnyVisible, "a late spawn of a naturally ghosted key must not become visible again");
+      Require(!a.AnyAnimating, "a late spawn of a naturally ghosted key must not animate again");
+      var older = Target("g", 120, 80, 1200.0, float.NaN, false, 1f);
+      older.Id = "g"; older.Lifetime = "1"; older.Key = "g\u001f1";
+      older.HasPoint = true; older.HasFrom = true; older.FromPoint = Pt(11, 11);
+      older.CursorAnchor = "spawn"; older.Seq = 4; older.SampleMs = 300.0;
+      var olderRows = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { older }, sampler, live, null);
+      a.Sync(olderRows, 2416.0);
+      Require(samples[0] == 1, "an older spawn sequence must not resample either");
+      Require(!a.AnyVisible, "an older spawn sequence must not revive the ghost");
+      var next = Target("g", 70, 60, 1200.0, float.NaN, false, 1f);
+      next.Id = "g"; next.Lifetime = "2"; next.Key = "g\u001f2";
+      next.HasPoint = true; next.CursorAnchor = "spawn"; next.Seq = 1;
+      var nextRows = resolver.Resolve(new List<MultiPointerAnimator.PointerTarget> { next }, sampler, live, null);
+      Require(nextRows.Count == 1, "the next lifetime of the same agent may still appear");
+      a.Sync(nextRows, 2416.0);
+      Require(a.ContainsKey("g\u001f2"), "the new lifetime is drawn");
+      Require(a.AnyVisible, "the new lifetime is visible");
+      float oldOpacity;
+      if (a.TryGetOpacity("g\u001f1", out oldOpacity)) {
+        Require(oldOpacity <= 0.001f, "the retired lifetime stays invisible beside the new one, got " + oldOpacity);
+      }
+    }
+
+    // Several targets can arrive inside one running segment. Only the newest is
+    // kept as the single pending hop; a later sample that comes back to the point
+    // already being approached drops the stale hop, and the running segment keeps
+    // its own start, deadline and destination throughout.
+    static void PendingLatestReplacesAndClears() {
+      var a = new MultiPointerAnimator();
+      Sync1(a, 0.0, Target("p", 0, 0, 0.0, float.NaN, false, 1f));
+      a.Advance(0.0);
+      Sync1(a, 0.0, Target("p", 100, 0, 200.0, float.NaN, false, 1f));
+      a.Advance(100.0);
+      Sync1(a, 100.0, Target("p", 50, 100, 200.0, float.NaN, false, 1f));
+      Require(a.Describe("p").Contains("pend=50,100"), "the first retarget becomes the single pending hop, got " + a.Describe("p"));
+      Sync1(a, 110.0, Target("p", 30, 120, 200.0, float.NaN, false, 1f));
+      Require(a.Describe("p").Contains("pend=30,120"), "a newer target replaces the pending hop, got " + a.Describe("p"));
+      Require(!a.Describe("p").Contains("pend=50,100"), "the older pending hop must be gone, got " + a.Describe("p"));
+      double x, y;
+      Require(a.TryGet("p", out x, out y), "the running segment must be drawn");
+      Near(x, 55.0, 0.6, "the running segment keeps its own deadline");
+      Near(y, 0.0, 0.6, "the running segment keeps its own line");
+      Sync1(a, 120.0, Target("p", 100, 0, 200.0, float.NaN, false, 1f));
+      Require(a.Describe("p").Contains("pend=null"), "a latest target back at the current destination clears the hop, got " + a.Describe("p"));
+      a.Advance(200.0);
+      Require(a.TryGet("p", out x, out y), "the first segment must land");
+      Near(x, 100.0, 0.5, "the first segment lands on its own target");
+      Near(y, 0.0, 0.5, "the first segment lands on its own line");
+      a.Advance(300.0);
+      Require(a.TryGet("p", out x, out y), "a cleared hop must not replay");
+      Near(x, 100.0, 0.5, "a cleared hop must stay landed");
+      Near(y, 0.0, 0.5, "a cleared hop must stay landed");
+      Require(!a.AnyAnimating, "a cleared hop must not keep animating");
+    }
+
+    // An explicit clear (mode off, emergency stop, hard-clear revision) drops the
+    // drawn pointers immediately: no fade, no merge and no ghost survives it.
+    static void ExplicitClearHidesImmediately() {
+      var a = new MultiPointerAnimator();
+      // A first target without HasFrom snaps (compat rule), so seed the drawn point
+      // first and then start a real 200 ms segment towards (100,100).
+      Sync1(a, 0.0, Target("s", 0, 0, 0.0, float.NaN, false, 1f));
+      Sync1(a, 0.0, Target("s", 100, 100, 200.0, float.NaN, true, 1f));
+      a.Advance(100.0);
+      Require(a.AnyVisible && a.AnyAnimating, "the pointer is live before the clear");
+      Require(a.Count == 1, "the pointer exists before the clear");
+      double mx, my;
+      Require(a.TryGet("s", out mx, out my), "the moving pointer must be drawn before the clear");
+      Near(mx, 50.0, 0.5, "the seeded segment is half way before the clear");
+      Near(my, 50.0, 0.5, "the seeded segment is half way before the clear");
+      a.Clear();
+      Require(a.Count == 0, "an explicit clear drops the pointer immediately");
+      Require(!a.AnyVisible, "an explicit clear leaves nothing visible");
+      Require(!a.AnyAnimating, "an explicit clear leaves nothing animating");
+      Require(!a.ContainsKey("s"), "an explicit clear keeps no tombstone");
+      a.Advance(120.0);
+      Require(a.Count == 0, "no pointer comes back after an explicit clear");
+    }
+
+    // The merge fails closed when the cursor cannot be sampled: it hides at once
+    // and never falls back to a stale point or an unbounded retry.
+    static void MergeCursorFailureHidesWithoutPoint() {
+      var a = new MultiPointerAnimator();
+      var reports = new List<string>();
+      a.Report = delegate (string message) { reports.Add(message); };
+      a.Cursor = delegate (out Native.Point p) { p = Pt(0, 0); return false; };
+      Sync1(a, 0.0, Target("f", 30, 40, 200.0, float.NaN, true, 1f));
+      a.Advance(0.0);
+      var release = Target("f", 30, 40, 200.0, float.NaN, true, 0f);
+      release.CursorAnchor = "release"; release.RemoveWhenHidden = true;
+      Sync1(a, 10.0, release);
+      double x, y;
+      a.Advance(20.0);
+      // Fail closed means: no invented point, no long fade, no revival. The row is
+      // retired at once rather than kept as a ghost, because there is no honest
+      // destination to travel to.
+      Require(!a.TryGet("f", out x, out y), "a failed merge retires the row instead of leaving a stale pointer");
+      Require(!a.AnyVisible, "a failed merge leaves nothing visible");
+      Require(!a.AnyAnimating, "a failed merge leaves nothing animating");
+      Require(reports.Count == 1 && reports[0].Contains("cursor sample failed"), "a failed merge reports once, got " + reports.Count);
+      Sync1(a, 30.0, Target("f", 200, 200, 1200.0, float.NaN, true, 1f));
+      Require(!a.AnyVisible, "a late row for a retired key must not revive the pointer");
+      Require(!a.ContainsKey("f"), "a retired key stays out of the animator");
+      Require(reports.Count == 1, "a retired key never samples again, got " + reports.Count);
+    }
+
+    // The state document's top-level revision is the hard-clear generation: it is
+    // parsed strictly, and unreadable or absent values read -1 so the frame falls
+    // back to its own initial state.
+    static void HardClearRevisionIsReadFromDocument() {
+      var doc = new Dictionary<string, object>();
+      Require(MultiPointerFrame.RevisionOf(doc) == -1L, "an absent revision reads -1");
+      doc["revision"] = 7L;
+      Require(MultiPointerFrame.RevisionOf(doc) == 7L, "a numeric revision reads through");
+      doc["revision"] = "8";
+      Require(MultiPointerFrame.RevisionOf(doc) == 8L, "a numeric string revision reads through");
+      doc["revision"] = "not-a-number";
+      Require(MultiPointerFrame.RevisionOf(doc) == -1L, "an unreadable revision reads -1");
+      doc["revision"] = null;
+      Require(MultiPointerFrame.RevisionOf(doc) == -1L, "a null revision reads -1");
+    }
+
+    // A per-agent lifetime watermark must outlive the ghost row. A first-seen lower
+    // lifetime never replaces or revives the high-lifetime ghost, a never-seen one stays
+    // invisible after the ghost retired, and a genuinely newer lifetime still appears.
+    static void LifetimeWatermarkOutlivesTheGhost() {
+      var a = new MultiPointerAnimator();
+      int samples = 0;
+      a.Cursor = delegate (out Native.Point p) { samples++; p = new Native.Point(900, 500); return true; };
+      var high = Target("wm3", 100, 0, 1200.0, float.NaN, false, 1f);
+      high.Id = "wm"; high.Lifetime = "3"; high.HasFrom = true; high.FromPoint = Pt(0, 0);
+      high.CursorAnchor = "spawn"; high.Seq = 1; high.SampleMs = 10;
+      Sync1(a, 0.0, high);
+      Require(a.AnyVisible && a.AnyAnimating, "the high lifetime spawn is drawn");
+      Require(a.ContainsKey("wm3"), "the high lifetime row exists");
+      a.Advance(600.0);
+      double x, y;
+      Require(a.TryGet("wm3", out x, out y), "the high lifetime is still travelling");
+      Near(x, 50.0, 0.5, "the high lifetime departure is a real 1200 ms segment");
+      // The row disappears before it lands (natural empty): that leaves an unfinished ghost.
+      a.Sync(new List<MultiPointerAnimator.PointerTarget>(), 600.0);
+      Require(a.AnyVisible, "an unfinished ghost stays drawn after a natural empty");
+      var low = Target("wm1", 60, 60, 1200.0, float.NaN, false, 1f);
+      low.Id = "wm"; low.Lifetime = "1"; low.HasFrom = true; low.FromPoint = Pt(600, 600);
+      low.CursorAnchor = "spawn"; low.Seq = 1; low.SampleMs = 700;
+      Sync1(a, 700.0, low);
+      Require(!a.ContainsKey("wm1"), "a first-seen lower lifetime must not replace the high ghost");
+      Require(a.Describe("wm1") == "missing", "the lower lifetime has no row at all");
+      Require(a.Count == 1, "only the high ghost is drawn");
+      Require(a.TryGet("wm3", out x, out y), "the high ghost keeps its own motion");
+      Near(x, 58.33, 1.5, "the high ghost keeps travelling on its own segment");
+      Require(a.AnyAnimating, "the high ghost still animates");
+      a.Advance(1200.0);
+      a.Advance(1800.0);
+      Require(a.TryGet("wm3", out x, out y), "the merge keeps the ghost visible while it runs");
+      Near(x, 500.0, 1.0, "the merge toward the sampled cursor is a real 1200 ms segment");
+      Near(y, 250.0, 1.0, "the merge toward the sampled cursor is a real 1200 ms segment");
+      Require(samples == 1, "the merge samples the cursor once, not per tick");
+      a.Advance(2400.0);
+      Require(a.Count == 0, "the settled ghost is removed once its row is gone");
+      Require(!a.ContainsKey("wm3"), "the high lifetime stays retired");
+      Require(!a.AnyVisible && !a.AnyAnimating, "nothing remains visible after the ghost settles");
+      // Generation 2 was never seen and never retired itself: only a per-agent lifetime
+      // watermark can keep it invisible.
+      var late = Target("wm2", 70, 70, 1200.0, float.NaN, false, 1f);
+      late.Id = "wm"; late.Lifetime = "2"; late.HasFrom = true; late.FromPoint = Pt(700, 700);
+      late.CursorAnchor = "spawn"; late.Seq = 1; late.SampleMs = 3000;
+      Sync1(a, 3000.0, late);
+      Require(!a.ContainsKey("wm2"), "a never-seen older lifetime stays invisible after the ghost retired");
+      Require(a.Count == 0, "the late older lifetime creates no row");
+      Require(!a.AnyVisible, "the late older lifetime is not drawn");
+      Require(samples == 1, "rejecting an older lifetime never samples the cursor");
+      var next = Target("wm4", 80, 80, 1200.0, float.NaN, false, 1f);
+      next.Id = "wm"; next.Lifetime = "4"; next.HasFrom = true; next.FromPoint = Pt(900, 500);
+      next.CursorAnchor = "spawn"; next.Seq = 1; next.SampleMs = 3100;
+      Sync1(a, 3100.0, next);
+      Require(a.ContainsKey("wm4"), "a genuinely newer lifetime still appears");
+      Require(a.AnyVisible, "the newer lifetime is drawn");
+      Require(a.Count == 1, "the newer lifetime is the only row");
     }
   }
 }

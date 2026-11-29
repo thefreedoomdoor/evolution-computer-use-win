@@ -400,7 +400,7 @@ test('several real writes before the native poll still leave the spawn anchor in
     // The release row stays long enough (releaseMs + margin) for a 16ms poll to see the anchor.
     assert.equal(writer.sweep(1519), false)
     assert.equal(writer.sweep(1520), true)
-    assert.deepEqual(readState(statePath), { pointers: [] })
+    assert.deepEqual(readState(statePath), { revision: 0, pointers: [] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -508,6 +508,7 @@ test('payload rows carry the documented native schema and no null values', () =>
 
   assert.equal(store.ingest(makeEvent({ to: pt(300, 200), sampleMs: 1000 })), true)
   let doc = JSON.parse(store.payload())
+  assert.equal(typeof doc.revision, 'number', 'the document always carries its hard-clear revision')
   assert.equal(Array.isArray(doc.pointers), true)
   assert.equal(doc.pointers.length, 1)
   let row = doc.pointers[0]
@@ -553,7 +554,7 @@ test('writer writes one atomic snapshot per action and leaves no temp files', (t
   const writer = createPointerStateWriter({ statePath, now: clock.now })
   assert.equal(existsSync(statePath), false)
   writer.flush()
-  assert.deepEqual(readState(statePath), { pointers: [] })
+  assert.deepEqual(readState(statePath), { revision: 0, pointers: [] })
 
   assert.equal(writer.ingest(makeEvent({ to: pt(300, 200), sampleMs: 1000 })), true)
   let doc = readState(statePath)
@@ -623,7 +624,7 @@ test('writer.release merges, then the sweep removes the faded row', (t) => {
   assert.equal(writer.sweep(), false)
   clock.set(1320)
   assert.equal(writer.sweep(), true)
-  assert.deepEqual(readState(statePath), { pointers: [] })
+  assert.deepEqual(readState(statePath), { revision: 0, pointers: [] })
   assert.equal(writer.sweep(), false)
 })
 
@@ -644,8 +645,9 @@ test('writer.clear removes every pointer and is idempotent', (t) => {
   )
   assert.equal(readState(statePath).pointers.length, 2)
   assert.equal(writer.clear(), true)
-  assert.deepEqual(readState(statePath), { pointers: [] })
+  assert.deepEqual(readState(statePath), { revision: 1, pointers: [] })
   assert.equal(writer.clear(), false)
+  assert.deepEqual(readState(statePath), { revision: 2, pointers: [] }, 'an empty clear still bumps the revision and writes it')
 })
 
 test('writer does not spawn or write for a terminal event without coordinates', (t) => {
@@ -934,13 +936,14 @@ async function makeLifecycleHarness(t, options = {}) {
   })
   h.installWriterFactory = () => {
     h.setWriterFactory((options) => {
-      const record = { clear: 0, flush: 0, dispose: 0 }
+      const record = { clear: 0, flush: 0, dispose: 0, options, ingested: [] }
       const writer = {
         statePath: options.statePath,
         record,
         store: { size: () => h.storeSize },
         spawn() {},
-        ingest() {
+        ingest(event) {
+          record.ingested.push(event)
           return false
         },
         release() {
@@ -1453,4 +1456,114 @@ test('an older teardown does not clear or delete the resources of a newer owner'
   assertLifecycleContextClean(pack)
   delete runtime[LIFECYCLE_WRITER_SYMBOL]
   rmSync(fallback, { recursive: true, force: true })
+})
+
+test('the probe asks the writer for the demonstrated 1200 ms tween, merge and settle budget', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  await h.probe.apply(pack.ctx, lifecycleConfig(h.root))
+  const writer = h.writers[0]
+  const options = writer.record.options
+  assert.equal(options.defaultMotionMs, 1200, 'the writer tweens every real dispatch over 1200 ms')
+  assert.equal(options.releaseMs, 1200, 'the normal merge travels for 1200 ms')
+  assert.equal(options.releaseSettleMs, 2640, 'the released row outlives the bounded segments the renderer still plays')
+  assert.equal(options.statePath, lifecycleConfig(h.root).statePath)
+  const action = h.subscriptions.find((entry) => entry.type === 'action')
+  assert.ok(action, 'the probe subscribes to the action bus')
+  action.handler({
+    agentId: 'agent-a',
+    rootId: 'root-1',
+    depth: 1,
+    lifetime: 5,
+    trust: 'trusted',
+    requestId: 'req-1',
+    seq: 1,
+    phase: 'executing',
+    kind: 'click',
+    space: 'physical',
+    epoch: 1,
+    to: { x: 120, y: 80 },
+    sampleMs: 1000,
+    at: 1000,
+    motionMs: 50,
+  })
+  assert.equal(writer.record.ingested.length, 1, 'one real action reaches the writer')
+  const event = writer.record.ingested[0]
+  assert.equal(event.motionMs, 1200, 'a shorter producer motion never shrinks the demonstration')
+  assert.equal(event.kind, 'desktop-action')
+  assert.equal(event.actor.agentId, 'agent-a')
+  assert.equal(event.epoch, 1)
+  assert.deepEqual(event.to, { x: 120, y: 80 })
+  pack.teardown()
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(pack)
+})
+
+test('a released row keeps its settle budget before the renderer row can be swept', () => {
+  const clock = makeClock(1000)
+  // Production values: the demonstrated tween and the release merge are 1200 ms, and the
+  // row waits 2*1200+240 more for the renderer to finish its own segments before the sweep.
+  const store = storeWith(clock, { releaseMs: 1200, releaseSettleMs: 2640 })
+  assert.equal(store.ingest(makeEvent({ to: pt(300, 200), sampleMs: 1000 })), true)
+  clock.set(1200)
+  assert.equal(store.release(makeActor()), true)
+  const entry = first(store)
+  assert.equal(entry.sampleMs, 1200, 'the release stamps the current clock, not the older sample')
+  assert.equal(entry.cursorAnchor, 'release')
+  assert.equal(entry.opacity, 0)
+  assert.equal(entry.motionMs, 1200)
+  // releaseAt is internal (sampleMs + 1200 merge + 120 margin + 2640 settle = 5160 from the
+  // 1200 clock), so the boundary below is the observable form of that 3960 ms budget.
+  assert.equal(store.sweep(5159), false)
+  assert.equal(store.size(), 1, 'the settled row waits for the renderer to finish its own segments')
+  assert.equal(store.sweep(5160), true)
+  assert.equal(store.size(), 0)
+})
+
+test('a swept high lifetime leaves a watermark that rejects first-seen lower lifetimes', () => {
+  const clock = makeClock(1000)
+  const store = storeWith(clock, { releaseMs: 200, releaseSettleMs: 2640 })
+  const high = makeActor({ agentId: 'wm', lifetime: 3 })
+  assert.equal(
+    store.ingest(makeEvent({ actor: high, requestId: 'wm-3', seq: 2, sampleMs: 1000, at: 1000, to: pt(120, 80) })),
+    true,
+    'the high lifetime anchors on a real trusted point',
+  )
+  assert.equal(store.size(), 1)
+  assert.equal(first(store).x, 120)
+  assert.equal(first(store).epoch, 3)
+  assert.equal(store.release(high), true)
+
+  // Sweep the row away completely: the lower lifetimes below must be rejected by the
+  // lifetime watermark of this agent id, never because a high-lifetime row is still there.
+  clock.set(5000)
+  assert.equal(store.sweep(), true, 'the released high row is swept after its merge window')
+  assert.deepEqual(store.snapshot(), [])
+  assert.equal(store.size(), 0)
+  assert.equal(store.spawn(high), false, 'the same key stays retired even with no row present')
+
+  for (const lifetime of [1, 2]) {
+    const older = makeActor({ agentId: 'wm', lifetime })
+    assert.deepEqual(store.snapshot(), [], 'the rejections below run against an empty store')
+    assert.equal(
+      store.ingest(makeEvent({ actor: older, requestId: 'wm-' + lifetime, seq: 1, sampleMs: 6000, at: 6000, to: pt(60, 60) })),
+      false,
+      'a first real point from lifetime ' + lifetime + ' must not respawn after the high lifetime retired',
+    )
+    assert.equal(store.spawn(older), false, 'spawning lifetime ' + lifetime + ' must be refused too')
+    assert.deepEqual(store.snapshot(), [], 'lifetime ' + lifetime + ' leaves no row behind')
+  }
+
+  const newer = makeActor({ agentId: 'wm', lifetime: 4 })
+  assert.equal(store.spawn(newer), true, 'a genuinely newer lifetime still appears')
+  assert.equal(store.size(), 1)
+  assert.equal(store.get(newer).epoch, 4)
+  assert.equal(
+    store.ingest(makeEvent({ actor: newer, requestId: 'wm-4', seq: 1, sampleMs: 6000, at: 6000, to: pt(140, 20) })),
+    true,
+  )
+  assert.equal(first(store).x, 140)
 })

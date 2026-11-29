@@ -82,6 +82,40 @@ async function desktopCall(host, agent) {
   return host.emit('tools/execute', desktopExec(agent), async () => ({}))
 }
 
+function execFor(agent, name, turn = 1) {
+  return { name: name, arguments: '{}', agent: Object.assign({}, agent, { phase: { kind: 'running', turn: turn } }) }
+}
+
+function deferredCall(host, agent, name, turn = 1) {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const promise = host.emit('tools/execute', execFor(agent, name, turn), () => gate)
+  return { promise: promise, release: () => { release({}); return promise } }
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+function useClock(t, start = 1_800_000_000_000) {
+  const clock = { now: start }
+  const original = Date.now
+  Date.now = () => clock.now
+  t.after(() => { Date.now = original })
+  return clock
+}
+
+function childAgentWith(id) { return { rootId: 'root-1', session: { id: id } } }
+
+async function rootStream(host, turn, text, attemptId = 'r' + turn) {
+  await host.emit('agent/assistant-stream', { agent: rootAgent(), frame: { type: 'start', turn: turn, step: 1, attemptId: attemptId } })
+  await host.emit('agent/assistant-stream', { agent: rootAgent(), frame: { type: 'chunk', attemptId: attemptId, chunk: { type: 'reasoning-delta', text: text } } })
+  flush(host)
+}
+
+async function rootChunk(host, attemptId, text) {
+  await host.emit('agent/assistant-stream', { agent: rootAgent(), frame: { type: 'chunk', attemptId: attemptId, chunk: { type: 'reasoning-delta', text: text } } })
+  flush(host)
+}
+
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mm-activity-'))
   const file = join(dir, 'activity.json')
@@ -165,8 +199,9 @@ test('turning multi-mouse off clears the root-only thought and restores normal o
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('root turn/end keeps the main thought alive in multi mode, but not in normal mode', async (t) => {
+test('root turn/end keeps the main thought alive in multi mode until the idle window, but not in normal mode', async (t) => {
   const { dir, file, runtime, host } = setup(t)
+  const clock = useClock(t)
   // 普通模式：回合结束进入 20 秒 linger，随后 owner 清空。
   await desktopCall(host, childAgent())
   await host.emit('session/event', { id: 'child-a' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'done' } } })
@@ -184,6 +219,12 @@ test('root turn/end keeps the main thought alive in multi mode, but not in norma
   assert.equal(body.sessionId, 'root-1')
   assert.equal(body.progress.status, 'done')
   assert.equal(body.lingerUntil, undefined)
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true, 'the multi root frame stays through the idle window')
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false, 'and hides after 30 seconds without a computer action')
   await host.emit('dispose')
   rmSync(dir, { recursive: true, force: true })
 })
@@ -214,4 +255,376 @@ test('disposing activity only unsubscribes its mode listener and never disposes 
   assert.equal(runtime.disposed, 0)
   assert.equal(runtime.unsubs, 1)
   rmSync(dir, { recursive: true, force: true })
+})
+
+test('overlapping child desktop and page work keeps the root frame visible across the idle window', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  const desktop = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  const page = deferredCall(host, childAgentWith('child-b'), 'mcp__evolution-computer-use__page_read')
+  await tick()
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, true, 'a trusted child desktop action must open the root frame itself')
+  assert.equal(body.sessionId, 'root-1')
+  assert.ok(body.turn === null || body.turn === undefined, 'no child turn may be borrowed for the root frame')
+  assert.ok(body.progress, 'the root frame has an empty progress object for later root text')
+  assert.ok(!body.progress.action, 'a child action never writes the root action label')
+  assert.equal(body.indicator, true, 'the running child desktop action shows the activity indicator')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'two in-flight actions outlive the idle window')
+  await rootStream(host, 1, 'ROOT-THINK')
+  body = readBody(file)
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, 1)
+  assert.ok(body.progress.reasoning.includes('ROOT-THINK'))
+  await desktop.release()
+  body = readBody(file)
+  assert.equal(body.active, true, 'one remaining page action keeps the frame alive')
+  assert.equal(body.indicator, true, 'the desktop indicator stays until the frame hides; the page-only remainder never turns it off by itself')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  await page.release()
+  body = readBody(file)
+  assert.equal(body.active, true, 'the last completion still has the normal idle window')
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false, 'after the last action and 30 seconds the frame hides')
+})
+
+test('a child page action alone never turns on the desktop indicator', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'ROOT-THINK')
+  const page = deferredCall(host, childAgentWith('child-b'), 'mcp__evolution-computer-use__page_read')
+  await tick()
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, true)
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, 1)
+  assert.equal(body.indicator, false)
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'the page action holds the frame past the idle window')
+  await page.release()
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})
+
+test('ordinary root text and ordinary tools never refresh the idle window nor revive a dormant frame', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'ROOT-OLD')
+  clock.now += 29_000
+  await rootChunk(host, 'r1', '-MORE')
+  await host.emit('tools/execute', execFor(rootAgent(), 'read', 1), async () => ({}))
+  flush(host)
+  assert.equal(readBody(file).active, true, 'still inside the idle window')
+  clock.now += 2_000
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, false, 'ordinary text and non-computer tools do not extend the idle window')
+  assert.equal(body.sessionId, null)
+  await rootChunk(host, 'r1', '-AFTER')
+  await host.emit('tools/execute', execFor(rootAgent(), 'read', 1), async () => ({}))
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, false, 'an ordinary root stream cannot revive a dormant frame')
+  assert.equal(body.sessionId, null)
+  const wake = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  await tick()
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, true, 'a new trusted child desktop action wakes the root frame')
+  assert.equal(body.sessionId, 'root-1')
+  assert.ok((body.progress.reasoning || '').includes('ROOT-OLD'), 'the dormant root text survives the wake')
+  await wake.release()
+})
+
+test('a root turn end never closes the frame while a child action is still in flight', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'ROOT-THINK')
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  await tick()
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  await host.emit('session/event', { id: 'root-1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'done' } } })
+  let body = readBody(file)
+  assert.equal(body.active, true, 'turn/end only marks the progress, it does not hide an in-flight frame')
+  assert.equal(body.progress.status, 'done')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'the in-flight child action still holds the frame')
+  await child.release()
+  body = readBody(file)
+  assert.equal(body.active, true)
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false, 'after the last action the done frame hides on the idle window')
+})
+
+test('turning multi mode off drops the root frame and an older child completion cannot revive it', async (t) => {
+  const { file, runtime, host } = setup(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'ROOT-THINK')
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  await tick()
+  runtime.publishMode('root-1', { enabled: false })
+  let body = readBody(file)
+  assert.equal(body.active, false, 'off hides the multi root frame immediately')
+  assert.equal(body.sessionId, null)
+  await child.release()
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, false, 'the old child finally must not revive the closed root frame')
+  assert.equal(body.sessionId, null)
+})
+
+test('changing the multi task epoch drops the root frame and an older child completion cannot revive it', async (t) => {
+  const { file, runtime, host } = setup(t)
+  runtime.publishMode('root-1', { enabled: true, task: '任务一' })
+  await rootStream(host, 1, 'OLD-THINK')
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  await tick()
+  runtime.publishMode('root-1', { task: '任务二' })
+  let body = readBody(file)
+  assert.equal(body.active, false, 'a task epoch change hides the previous root frame immediately')
+  assert.equal(body.sessionId, null)
+  await child.release()
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, false, 'the old child finally belongs to the old epoch')
+  assert.equal(body.sessionId, null)
+  await rootStream(host, 2, 'NEW-THINK', 'r2')
+  body = readBody(file)
+  assert.equal(body.sessionId, 'root-1')
+  assert.ok(body.progress.reasoning.includes('NEW-THINK'))
+  assert.equal(body.progress.reasoning.includes('OLD-THINK'), false, 'old epoch text does not leak into the new frame')
+})
+
+test('a root turn change keeps the in-flight child count and its idle window', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'TURN-ONE')
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__page_read')
+  await tick()
+  await host.emit('agent/assistant-stream', { agent: rootAgent(), frame: { type: 'start', turn: 2, step: 1, attemptId: 'r2' } })
+  await host.emit('agent/assistant-stream', { agent: rootAgent(), frame: { type: 'chunk', attemptId: 'r2', chunk: { type: 'reasoning-delta', text: 'TURN-TWO' } } })
+  clock.now += 30_001
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, true, 'the child action still holds the frame across a root turn change')
+  assert.equal(body.sessionId, 'root-1')
+  await child.release()
+  body = readBody(file)
+  assert.equal(body.active, true)
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false, 'the idle window starts at the last real computer action, not at turn text')
+})
+
+test('a child stream never writes or wakes the root frame, but a child desktop action does', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await rootStream(host, 1, 'ROOT-OLD')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, false, 'the root frame went dormant without computer actions')
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'start', turn: 1, step: 1, attemptId: 'c1' } })
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'chunk', attemptId: 'c1', chunk: { type: 'reasoning-delta', text: 'CHILD-SECRET' } } })
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, false, 'child text cannot revive the dormant root frame')
+  assert.equal(body.sessionId, null)
+  const wake = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop')
+  await tick()
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, true, 'a real child desktop action wakes the frame')
+  assert.equal(body.sessionId, 'root-1')
+  const reasoning = body.progress.reasoning || ''
+  assert.ok(reasoning.includes('ROOT-OLD'))
+  assert.equal(reasoning.includes('CHILD-SECRET'), false, 'child reasoning never enters the main thought')
+  await wake.release()
+})
+
+
+function rootAgentTurn(turn) {
+  return { rootId: 'root-1', session: { id: 'root-1' }, phase: { kind: 'running', turn: turn } }
+}
+
+test('a stale child completion after a task epoch change must not decrement the new owner in-flight count', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  // 普通模式：root 与直接子 Agent 各一笔动作，都挂在同一个普通 owner 上。
+  const rootCall = deferredCall(host, rootAgentTurn(1), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  const childA = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  assert.equal(readBody(file).active, true, 'two normal-mode actions keep the frame up')
+  // 开启多鼠标任务，再切换一次任务（epoch++）：旧 owner 必须当场丢弃。
+  runtime.publishMode('root-1', { enabled: true, task: '任务一' })
+  runtime.publishMode('root-1', { enabled: true, task: '任务二' })
+  const childB = deferredCall(host, childAgentWith('child-b'), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, true)
+  assert.equal(body.sessionId, 'root-1')
+  // 旧两笔此时才结束：它们的 finally 只能收旧 owner 的计数，绝不能扣新 owner 的 ops。
+  await childA.release()
+  await rootCall.release()
+  flush(host)
+  clock.now += 30_001
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, true, 'the new owner still has an action in flight, so the idle window cannot expire it')
+  assert.equal(body.sessionId, 'root-1')
+  await childB.release()
+  body = readBody(file)
+  assert.equal(body.active, true)
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true, 'the idle window starts at the last real action of the new owner')
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})
+
+test('a new ordinary turn does not restart the idle window after the last computer action', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  // root 自己的第 1 回合动电脑：owner.turn=1，lastOpAt 从这一刻算。
+  const rootCall = deferredCall(host, rootAgentTurn(1), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  await rootCall.release()
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 20_000
+  flush(host)
+  assert.equal(readBody(file).active, true, '20 seconds without actions is still inside the idle window')
+  // 第 2 回合只流普通文本：不得把 30 秒空闲窗口从此刻重新开始。
+  await rootStream(host, 2, 'TURN-TWO')
+  clock.now += 11_000
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, false, 'a new ordinary turn must not restart the 30 second idle window')
+  assert.equal(body.sessionId, null)
+})
+
+test('the first child action cannot borrow the child early text when the root lifecycle cannot be resolved', async (t) => {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  // 先把子 Agent 同回合的文本存在早期表里（此时还没有多鼠标 owner）。
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'start', turn: 7, step: 1, attemptId: 'c7' } })
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'chunk', attemptId: 'c7', chunk: { type: 'reasoning-delta', text: 'CHILD-SECRET' } } })
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  // 第一次 rootOf 给出真实 root，第二次模拟宿主生命周期已失效：只能建立空根框，不能引用子 Agent 的早期文本。
+  let calls = 0
+  host.ctx.subagents.rootOf = () => {
+    calls += 1
+    if (calls === 1) return { id: 'root-1', session: { id: 'root-1' }, phase: { kind: 'running', turn: 7 } }
+    throw new Error('the agent lifecycle is gone')
+  }
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true)
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, null)
+  assert.equal(calls, 2)
+  assert.ok(!body.progress.action, 'a child action never writes the root action label')
+  assert.ok(!JSON.stringify(body.progress).includes('CHILD-SECRET'), 'the child early text never becomes the root frame text')
+  await child.release()
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})
+
+async function seedChildSevenAndSelectRoot(t) {
+  const { file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'start', turn: 7, step: 1, attemptId: 'w7' } })
+  await host.emit('agent/assistant-stream', { agent: childAgentWith('child-a'), frame: { type: 'chunk', attemptId: 'w7', chunk: { type: 'reasoning-delta', text: 'CHILD-SECRET' } } })
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  return { file, host, clock }
+}
+
+async function assertEmptyRootFrame(file, host, clock, calls) {
+  const child = deferredCall(host, childAgentWith('child-a'), 'mcp__evolution-computer-use__desktop', 1)
+  await tick()
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true)
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, null, 'an unverified candidate phase must never become the root turn')
+  assert.equal(calls(), 2)
+  assert.ok(!body.progress.action, 'a child action never writes the root action label')
+  assert.ok(!JSON.stringify(body.progress).includes('CHILD-SECRET'), 'the child early text never becomes the root frame text')
+  await child.release()
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+}
+
+test('a candidate root id that does not match the selected root is discarded even when its session does', async (t) => {
+  const { file, host, clock } = await seedChildSevenAndSelectRoot(t)
+  // 第一次 rootOf 给出真实 root；第二次给出 child-a 的 id，但 session 与 phase 都像 root。
+  let calls = 0
+  host.ctx.subagents.rootOf = () => {
+    calls += 1
+    if (calls === 1) return { id: 'root-1', session: { id: 'root-1' }, phase: { kind: 'running', turn: 7 } }
+    return { id: 'child-a', session: { id: 'root-1' }, phase: { kind: 'running', turn: 7 } }
+  }
+  await assertEmptyRootFrame(file, host, clock, () => calls)
+})
+
+test('a candidate root id that matches but carries the child session is discarded before its phase is read', async (t) => {
+  const { file, host, clock } = await seedChildSevenAndSelectRoot(t)
+  // 第一次 rootOf 给出真实 root；第二次 id 恰好是 root-1，但 session 是子 Agent：
+  // id 与 session 必须同时匹配才能取 phase，否则空根框的 turn 只能是 null。
+  let calls = 0
+  host.ctx.subagents.rootOf = () => {
+    calls += 1
+    if (calls === 1) return { id: 'root-1', session: { id: 'root-1' }, phase: { kind: 'running', turn: 7 } }
+    return { id: 'root-1', session: { id: 'child-a' }, phase: { kind: 'running', turn: 7 } }
+  }
+  await assertEmptyRootFrame(file, host, clock, () => calls)
 })

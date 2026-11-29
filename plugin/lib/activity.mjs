@@ -20,7 +20,8 @@ import { randomUUID } from 'node:crypto';
 const MAX_STEPS = 24, MAX_ACTIONS = 6, OLD_STEP_TEXT = 400, CURRENT_TEXT = 1200, INTENT_TEXT = 300;
 export const LINGER_MS = 20000;
 // 一次电脑操作中途卡住（等审批、等用户登录）时不能永远霸着浮窗：
-// 30 秒没有任何动作和文本，浮窗自己收起来，下一次调用再重新出现。
+// 有在途电脑操作时保框；最后一次电脑操作完成后 30 秒没有新的电脑操作才收起，
+// 普通文本和普通工具不续命。
 export const IDLE_MS = 30000;
 
 /** evolution 自己的桌面/浏览器工具：这些动作一定值得上浮窗。 */
@@ -149,7 +150,30 @@ export function installActivity(ctx, file, options) {
     return { runtime: runtime, rootId: String(rootId), mode: mode };
   };
 
-  let owner;      // { id, session, turn, pending, otherPending, lastActive, desktop, multi, progress }
+  // 根对象的可信来源：优先宿主 subagents.rootOf，退化到该会话本身。
+  const rootAgentOf = (agent, session) => {
+    try {
+      const subs = (ctx && ctx.subagents)
+        || (ctx && typeof ctx.get === 'function' ? ctx.get('subagents') : null);
+      const root = subs && typeof subs.rootOf === 'function' ? subs.rootOf(agent) : null;
+      if (root && root.id) return root;
+    } catch { /* 没有 subagents 服务时退回会话 */ }
+    return session && session.id ? { id: String(session.id), session: session } : null;
+  };
+  const rootTurnOf = (root) => {
+    const phase = root && root.phase;
+    if (phase && phase.kind === 'running' && Number.isSafeInteger(phase.turn)) return phase.turn;
+    return undefined;
+  };
+
+  // 只有真实 desktop/page 动作会清除这些标记；普通流和普通工具不能复活已收起的根框。
+  const dismissed = new Set();
+  const dismissKey = (rootId, turn, epoch) => String(rootId) + '|' + (turn === undefined || turn === null ? '' : String(turn)) + '|' + (Number.isInteger(epoch) ? epoch : 0);
+  const dismiss = (who) => {
+    if (who && who.id) dismissed.add(dismissKey(who.id, who.turn, who.epoch));
+  };
+
+  let owner;      // { id, session, turn, pending, otherPending, lastActive, lastDesktop, desktop, multi, ops, lastOpAt, dormant, epoch, rootMain, progress }
   let lingering;  // { owner, until } —— 回合结束后继续显示一会儿
   let closed = false;
   let lastWarn = 0;
@@ -164,24 +188,28 @@ export function installActivity(ctx, file, options) {
   let lastThinkingSignature = ''; // Companion.thinking 最近一次同步的内容指纹（避免每秒重复写盘）
 
   // 一次操作中途卡住（等审批、等用户登录）时不能永远霸着浮窗。
-  // 只按「上一次真的操作电脑（桌面/网页工具）」计时：之后即使还在写代码、跑命令，
-  // 连续 IDLE_MS 没有电脑操作也把浮窗收起来。
+  // ops>0 时保框；只按「上一次真的操作电脑（桌面/网页工具）」计时：之后即使还在写代码、
+  // 跑命令或普通文本，连续 IDLE_MS 没有电脑操作也把浮窗收起来。
   const expireIdle = () => {
-    // 多鼠标模式的主对话思考由模式开关和回合事件管理，不按普通桌面动作的 30 秒续命规则收掉。
-    if (owner && !owner.multi && owner.pending === 0 && Date.now() - (owner.lastDesktop || owner.lastActive) >= IDLE_MS) owner = undefined;
+    if (!owner || (owner.ops || 0) > 0) return;
+    const since = owner.lastOpAt || owner.lastActive || Date.now();
+    if (Date.now() - since < IDLE_MS) return;
+    owner.dormant = true;
+    dismiss(owner);
   };
 
   const publish = () => {
     try {
       needsPublish = true;
       expireIdle();
-      if (lingering && (owner || Date.now() >= lingering.until)) lingering = undefined;
+      const live = !!(owner && !owner.dormant);
+      if (lingering && (live || Date.now() >= lingering.until)) lingering = undefined;
       const settings = getSettings() || {};
-      const shown = owner || (lingering && lingering.owner);
+      const shown = live ? owner : (lingering && lingering.owner);
       const body = {
-        active: !!owner,
-        sessionId: owner ? owner.id : (lingering && lingering.owner ? lingering.owner.id : null),
-        turn: owner ? owner.turn : (lingering && lingering.owner ? lingering.owner.turn : null),
+        active: live,
+        sessionId: live ? owner.id : (lingering && lingering.owner ? lingering.owner.id : null),
+        turn: live ? owner.turn : (lingering && lingering.owner ? lingering.owner.turn : null),
         locale: getLocale(),
         overlayEnabled: settings.overlayEnabled !== false,
         position: settings.position || 'top-right',
@@ -190,14 +218,14 @@ export function installActivity(ctx, file, options) {
         opacity: settings.opacity === undefined ? 60 : settings.opacity,
         locked: settings.locked !== false,
         // 接管提示用：这一回合是否真的动过鼠标键盘（纯网页操控为 false）。
-        indicator: !!(owner && owner.desktop),
+        indicator: !!(live && owner.desktop),
         // 读侧心跳：写侧一秒一刷，超过这个时刻还没更新说明宿主插件已退出。
-        expiresAt: owner ? Date.now() + 5000 : 0,
+        expiresAt: live ? Date.now() + 5000 : 0,
         updatedAt: Date.now(),
       };
       // 关掉浮窗时不写文本：文本留在内存里，中途打开还能看到整个回合。
       if (shown && settings.overlayEnabled !== false) body.progress = shown.progress;
-      if (!owner && lingering) body.lingerUntil = lingering.until;
+      if (!live && lingering) body.lingerUntil = lingering.until;
       // 多鼠标模式的主思考同时写进 runtime 的 Companion.thinking（子 Agent 文本永远不进来）。
       if (shown && shown.multi) syncRootThinking(shown);
       atomicJson(file, body);
@@ -228,46 +256,154 @@ export function installActivity(ctx, file, options) {
     return progress;
   };
 
+  const makeRootOwner = (rootId, session, turn, multi, epoch) => {
+    // 根框只采用与 rootId 同一个 session；子 Agent 的 session/seed 不能冒充主思考。
+    const held = session && session.id && String(session.id) === String(rootId) ? session : { id: rootId };
+    const made = {
+      id: rootId,
+      session: held,
+      turn: turn === undefined ? null : turn,
+      pending: 0,
+      otherPending: 0,
+      lastActive: Date.now(),
+      lastDesktop: 0,
+      desktop: false,
+      multi: multi === true,
+      ops: 0,
+      lastOpAt: Date.now(),
+      dormant: false,
+      epoch: Number.isInteger(epoch) ? epoch : 0,
+      rootMain: true,
+      progress: startOwner(held, turn),
+    };
+    if (made.progress.reply) made.progress.status = 'replying';
+    else if (made.progress.reasoning) made.progress.status = 'thinking';
+    else made.progress.status = 'waiting';
+    return made;
+  };
+
   /**
    * 多鼠标模式下，为当前选中且 enabled 的 root 建立/接续唯一的主思考 owner。
    * 不要求 root 亲自调用桌面工具：真实 stream 的 step/reasoning 就能让它出现。
    * 子 Agent session 永远不会在这里建 owner（调用方已按 active.rootId 过滤）。
+   * root 的 ops 是非电脑动作无法续命的保框计数；真实 desktop/page 才会唤醒它。
    */
   function ensureMultiOwner(session, turn) {
     const active = activeMulti();
     if (!active || !session || String(session.id) !== active.rootId) return null;
     if (turn === undefined || turn === null) return null;
-    if (owner && owner.id !== active.rootId) owner = undefined;
-    if (lingering && lingering.owner.id !== active.rootId) lingering = undefined;
-    if (owner && owner.id === active.rootId && owner.turn === turn) {
+    const rootId = active.rootId;
+    const epoch = Number.isInteger(active.mode.epoch) ? active.mode.epoch : 0;
+    if (owner && owner.id !== rootId) { dismiss(owner); owner = undefined; }
+    if (lingering && lingering.owner.id !== rootId) lingering = undefined;
+    if (owner && owner.id === rootId) {
       owner.multi = true;
-      return owner;
+      owner.rootMain = true;
+      owner.epoch = epoch;
+      if (owner.dormant) return owner; // 已经收起的根框只等真实电脑动作唤醒
+      if (owner.turn === undefined || owner.turn === null) {
+        owner.turn = turn;
+        owner.epoch = epoch;
+        return owner;
+      }
+      if (owner.turn === turn) return owner;
+      if ((owner.ops || 0) > 0) {
+        owner.turn = turn;
+        owner.epoch = epoch;
+        return owner;
+      }
     }
-    // 已经 linger 的 root 主思考被重新开启/继续时直接接回来，不丢已完成回合的文本。
-    if (!owner && lingering && lingering.owner.id === active.rootId && lingering.owner.turn === turn) {
-      owner = lingering.owner;
-      owner.multi = true;
+    if (!owner) {
+      if (dismissed.has(dismissKey(rootId, turn, epoch))) return null;
+      if (lingering && lingering.owner.id === rootId && lingering.owner.turn === turn && !lingering.owner.dormant) {
+        owner = lingering.owner;
+        owner.multi = true;
+        owner.rootMain = true;
+        owner.epoch = epoch;
+        lingering = undefined;
+        return owner;
+      }
+      owner = makeRootOwner(rootId, session, turn, true, epoch);
       lingering = undefined;
+      needsPublish = true;
       return owner;
     }
-    owner = {
-      id: active.rootId,
-      session: { id: active.rootId },
-      turn: turn,
-      pending: 0,
-      otherPending: 0,
-      lastActive: Date.now(),
-      lastDesktop: 0,       // 没亲自操作电脑也保留主思考；indicator 仍为 false
-      desktop: false,
-      multi: true,
-      progress: startOwner({ id: active.rootId }, turn),
-    };
+    // 同一 root 的新 turn 没有在途操作时才换文本；有在途 ops 时改 turn 而保留计数。
+    if ((owner.ops || 0) > 0) {
+      owner.turn = turn;
+      owner.epoch = epoch;
+      owner.multi = true;
+      return owner;
+    }
+    // 纯 turn/stream 换文本不能延长最后电脑操作的空闲窗口：沿用旧 owner 的空闲起点。
+    const previousIdle = owner.lastOpAt || owner.lastActive || Date.now();
+    dismiss(owner);
+    owner = makeRootOwner(rootId, session, turn, true, epoch);
+    owner.lastOpAt = previousIdle;
     lingering = undefined;
-    // 早期种子可能已有思考文本，让状态直接反映 thinking/replying，而不是一直 waiting。
-    if (owner.progress.reply) owner.progress.status = 'replying';
-    else if (owner.progress.reasoning) owner.progress.status = 'thinking';
     needsPublish = true;
     return owner;
+  }
+
+  /** 真实 desktop/page 动作建立或唤醒空的/已收起的 root 框；绝不使用 child.turn 当 root.turn。 */
+  function ensureRootHolder(rootId, rootSession, rootTurn) {
+    const active = activeMulti();
+    if (!active || String(rootId) !== active.rootId) return null;
+    const epoch = Number.isInteger(active.mode.epoch) ? active.mode.epoch : 0;
+    if (owner && owner.id !== active.rootId) { dismiss(owner); owner = undefined; }
+    if (lingering && lingering.owner.id !== active.rootId) lingering = undefined;
+    if (owner && owner.id === active.rootId) {
+      owner.multi = true;
+      owner.rootMain = true;
+      owner.epoch = epoch;
+      owner.dormant = false;
+      if (rootTurn !== undefined && rootTurn !== null) {
+        if (owner.turn === undefined || owner.turn === null || owner.turn !== rootTurn) owner.turn = rootTurn;
+      }
+      dismissed.delete(dismissKey(owner.id, owner.turn, owner.epoch));
+      needsPublish = true;
+      return owner;
+    }
+    if (lingering && lingering.owner.id === active.rootId) {
+      owner = lingering.owner;
+      owner.multi = true;
+      owner.rootMain = true;
+      owner.epoch = epoch;
+      owner.dormant = false;
+      if (rootTurn !== undefined && rootTurn !== null) owner.turn = rootTurn;
+      lingering = undefined;
+      dismissed.delete(dismissKey(owner.id, owner.turn, owner.epoch));
+      needsPublish = true;
+      return owner;
+    }
+    // 只接受与本次可信 root 同 id 的 session；不匹配时用空根 session，绝不借用 child 文本。
+    const held = rootSession && rootSession.id && String(rootSession.id) === active.rootId
+      ? rootSession
+      : { id: active.rootId };
+    owner = makeRootOwner(active.rootId, held, rootTurn, true, epoch);
+    if (rootTurn === undefined || rootTurn === null) owner.turn = null;
+    owner.dormant = false;
+    dismissed.delete(dismissKey(owner.id, owner.turn, owner.epoch));
+    lingering = undefined;
+    needsPublish = true;
+    return owner;
+  }
+
+  /** 在途 root desktop/page 的计数字段；子 Agent 只调用它，不发布 root 文本。 */
+  function beginRootOp(target, isPage) {
+    if (!target) return;
+    target.ops = (target.ops || 0) + 1;
+    target.lastOpAt = Date.now();
+    target.dormant = false;
+    if (!isPage) target.desktop = true;
+    dismissed.delete(dismissKey(target.id, target.turn, target.epoch));
+    needsPublish = true;
+  }
+  function endRootOp(target) {
+    if (!target) return;
+    target.ops = Math.max(0, (target.ops || 1) - 1);
+    target.lastOpAt = Date.now();
+    if (target === owner) needsPublish = true;
   }
 
   /** 把当前 root 主思考同步进 runtime 的 Companion.thinking（reasoning 不再为空）。 */
@@ -298,9 +434,9 @@ export function installActivity(ctx, file, options) {
   }
 
   /**
-   * runtime 模式切换（开启/关闭/切任务）的当下立即处理，不等下一次工具或 20s linger 到期。
-   * 开启时：清掉所有子 Agent 的 owner/lingering，只保留当前 root 的主思考；
-   * 关闭时：多鼠标专用的 root owner 立即收起，普通 owner 恢复原 30s 桌面动作语义。
+   * runtime 模式切换（开启/关闭/切任务）的当下立即处理，不等下一次工具或 linger 到期。
+   * 开启时：清掉子 Agent 的 owner/lingering，只保留当前 root 的主思考；
+   * 关闭/换 root/换任务：立即清掉多鼠标 root 框，旧 finally 只能收旧 owner 的计数。
    */
   function onRuntimeMode() {
     try {
@@ -308,32 +444,30 @@ export function installActivity(ctx, file, options) {
       if (!active) {
         multiEpoch = 0;
         lastThinkingSignature = '';
-        if (owner && owner.multi) {
-          if (owner.desktop) owner.multi = false;
-          else owner = undefined;
-        }
-        if (lingering && lingering.owner && lingering.owner.multi) {
-          if (lingering.owner.desktop) lingering.owner.multi = false;
-          else lingering = undefined;
-        }
+        if (owner && owner.multi) { dismiss(owner); owner = undefined; }
+        if (lingering && lingering.owner && lingering.owner.multi) { dismiss(lingering.owner); lingering = undefined; }
+        dismissed.clear();
         publish();
         return;
       }
       const rootId = active.rootId;
-      // 同一 root 的任务切换（epoch++）要丢掉上一任务的主思考文本，不能把旧内容当新任务。
       const epoch = Number.isInteger(active.mode.epoch) ? active.mode.epoch : 0;
+      // 同一 root 的任务切换（epoch++）要丢掉上一任务的主思考文本，不能把旧内容当新任务。
       if (multiEpoch && epoch && epoch !== multiEpoch) {
-        if (owner && owner.id === rootId) owner = undefined;
+        if (owner) dismiss(owner);
+        if (lingering && lingering.owner) dismiss(lingering.owner);
+        owner = undefined;
         lingering = undefined;
         early.delete(rootId);
         lastThinkingSignature = '';
+        dismissed.clear();
       }
       multiEpoch = epoch;
-      // 切换 root 或从子 Agent 显示切过来时，child 的 owner/lingering 必须当场丢弃。
-      if (owner && owner.id !== rootId) owner = undefined;
-      if (lingering && lingering.owner.id !== rootId) lingering = undefined;
+      // 切换 root 或从子 Agent 显示切过来时，child/旧 root 的 owner 与 linger 必须当场丢弃。
+      if (owner && owner.id !== rootId) { dismiss(owner); owner = undefined; }
+      if (lingering && lingering.owner.id !== rootId) { dismiss(lingering.owner); lingering = undefined; }
       if (owner && owner.id === rootId) owner.multi = true;
-      if (!owner && lingering && lingering.owner.id === rootId) {
+      if (!owner && lingering && lingering.owner.id === rootId && !lingering.owner.dormant) {
         owner = lingering.owner;
         owner.multi = true;
         lingering = undefined;
@@ -436,9 +570,10 @@ export function installActivity(ctx, file, options) {
         progress.status = kind === 'aborted' ? 'stopped' : kind === 'error' ? 'failed' : 'done';
         progress.endedAt = Date.now();
         progress.action = '';
-        // 多鼠标模式：主思考是这一任务的唯一思考框，回合结束也继续留着（直到关模式/换任务），
-        // 不能像普通模式那样 20 秒后消失，否则任务进行中会出现“没有主思考”的空窗。
-        if (!owner.multi) {
+        // 根主框（multi 或普通模式的 root 自己）不在 turn/end 立刻消失：
+        // 在途 ops 继续保框，最后完成后再按 lastOpAt 的 30 秒规则收起。
+        // 非 root 的旧 child owner 保留原有 20 秒 linger 行为。
+        if (!(owner.rootMain || owner.multi)) {
           lingering = LINGER_MS > 0 ? { owner: owner, until: Date.now() + LINGER_MS } : undefined;
           owner = undefined;
         }
@@ -547,34 +682,68 @@ export function installActivity(ctx, file, options) {
     const runtime = multiMouse();
     const rootId = rootIdOf(exec.agent, session);
     if (runtime && rootId) { try { runtime.observeRoot({ rootId: rootId }); } catch { /* 展示桥失败不影响工具 */ } }
-    // 当前存在“选中且 enabled”的 root 时，它是唯一主思考数据源：
-    // 只有该 root 自己的会话能进入浮窗；任何子 Agent、其它 root 的真实动作都只走 Companion/指针。
     const active = activeMulti();
+    const isPage = /__page_\w+$/.test(name);
     if (active) {
-      if (String(rootId) !== active.rootId || String(session.id) !== active.rootId) return next();
-      ensureMultiOwner(session, turn);
+      if (String(rootId) !== active.rootId) return next();
+      if (String(session.id) !== active.rootId) {
+        // 子 Agent 的真实 desktop/page 只保 root 框：不写 root 文本/action；root 对象与 session 都必须
+        // 匹配 selected root，否则用空根 session，绝不借用 child.turn/phase/seed。
+        const candidate = rootAgentOf(exec.agent, session);
+        const root = candidate
+          && String(candidate.id) === active.rootId
+          && candidate.session
+          && String(candidate.session.id) === active.rootId
+          ? candidate
+          : null;
+        let rootTurn = rootTurnOf(root);
+        if (rootTurn === undefined) {
+          const seed = early.get(active.rootId);
+          if (seed && seed.turn !== undefined && seed.turn !== null) rootTurn = seed.turn;
+        }
+        if (rootTurn === undefined && owner && owner.id === active.rootId) rootTurn = owner.turn;
+        const rootSession = root && root.session && String(root.session.id) === active.rootId ? root.session : undefined;
+        const held = ensureRootHolder(active.rootId, rootSession, rootTurn);
+        if (!held) return next();
+        beginRootOp(held, isPage);
+        publish();
+        try { return await next(); } finally { endRootOp(held); publish(); }
+      }
+      // root 自己：建立/恢复主思考 owner，随后走下面的 root 直接动作分支。
+      if (!ensureRootHolder(active.rootId, session, turn)) return next();
     } else if (runtime && rootId) {
       // 兼容只有一个 root 开启但尚未被 activeRootId 识别的旧边界：仍按该 root 的 enabled 跳过子 Agent。
       let mode = null;
       try { mode = runtime.getMode(rootId); } catch { mode = null; }
       if (mode && mode.enabled && String(session.id) !== rootId) return next();
     }
-    // 别的会话正占着浮窗：这一次不抢显示，工具照常执行。
-    if (owner && owner.id !== session.id) return next();
+    // 普通模式：已有 root owner 时，子 Agent 的真实 desktop/page 只保框，不写 root 文本。
+    // 没有 active multi、也没有已知 root owner 时保留原 child owner 行为。
+    if (owner && owner.id !== session.id) {
+      if (!rootId || owner.id !== rootId) return next();
+      // 捕获当笔 root frame；await 期间模式/epoch 切换后，旧 finally 不能减新 owner 的 ops。
+      const held = owner;
+      beginRootOp(held, isPage);
+      publish();
+      try { return await next(); } finally { endRootOp(held); publish(); }
+    }
     expireIdle();
     if (!owner || owner.turn !== turn) {
+      const epoch = active && Number.isInteger(active.mode.epoch) ? active.mode.epoch : 0;
       owner = {
         id: session.id, session: session, turn: turn,
         pending: 0, otherPending: 0, lastActive: Date.now(), lastDesktop: Date.now(), desktop: false,
+        multi: !!active, ops: 0, lastOpAt: Date.now(), dormant: false, epoch: epoch,
+        rootMain: String(session.id) === String(rootId),
         progress: startOwner(session, turn),
       };
       lingering = undefined;
     }
     const current = owner;
-    // 多鼠标模式下 root 亲自操作电脑：这个 owner 仍是“主思考”，不能被 30 秒空闲规则收掉。
     if (active) current.multi = true;
-    // 只有真的动用户鼠标键盘才算（纯网页操控在后台浏览器里，不算）。
-    if (!/__page_\w+$/.test(name)) current.desktop = true;
+    // 只有真的动用户鼠标键盘才算（纯网页操控在后台浏览器里，不算）；
+    // 但 page_* 和 desktop 都计入 ops，用于保框。
+    beginRootOp(current, isPage);
     const action = addAction(current.progress, label || shortName(name));
     current.pending++;
     current.progress.status = 'acting';
@@ -593,6 +762,7 @@ export function installActivity(ctx, file, options) {
       current.pending--;
       current.lastActive = Date.now();
       current.lastDesktop = Date.now();
+      endRootOp(current);
       if (owner === current && current.pending === 0 && !current.otherPending) {
         current.progress.status = 'waiting';
         current.progress.tool = '';

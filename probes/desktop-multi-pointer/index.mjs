@@ -134,8 +134,13 @@ function finitePoint(p) {
   return { x: p.x, y: p.y }
 }
 
+/** Visible tween for every real dispatch, mid-flight retarget and normal merge (Q8: 1200 ms).
+ * The producer's own motionMs is deliberately ignored: a shorter native motion must not shrink
+ * the demonstration. `mount` passes its configured value explicitly. */
+const DEFAULT_MOTION_MS = 1200
+
 /** Adapt the runtime bus's flat 'action' payload into a src/tool.ts ActionEvent. */
-function toActionEvent(evt) {
+function toActionEvent(evt, motionMs = DEFAULT_MOTION_MS) {
   if (!evt || typeof evt !== 'object') return null
   if (typeof evt.agentId !== 'string' || evt.agentId.length === 0) return null
   if (typeof evt.rootId !== 'string' || evt.rootId.length === 0) return null
@@ -167,7 +172,7 @@ function toActionEvent(evt) {
     const path = evt.path.map(finitePoint).filter(Boolean)
     if (path.length >= 2) event.path = path
   }
-  if (typeof evt.motionMs === 'number' && Number.isFinite(evt.motionMs)) event.motionMs = evt.motionMs
+  event.motionMs = Number.isFinite(motionMs) && motionMs > 0 ? motionMs : DEFAULT_MOTION_MS
   if (typeof evt.durationMs === 'number' && Number.isFinite(evt.durationMs)) event.durationMs = evt.durationMs
   if (typeof evt.epoch === 'number') event.epoch = evt.epoch
   if (typeof evt.leaseId === 'string' && evt.leaseId.length > 0) event.leaseId = evt.leaseId
@@ -207,7 +212,17 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     'v1.0',
     'powershell.exe',
   )
-  const releaseMs = typeof config.releaseMs === 'number' ? config.releaseMs : 200
+  // Every real move/drag/release tween uses one visible length; overridable only for probes.
+  const visualMotionMs =
+    typeof config.motionMs === 'number' && config.motionMs > 0
+      ? config.motionMs
+      : typeof config.defaultMotionMs === 'number' && config.defaultMotionMs > 0
+        ? config.defaultMotionMs
+        : DEFAULT_MOTION_MS
+  const releaseMs = typeof config.releaseMs === 'number' ? config.releaseMs : visualMotionMs
+  // Released rows outlive their own fade by two motion lengths, so the renderer can finish the
+  // in-flight segment and then merge towards a freshly sampled cursor without the row vanishing.
+  const releaseSettleMs = 2 * visualMotionMs + 240
 
   // Only the explicitly selected, enabled root may produce pointers. A stale event from a root
   // that is not selected (or whose mode was switched off) is expired before it can draw.
@@ -223,7 +238,8 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     statePath,
     palette: COLORS,
     releaseMs,
-    defaultMotionMs: typeof config.defaultMotionMs === 'number' ? config.defaultMotionMs : 200,
+    defaultMotionMs: visualMotionMs,
+    releaseSettleMs,
     modeEpoch: typeof config.modeEpoch === 'function' ? config.modeEpoch : selectedModeEpoch,
     defaultLabel: (_actor, ordinal) => 'Agent ' + ordinal,
   })
@@ -365,7 +381,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
 
   function scheduleSweep() {
     if (sweepTimer) return
-    const delay = Math.max(120, Math.floor(releaseMs))
+    const delay = Math.max(160, Math.floor(releaseMs + releaseSettleMs) + 120)
     sweepTimer = setTimeout(() => {
       sweepTimer = null
       if (!active) return
@@ -402,7 +418,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
 
   function handleAction(flat) {
     if (!active || !flat) return
-    const event = toActionEvent(flat)
+    const event = toActionEvent(flat, visualMotionMs)
     if (!event) return
     // Only the selected root may draw: a background root must not appear merely because its own
     // mode row says enabled. Without a selected root this fails closed.
@@ -562,7 +578,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   interval = setInterval(() => {
     if (!active) return
     safeCall(() => writer.sweep())
-  }, Math.max(200, Math.floor(releaseMs) + 80))
+  }, Math.max(200, Math.floor(releaseMs + releaseSettleMs) + 120))
   if (interval && typeof interval.unref === 'function') interval.unref()
 
   startHelper()

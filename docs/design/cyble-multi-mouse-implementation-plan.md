@@ -488,3 +488,38 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - lead 独立 [`npm run typecheck`](<../../artifacts/cyble-validation-20261129/cordis-166-167-1795922819844-typecheck.log>) exit 0；[五文件专项](<../../artifacts/cyble-validation-20261129/cordis-166-167-1795922819844-targeted.tap#L167-L174>) 162/162、0 fail/cancel/skip，1502.7873 ms。[build](<../../artifacts/cyble-validation-20261129/cordis-166-167-final-1795922938553-build.log>) exit 0；[全量](<../../artifacts/cyble-validation-20261129/cordis-166-167-final-1795922938553-full.tap#L860-L867>) 831 项、829 pass、0 fail/cancel、2 skip，29415.7444 ms。日志沿用 .tap 扩展名，本轮实际为 Node spec reporter，统计以日志原文为准。
 - 跳过仍为 Edge 实机与微信实屏；同轮输出 `POINTER_ANIMATION_OK 31`、`POINTER_LIFECYCLE_OK 20`、`POINTER_RENDER_OK 15`。F3/F7/F8/F9 相关回归包含在全量，未变更其实现或削弱断言。
 - 四个 live/override 环境变量未设置，未启动真实 helper 或发桌面/网页输入，未修改 profile、清 marker/reset unknown/杀 broker。离线门禁不证明当前 DSH 重开成功、writer/helper 健康、应用响应或指针可见性；真实 2 子 1 孙、A7–A16、Q3–Q5 仍待用户按 C18 手动重开后继续。
+
+## 51. 用户三项整改：测试收尾、主思考可见和1200ms（2026-11-29 Asia/Shanghai）
+
+- 用户已选择“修正三项，并清理本轮测试窗口”，补间明确为1200ms，并说明主思考框是在电脑操作仍进行时消失。brief rev90 新增 A17/A18/A19，Q6/Q7/Q8 已记录；不替代或降低 G9/A7–A16/Q3–Q5。当前真实多Agent、实屏布局及60fps仍未完成。
+- 测试收尾只关本轮确认新开的窗口，用户已有窗口、未保存内容或归属不明先停。2026-11-29T11:03:35.9765983Z 只读进程快照中 Notepad、Calculator、charmap 合计0；没有执行关闭，不将零残留说成由lead清理。下一次真实测试登记新窗口身份并在finally进行安全收尾，不用批量kill。
+- task-176 input-architect 最终实际写域收窄为[activity](<../../plugin/lib/activity.mjs>)，不改runtime/overlay桥：子Agent desktop/page_*在途要保留唯一主思考框，不引入子思考；结束后30秒无电脑操作仍收起，普通工具/文本不能续命或反复复活。active multi且可信rootOf匹配时，首次子操作也可建立空根框，只用真实root session/phase，root无turn可未知，绝不把child.turn/text冒作主对话；同root跨turn不丢在途计数，显式off/换epoch即时隐藏且旧finally不复活。当前静态缺口不是当次实屏根因的证明。
+- task-177 pointer-writer 仅修[writer](<../../src/desktop/pointerState.ts>)、[既有renderer](<../../scripts/windows-takeover.cs>)、[挂载入口](<../../probes/desktop-multi-pointer/index.mjs>)：派出、所有真实move/drag及正常归并1200ms，正常结束不截断在途动画；显式off/紧急停止即时。不得以16ms重复重开1200ms导致永不到达，也不能仅改默认值而保留progress采样差缩短时长。
+- task-178 gateway-architect 仅写必要既有tests/fixtures；主思考生产与黑盒回归已获准开工，动画按v2加lead八项最终收紧也已批准实施。复用真实writer/Animator和假时钟，覆盖首次只有child动作无root流、在途跨30秒、两子重叠、同root跨turn不丢在途、最后完成后空闲收起、非电脑工具不续、旧finally不复活，以及1200ms中途/截止/完工/归并/重定向/旧epoch/off/unload。
+- lead只架构、文档、审查和独立门禁；所有实现由子Agent编写。保留F1造型、F2单调deadline/忙帧合并/持久DIB、F3 unknown/FIFO/marker、F7/F8可信身份、F9紧急停止、F10挂载所有权。19:37 lead对冻结activity v1实际运行18项黑盒：16通过、2失败，复现旧finally误减新owner在途计数、普通新回合重置空闲起点；已交原作者窄修，严格根身份守卫不冒称历史根因。完整typecheck/build/full尚未运行，不复用上一阶段绿作为新证据；通过后仅推fork。
+- 动画最终契约已批准：每个当前1200ms段保持原截止、终点和行进方向，期间仅覆盖一个latest真实目标，latest回当前终点也必须覆盖旧pending；段末如仍不同再走完整1200ms。正常归并等renderer实际末段结束，再新采真实cursor并归并1200ms；取cursor失败只终止该可视Motion并保退役水位，不用旧点冒充当前鼠标。
+- writer文档新增顶层revision，空clear也递增并flush；库默认releaseSettleMs为0保兼容，正式入口统一默认1200ms（不被progress/evt.motionMs缩短），release行留3960ms。自然sweep缺行由renderer保留ghost并按正常release收尾，空表只hide不清身份水位；revision变更、文件消失或明确off/卸载才hard-clear。Settled不参与可见/动画活跃判断，新lifetime不得复活旧key。
+- 短工具首次读到release时，按行内可信真实末目标与renderer当时真实cursor先派出再归并；Sync可接同key两请求，但渲染可视列表同key只画一次。所有实现仍在既有writer/入口/Animator中，不增服务、队列、observer或ack。
+- 下一次真机GO必须包含同一测试回合的安全收尾：先登记本轮新窗口身份和前后应用响应，再用正式desktop工具关闭该测试窗口；遇归属变化、未保存提示、unknown或无法确认目标即停止并报告，不批量kill、不关闭用户旧窗口、不以脚本路径代替真实工具动画。
+- 主框最终冻结为SHA256 `63C8AE852D61511B61E538ACF981B742BBB042138400848DB4AFB53A0E2F0C83`，严格核对root对象id与session.id后才读取其phase；旧普通child finally捕获固定holder，普通新turn沿用电脑最后完成的空闲起点。lead独立[主框绿测](<../../artifacts/cyble-validation-20261129/thought-176-178-green-1795952518337.tap#L25-L32>)20/20通过、0失败/取消/跳过，438.4729ms；不外推为A18真机通过。
+- 原生动画前置[绘制检查](<../../artifacts/cyble-validation-20261129/animation-177-render-preflight-1795952755558.tap#L5-L15>)实际exit1，Add-Type将未赋值的Motion.PathStartMs警告视为编译错误，像素断言尚未执行；只授权原作者删除无引用字段的编译窄修，不降低编译器或断言。静态另发现release-first复制opacity0、最终透明帧可能被早退略过、自然缺行ghost缺退役水位，交gateway用生产算法补红测后再窄修。完整类型、构建、全量与真机仍未通过。
+- 动画红测更新：编译窄修后离线绘制15通过；正式动画/lifecycle双runner为0/2，独立固定Windows PowerShell逐方法诊断46/55（9失败）。release-first透明与终帧遗漏已实测，真正“未见release的自然缺行”须补红测；静止方向/真实Path能力不删除，旧立即retarget与立即删除内部预期仅按已批准完整段/退役契约精确改测。
+- 20:14 lead独立[三边界红测](<../../artifacts/cyble-validation-20261129/animation-177-178-three-boundaries-1795954391790.json>)0/3通过，实际确认release-first透明、末帧缺信号，以及从未见release的自然缺行ghost完成后旧spawn重新可见；因此已给原作者一次统一窄修GO并让独立测试作者并行更新契约冲突的旧预期、保shortest-arc/Path原断言。生产和测试冻后再进行整轮门禁，禁止把这次失败或先前绘制通过写成1200ms真机通过。
+
+## 52. 2026-11-29 最终离线门禁与跨快照生命期防线
+
+- 本轮主框最终20/20通过；首轮typecheck exit 0。十文件专项实际196项、195通过、1失败；原生逐方法独立诊断60项、58通过、2失败（OpenForms=0），不是实屏或60fps验收。证据：[首轮专项](<../../artifacts/cyble-validation-20261129/display-176-178-1795955940683-targeted.tap#L209-L216>)、[逐方法诊断](<../../artifacts/cyble-validation-20261129/animation-177-178-final-methods-1795956280548.json>)。
+- 两处失败均已核对为测试预期/前置错误：当前段0→135°/200ms的t150值为101.25°，不是135°；首次无HasFrom目标按既有规则直接出现，必须先建立真实运动再断言Clear即时隐藏。原作者只修测试，未降低容差、清空断言或后续落点/方向要求。
+- 随后复测job `pwsh-abd93b1432174dca`在Assert-Frozen拒绝测试文件哈希，npm用例尚未执行，也未生成专项日志；实际字节指纹复核生产未变，不将启动前守卫失败记作新功能测试失败。
+- 独立只读task179确认revision变化/文件缺失硬清空与自然ghost连接；另指出当前快照最高life不等于持久水位。高life行自然移除后，第一次迟到的低life有条件被store接受，并在native倒替尚未完成的高life ghost。仍属待回归复现，不称历史实屏根因；task178只补store与真实Animator两个假时钟case，task177先保持生产冻结，实际红后才极窄修复。
+- 保留正常1200ms派出/移动/归并、single-latest有界段、显式off/stop即时清空、输入FIFO/unknown与可信身份边界；无新队列/服务/观察器。全量、构建、当前profile三项复测与本轮新窗实际关闭仍待完成。
+- 21:05更新：lead独立[跨快照红测](<../../artifacts/cyble-validation-20261129/lifetime-177-178-red-1795957234496.tap#L56-L77>)实际53项、51通过、2失败，0取消/跳过，3142.3858ms。store在高life行已sweep为空后接受首次低life1；原生按顺序走到最后第40个方法时，低life替换尚未归并的高life ghost。由此两层缺口均已复现，不再只是静态假说，但仍不称历史实屏消失根因。
+- 原作者只获准窄修writer和现有Animator：每个agentId保存最高已接受的有限数字life，替换或建行前拒旧，真正接受后才记；store按既有clear边界保留、native明确Clear重置，自然sweep均保留。无水位淘汰、无无坐标ingest抬水位、不改Supersedes/帧消费/输入时序。水位随曾接受agentId数量增长，不是按帧增长；globalThis lifetime槽只保证同realm单调，跨realm及真实宿主HMR边界未在本轮验收。测试、主框与挂载入口继续冻结，修后再独立重跑。
+
+## 53. 三项整改最终离线门禁与阶段交付（2026-11-29）
+
+- 最终[typecheck](<../../artifacts/cyble-validation-20261129/display-176-178-final-1795957825818-typecheck.log>) exit 0；十文件[专项](<../../artifacts/cyble-validation-20261129/display-176-178-final-1795957825818-targeted.tap#L211-L218>)197项全部通过、0失败/取消/跳过，2411.5928ms。原生动画40、生命周期21、绘制15均通过；主框20项也在专项和全量中通过。
+- 安全核实可再生构建目录后串行[build](<../../artifacts/cyble-validation-20261129/display-176-178-final-1795958009705-build.log>) exit 0，再跑[全量](<../../artifacts/cyble-validation-20261129/display-176-178-final-1795958009705-full.tap#L876-L883>)847项：845通过、0失败/取消、2项实屏跳过，30928.9683ms。生产与测试运行前后十份字节指纹一致，所有后台结果已收取。
+- lead已完整终审四生产与六测试的最终差异，task-176/177/178/179交付与独立只读报告均已收齐；所有实现由子Agent编写。F1造型/绘制、F2单调截止/真实Path/忙帧/持久DIB、F3仲裁unknown/FIFO/marker、F7/F8可信身份、F9紧急停止、F10挂载所有权相关回归随全量通过，不外推为真机操作或60fps证据。
+- 本轮离线实现：电脑/page在途计数保留唯一根思考框、最后操作结束后30秒收起且普通流不续命；正式视觉派出/移动/归并默认1200ms，当前段固定截止并仅合并一个latest目标，正常结束等待末段后采新cursor归并，显式off/stop即时清除。release-first、最终擦除与跨快照生命期两层防线已走过红绿回归。
+- A17安全关闭本轮新窗、A18主框实屏、A19真实工具1200ms仍待用户手动重开后的复测；完整G9/A7–A16/Q3–Q5及严格像素60fps仍未通过。本轮未新开或关闭任何测试应用，先前零进程快照不声称由lead清理。阶段提交只包含本轮11份已审tracked文件，只推用户指定fork，不含本地项目卡、验收附件或用户数据。

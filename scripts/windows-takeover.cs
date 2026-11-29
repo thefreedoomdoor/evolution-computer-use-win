@@ -2810,7 +2810,44 @@ namespace DshTakeover {
           long previous;
           bool duplicate = released.TryGetValue(target.Key, out previous) && previous >= target.Seq;
           if (!known) {
-            Report(evidence, "anchor: release for unknown pointer " + target.Key);
+            // A short real action can finish before the first poll: the only row we ever see
+            // is already its release and no spawn was registered. Rebuild the visible
+            // departure from what the writer trustworthily saved (its last real target),
+            // gliding from the real cursor sampled now, then merge back to the cursor. Never
+            // invent 0,0 and never replay a scripted path.
+            if (!target.HasPoint) {
+              Report(evidence, "anchor: release for unknown pointer without target " + target.Key);
+              continue;
+            }
+            if (!readCursor()) {
+              Report(evidence, "anchor: release sample failed " + target.Key + " err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+              continue;
+            }
+            MultiPointerAnimator.PointerTarget dispatch = target.Copy();
+            // The writer already faded this row to 0 because it considers the pointer
+            // released; the rebuilt departure is a visible travel and must say so.
+            dispatch.Opacity = 1f;
+            dispatch.HasPoint = true;
+            dispatch.HasFrom = true;
+            dispatch.FromPoint = sample;
+            dispatch.CursorAnchor = null;
+            dispatch.RemoveWhenHidden = false;
+            dispatch.HeadingRestore = true;
+            dispatch.HeadingDeg = HeadingFrom(sample, dispatch.Point);
+            if (dispatch.MotionMs <= 0.0) dispatch.MotionMs = 200.0;
+            result.Add(dispatch);
+            target.Point = sample;
+            target.HasPoint = true;
+            target.HasFrom = false;
+            target.RemoveWhenHidden = true;
+            target.HeadingRestore = true;
+            target.HeadingDeg = float.NaN;
+            if (target.MotionMs <= 0.0) target.MotionMs = 200.0;
+            released[target.Key] = target.Seq;
+            releasePoint[target.Key] = sample;
+            spawned[target.Key] = true;
+            Report(evidence, "anchor: release-first dispatch+merge " + target.Key);
+            result.Add(target);
             continue;
           }
           if (duplicate) {
@@ -2903,6 +2940,14 @@ namespace DshTakeover {
       internal bool HasFrom;                  // spawn with a target: tween starts at the sampled cursor
       internal Native.Point FromPoint;
       internal bool RemoveWhenHidden;         // release: drop once tween and fade finish
+
+      // A pending retarget is the same shape as a published row. Cloning keeps exactly the
+      // latest one while the current segment runs, without queueing older samples; the copy
+      // carries its own polyline (when the writer published one) so that segment keeps its
+      // geometric travel, never a replay of any earlier segment.
+      internal PointerTarget Copy() {
+        return (PointerTarget)MemberwiseClone();
+      }
     }
 
     sealed class Motion {
@@ -2913,7 +2958,6 @@ namespace DshTakeover {
       internal long Seq;
       internal double SampleMs;
       internal IList<Native.Point> Path;
-      internal double PathStartMs;
       // Heading is a rotation in degrees about the tip; NaN = canonical/no rotation.
       internal float Heading = float.NaN, HeadingFrom = float.NaN, HeadingTo = float.NaN;
       // Last headingDeg the writer sent for this pointer. The writer re-sends the
@@ -2926,9 +2970,28 @@ namespace DshTakeover {
       internal double OpacityStartMs, OpacityDurationMs;
       internal bool OpacityActive;
       internal bool RemoveWhenHidden;         // release anchor: delete when settled and hidden
+      // The merge is deferred until the last visible segment lands. The row may vanish before
+      // that (a short action, or the writer's natural sweep) and the motion then keeps drawing
+      // as a ghost until its own deadline instead of being cut.
+      internal bool RowPresent;
+      internal string Id;                    // stable agent id; a newer lifetime retires older keys
+      internal string Name = "";
+      internal Color Colour = Color.White;
+      internal PointerTarget Pending;         // at most one: the latest target while a segment runs
+      internal bool ReleaseRequested, ReleaseStarted;
+      internal double ReleaseMotionMs;
+      internal bool Settled;
     }
 
     readonly Dictionary<string, Motion> motions = new Dictionary<string, Motion>(StringComparer.Ordinal);
+    // Keys that already finished their own lifecycle without a row still present. A late spawn
+    // or an old release version of such a key must never resurrect it; only an explicit hard
+    // clear (revision change, missing file, unmount) forgets these watermarks.
+    readonly HashSet<string> retired = new HashSet<string>(StringComparer.Ordinal);
+    // Highest lifetime ever accepted per agent id, for the life of this animator. Deliberately
+    // never evicted: after a row and its ghost are gone, a never-seen older lifetime must not
+    // arrive first and replace the newer generation. Only Clear (hard reset) forgets it.
+    readonly Dictionary<string, double> lifetimeFloor = new Dictionary<string, double>(StringComparer.Ordinal);
 
     // Default tween length; long enough to span a dozen 60 Hz frames, short
     // enough that a single jump still settles quickly.
@@ -2941,12 +3004,70 @@ namespace DshTakeover {
     internal bool AnyAnimating {
       get {
         foreach (var motion in motions.Values)
-          if (motion.Animating || motion.HeadingActive || motion.OpacityActive) return true;
+          if (!motion.Settled && (motion.Animating || motion.HeadingActive || motion.OpacityActive)) return true;
         return false;
       }
     }
 
-    internal void Clear() { motions.Clear(); }
+    // Anything that must keep the overlay visible: an in-flight segment, its heading/fade,
+    // a requested merge, or a ghost finishing after its row already disappeared.
+    internal bool AnyVisible {
+      get {
+        foreach (var motion in motions.Values) {
+          if (motion.Settled) continue;
+          if (motion.Animating || motion.HeadingActive || motion.OpacityActive) return true;
+          if (motion.ReleaseRequested) return true;
+          if (motion.Opacity > 0.001f) return true;
+        }
+        return false;
+      }
+    }
+
+    internal IEnumerable<string> GhostKeys {
+      get {
+        var keys = new List<string>();
+        foreach (var pair in motions)
+          if (!pair.Value.RowPresent && !pair.Value.Settled && pair.Value.Opacity > 0.001f) keys.Add(pair.Key);
+        return keys;
+      }
+    }
+
+    internal bool TryGetLook(string key, out string name, out Color colour) {
+      name = ""; colour = Color.White;
+      Motion motion;
+      if (key == null || !motions.TryGetValue(key, out motion)) return false;
+      name = motion.Name; colour = motion.Colour;
+      return true;
+    }
+
+    internal void Clear() { motions.Clear(); retired.Clear(); lifetimeFloor.Clear(); }
+
+    internal bool IsRetired(string key) { return key != null && retired.Contains(key); }
+
+    // Injected by the frame: the one real cursor sampler used to merge a released pointer back
+    // to wherever the user's cursor is when its own tween finishes. Null = unavailable.
+    internal CursorSampler Cursor;
+
+    internal Action<string> Report;
+
+    // Read-only probe seam for offline fixtures: one key's live bookkeeping.
+    internal string Describe(string key) {
+      Motion motion;
+      if (key == null || !motions.TryGetValue(key, out motion)) return "missing";
+      var inv = System.Globalization.CultureInfo.InvariantCulture;
+      string pend = motion.Pending == null ? "null" : motion.Pending.Point.x + "," + motion.Pending.Point.y;
+      return "row=" + (motion.RowPresent ? 1 : 0)
+        + "|settled=" + (motion.Settled ? 1 : 0)
+        + "|relReq=" + (motion.ReleaseRequested ? 1 : 0)
+        + "|relStart=" + (motion.ReleaseStarted ? 1 : 0)
+        + "|relMs=" + motion.ReleaseMotionMs.ToString("0", inv)
+        + "|anim=" + (motion.Animating ? 1 : 0)
+        + "|op=" + motion.Opacity.ToString("0.000", inv)
+        + "|to=" + motion.ToX.ToString("0", inv) + "," + motion.ToY.ToString("0", inv)
+        + "|pend=" + pend
+        + "|seq=" + motion.Seq.ToString(inv)
+        + "|sample=" + motion.SampleMs.ToString("0", inv);
+    }
 
     // Reconcile the animated set with the targets the state file now names.
     // A brand-new id appears exactly at its target (no tween from nowhere), a
@@ -2989,8 +3110,8 @@ namespace DshTakeover {
       }
     }
 
-    // Full entry point: per-move duration, heading, opacity and optional real
-    // path. A brand-new id lands exactly on its target, a moved id tweens from
+    // Full entry point: per-move duration, heading and opacity (no path: real progress is a
+    // stream of targets, never a replayed polyline). A brand-new id lands exactly on its target, a moved id tweens from
     // its current on-screen position, a vanished id is dropped. Stale samples
     // (older sampleMs/seq) are ignored so a late writer can never rewind a
     // pointer (continuous retarget of streamed real-time progress is the norm).
@@ -3001,10 +3122,59 @@ namespace DshTakeover {
       foreach (var target in targets) keep.Add(target == null || target.Key == null ? "" : target.Key);
       var dropped = new List<string>();
       foreach (var key in motions.Keys) if (!keep.Contains(key)) dropped.Add(key);
-      foreach (var key in dropped) motions.Remove(key);
+      foreach (var key in dropped) {
+        var ghost = motions[key];
+        // A row may vanish before the renderer's own deadline (natural writer sweep, or a
+        // short action that only ever showed its release). Keep its motion alive as a ghost
+        // and, when no release was requested yet, merge it back instead of cutting it.
+        ghost.RowPresent = false;
+        if (ghost.Settled) {
+          // A settled ghost is finished: drop it and retire the key so a late row of the
+          // same lifetime cannot bring it back (only an explicit hard clear reopens it).
+          motions.Remove(key);
+          retired.Add(key);
+          continue;
+        }
+        if (!ghost.ReleaseRequested) ghost.ReleaseRequested = true;
+      }
+      // A newer lifetime of the same agent supersedes older ones immediately: a stale
+      // generation must neither stay visible nor wait for its own settle. The generation
+      // is chosen up front per agent id (newest numeric lifetime, then seq, then the last
+      // row read) so the order rows happen to appear in the document never decides which
+      // lifetime is on screen. Every other key of that id is retired on the spot.
+      var newestById = new Dictionary<string, PointerTarget>(StringComparer.Ordinal);
+      foreach (var target in targets) {
+        if (target == null || string.IsNullOrEmpty(target.Id)) continue;
+        PointerTarget seen;
+        if (!newestById.TryGetValue(target.Id, out seen) || Supersedes(target, seen)) newestById[target.Id] = target;
+      }
       foreach (var target in targets) {
         if (target == null) continue;
         var key = target.Key == null ? "" : target.Key;
+        // Retired keys are permanently closed until an explicit hard clear.
+        if (retired.Contains(key)) continue;
+        // Fence a reused agent id to its highest accepted lifetime before the generation
+        // retirement below runs: a stale generation must retire nothing and create nothing.
+        double rowLife = 0.0;
+        bool rowHasLife = !string.IsNullOrEmpty(target.Id) && TryLifetime(target.Lifetime, out rowLife);
+        if (rowHasLife) {
+          double floor;
+          if (lifetimeFloor.TryGetValue(target.Id, out floor) && rowLife < floor) continue;
+        }
+        if (!string.IsNullOrEmpty(target.Id)) {
+          PointerTarget newest;
+          // Rows that share the winner's own key are one generation: several of them in a
+          // single read (rebuild dispatch + merge marker) must all be applied in order.
+          if (newestById.TryGetValue(target.Id, out newest) && !ReferenceEquals(newest, target)
+              && !string.Equals(newest.Key, key, StringComparison.Ordinal)) continue;
+          var replaced = new List<string>();
+          foreach (var pair in motions) {
+            if (pair.Key == key) continue;
+            if (string.IsNullOrEmpty(pair.Value.Id) || pair.Value.Id != target.Id) continue;
+            replaced.Add(pair.Key);
+          }
+          foreach (var oldKey in replaced) { motions.Remove(oldKey); retired.Add(oldKey); }
+        }
         Motion motion;
         if (!motions.TryGetValue(key, out motion)) {
           float initial = float.IsNaN(target.HeadingDeg) ? 0f : target.HeadingDeg;
@@ -3021,11 +3191,16 @@ namespace DshTakeover {
             X = target.HasFrom ? target.FromPoint.x : target.Point.x,
             Y = target.HasFrom ? target.FromPoint.y : target.Point.y,
             Animating = fromAnchor,
-            Seq = target.Seq, SampleMs = target.SampleMs, Path = null,
+            Seq = target.Seq, SampleMs = target.SampleMs,
+            // A published polyline belongs to this one segment; a spawn anchored at the real
+            // cursor keeps its straight tween instead of jumping onto an older path.
+            Path = !target.HasFrom && target.Path != null && target.Path.Count >= 2 ? target.Path : null,
+            Id = target.Id,
             Heading = initial, HeadingFrom = initial, HeadingTo = initial, HeadingRestore = target.HeadingRestore,
             WriterHeading = target.HeadingDeg,
             Opacity = target.Opacity, OpacityFrom = target.Opacity, OpacityTo = target.Opacity,
-            RemoveWhenHidden = target.RemoveWhenHidden
+            RemoveWhenHidden = target.RemoveWhenHidden,
+            RowPresent = true, Name = target.Name == null ? "" : target.Name, Colour = target.Colour
           };
           // Arrival restore for a spawned pointer: keep the travel heading while
           // the pointer travels, then fall back to the canonical tip the same way
@@ -3037,11 +3212,55 @@ namespace DshTakeover {
             motion.HeadingActive = true;
             motion.HeadingTail = false;
           }
+          if (string.Equals(target.CursorAnchor, "release", StringComparison.OrdinalIgnoreCase)) {
+            // A lone release row with no motion yet (ghost lost, or the animator cleared):
+            // still honour the merge instead of leaving a frozen row behind.
+            motion.ReleaseRequested = true;
+            motion.ReleaseMotionMs = target.MotionMs > 0.0 ? target.MotionMs : DefaultReleaseMs(motion);
+          }
+          // Record the fence only once the motion really exists; updating an existing motion
+          // never raises it.
+          if (rowHasLife) lifetimeFloor[target.Id] = rowLife;
           motions[key] = motion;
           continue;
         }
         if (target.SampleMs > 0.0 && motion.SampleMs > 0.0 && target.SampleMs < motion.SampleMs) continue;
         if (target.Seq > 0 && motion.Seq > 0 && target.Seq < motion.Seq) continue;
+        motion.RowPresent = true;
+        if (target.Name != null) motion.Name = target.Name;
+        motion.Colour = target.Colour;
+        if (!string.IsNullOrEmpty(target.Id)) motion.Id = target.Id;
+        if (motion.Settled) {
+          // Settled pointers are tombstones: a late row must not resurrect one.
+          motion.Seq = target.Seq; motion.SampleMs = target.SampleMs;
+          continue;
+        }
+        if (string.Equals(target.CursorAnchor, "release", StringComparison.OrdinalIgnoreCase)) {
+          // The merge does not start here: the current segment (with its single latest
+          // retarget) must land first. Advance then samples the real cursor again.
+          if (!motion.ReleaseStarted) {
+            motion.ReleaseRequested = true;
+            motion.ReleaseMotionMs = target.MotionMs > 0.0 ? target.MotionMs : DefaultReleaseMs(motion);
+          }
+          motion.Seq = target.Seq; motion.SampleMs = target.SampleMs;
+          continue;
+        }
+        if (target.RemoveWhenHidden && target.Opacity <= 0.001f) {
+          // A writer that publishes no release anchor still marks the merge this way:
+          // the row is about to disappear and already faded out.
+          if (!motion.ReleaseStarted) {
+            motion.ReleaseRequested = true;
+            motion.ReleaseMotionMs = target.MotionMs > 0.0 ? target.MotionMs : DefaultReleaseMs(motion);
+          }
+          motion.RemoveWhenHidden = true;
+          motion.Seq = target.Seq; motion.SampleMs = target.SampleMs;
+          continue;
+        }
+        if (motion.ReleaseRequested) {
+          // Late travel rows after the merge was requested must not postpone it.
+          motion.Seq = target.Seq; motion.SampleMs = target.SampleMs;
+          continue;
+        }
         double duration = target.MotionMs > 0.0 ? target.MotionMs : 0.0;
         bool moved = motion.ToX != target.Point.x || motion.ToY != target.Point.y;
         // The writer rewrites every row on every flush, so a pointer that did not
@@ -3063,35 +3282,90 @@ namespace DshTakeover {
         } else {
           headingTarget = motion.HeadingTo;
         }
-        bool headingChanged = !SameHeading(motion.HeadingTo, headingTarget) || motion.HeadingRestore != target.HeadingRestore || (moved && target.HeadingRestore);
         bool opacityChanged = Math.Abs(motion.OpacityTo - target.Opacity) > 0.001f;
         if (moved) {
-          motion.FromX = motion.X; motion.FromY = motion.Y;
-          motion.ToX = target.Point.x; motion.ToY = target.Point.y;
-          motion.StartMs = nowMs; motion.DurationMs = duration; motion.Animating = duration > 0.0;
-          if (!motion.Animating) { motion.X = motion.ToX; motion.Y = motion.ToY; }
-          motion.Path = (target.Path != null && target.Path.Count >= 2) ? target.Path : null;
-          motion.PathStartMs = nowMs;
-        }
-        if (headingChanged) {
+          if (motion.Animating) {
+            // One latest target only: the running segment keeps its start, deadline,
+            // destination and heading, and the newest sample replaces any older pending.
+            motion.Pending = target.Copy();
+          } else {
+            motion.FromX = motion.X; motion.FromY = motion.Y;
+            motion.ToX = target.Point.x; motion.ToY = target.Point.y;
+            motion.StartMs = nowMs; motion.DurationMs = duration; motion.Animating = duration > 0.0;
+            if (!motion.Animating) { motion.X = motion.ToX; motion.Y = motion.ToY; }
+            // Real progress is a stream of targets; a published polyline describes exactly
+            // this one segment and is replaced by the next real target.
+            motion.Path = target.Path != null && target.Path.Count >= 2 ? target.Path : null;
+            motion.Pending = null;
+            motion.HeadingRestore = target.HeadingRestore;
+            motion.HeadingFrom = float.IsNaN(motion.Heading) ? headingTarget : motion.Heading;
+            motion.HeadingTo = headingTarget;
+            motion.HeadingStartMs = nowMs;
+            motion.HeadingDurationMs = duration;
+            motion.HeadingActive = duration > 0.0 && !float.IsNaN(headingTarget);
+            motion.HeadingTail = false;
+            if (!float.IsNaN(target.HeadingDeg)) motion.WriterHeading = target.HeadingDeg;
+          }
+        } else if (motion.Pending != null) {
+          // The newest sample returned to the point already being approached: the older
+          // pending retarget is stale, so drop it instead of swinging past the target.
+          motion.Pending = null;
+          if (newWriterHeading && !motion.Animating) {
+            motion.HeadingRestore = target.HeadingRestore;
+            motion.HeadingFrom = motion.Heading;
+            motion.HeadingTo = headingTarget;
+            motion.HeadingStartMs = nowMs;
+            motion.HeadingDurationMs = duration;
+            motion.HeadingActive = duration > 0.0 && !float.IsNaN(headingTarget);
+            motion.HeadingTail = false;
+          }
+        } else if (newWriterHeading && !motion.Animating) {
+          // A stationary pointer still honours a real heading change (e.g. +/-180 deg):
+          // shortest-arc tween from the angle currently drawn.
           motion.HeadingRestore = target.HeadingRestore;
-          motion.HeadingFrom = float.IsNaN(motion.Heading) ? headingTarget : motion.Heading;
+          motion.HeadingFrom = motion.Heading;
           motion.HeadingTo = headingTarget;
           motion.HeadingStartMs = nowMs;
-          motion.HeadingDurationMs = motion.DurationMs > 0.0 ? motion.DurationMs : (target.MotionMs > 0.0 ? target.MotionMs : 0.0);
-          motion.HeadingActive = true; motion.HeadingTail = false;
+          motion.HeadingDurationMs = duration;
+          motion.HeadingActive = duration > 0.0 && !float.IsNaN(headingTarget);
+          motion.HeadingTail = false;
+          if (!motion.HeadingActive && !float.IsNaN(headingTarget)) motion.Heading = headingTarget;
         }
         if (opacityChanged) {
           motion.OpacityFrom = motion.Opacity; motion.OpacityTo = target.Opacity;
           motion.OpacityStartMs = nowMs; motion.OpacityDurationMs = motion.DurationMs > 0.0 ? motion.DurationMs : (target.MotionMs > 0.0 ? target.MotionMs : 0.0);
           motion.OpacityActive = true;
         }
-        if (target.RemoveWhenHidden) motion.RemoveWhenHidden = true;
         motion.Seq = target.Seq; motion.SampleMs = target.SampleMs;
         // Remember the echo we just saw so an unchanged re-send is not read as
         // new travel. NaN keeps the previous value: it means "no opinion".
         if (!float.IsNaN(target.HeadingDeg)) motion.WriterHeading = target.HeadingDeg;
       }
+    }
+
+    // Finite numeric lifetime only: NaN/Infinity or a bogus label must not raise a permanent
+    // fence, and non-numeric rows keep the existing Supersedes order untouched.
+    static bool TryLifetime(string raw, out double value) {
+      if (!Double.TryParse(raw ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out value)) return false;
+      return !Double.IsNaN(value) && !Double.IsInfinity(value);
+    }
+
+    // Which generation of an agent id one row describes. The writer keys one row per
+    // (id, epoch) and a reused id always gets a larger epoch, so the epoch decides; seq
+    // only breaks tie inside a generation and the last row read wins the rest.
+    static bool Supersedes(PointerTarget candidate, PointerTarget current) {
+      double next, seen;
+      bool nextNumeric = Double.TryParse(candidate.Lifetime ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out next);
+      bool seenNumeric = Double.TryParse(current.Lifetime ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out seen);
+      if (nextNumeric != seenNumeric) return nextNumeric;
+      if (nextNumeric && next != seen) return next > seen;
+      if (candidate.Seq > 0 && current.Seq > 0 && candidate.Seq != current.Seq) return candidate.Seq > current.Seq;
+      return true;
+    }
+
+    // Last visible length this pointer used, else the production default (Q8: 1200 ms).
+    static double DefaultReleaseMs(Motion motion) {
+      return motion.DurationMs > 0.0 ? motion.DurationMs : 1200.0;
     }
 
     static bool SameHeading(float a, float b) {
@@ -3129,27 +3403,100 @@ namespace DshTakeover {
     // exactly proportional to elapsed monotonic time, which is what the timing
     // tests assert; finishing snaps precisely onto the target (no overshoot).
     internal bool Advance(double nowMs) {
-      var expired = new List<string>();
+      // True whenever this step changed what the frame shows. The caller must present that
+      // step even when no row was rewritten: travel arrival, the merge starting, the fade
+      // reaching its end and ghosts expiring are all real visual transitions.
+      bool transition = false;
+      var removals = new List<string>();
       foreach (var pair in motions) {
         var key = pair.Key;
         var motion = pair.Value;
         if (motion.Animating) {
           double t = motion.DurationMs <= 0.0 ? 1.0 : (nowMs - motion.StartMs) / motion.DurationMs;
-          if (t >= 1.0) { motion.X = motion.ToX; motion.Y = motion.ToY; motion.Animating = false; }
+          if (t >= 1.0) {
+            motion.X = motion.ToX; motion.Y = motion.ToY;
+            motion.Animating = false;
+            transition = true;
+          }
           else {
             if (t < 0.0) t = 0.0;
-            motion.X = motion.FromX + (motion.ToX - motion.FromX) * t;
-            motion.Y = motion.FromY + (motion.ToY - motion.FromY) * t;
+            if (motion.Path != null && motion.Path.Count >= 2) {
+              PolylineAt(motion.Path, t, out motion.X, out motion.Y);
+            } else {
+              motion.X = motion.FromX + (motion.ToX - motion.FromX) * t;
+              motion.Y = motion.FromY + (motion.ToY - motion.FromY) * t;
+            }
           }
         }
-        if (motion.Animating && motion.Path != null && motion.Path.Count >= 2) {
-          double pt = motion.DurationMs <= 0.0 ? 1.0 : (nowMs - motion.PathStartMs) / motion.DurationMs;
-          double px, py; PolylineAt(motion.Path, pt, out px, out py); motion.X = px; motion.Y = py;
+        // Start the single pending retarget only once the running segment has landed, then
+        // begin the merge back to a freshly sampled real cursor. No path is ever replayed:
+        // every segment starts at the current rendered position and owns its own deadline.
+        if (!motion.Animating && !motion.Settled && motion.Pending != null) {
+          var next = motion.Pending;
+          motion.Pending = null;
+          motion.FromX = motion.X; motion.FromY = motion.Y;
+          motion.ToX = next.Point.x; motion.ToY = next.Point.y;
+          motion.StartMs = nowMs;
+          motion.DurationMs = next.MotionMs > 0.0 ? next.MotionMs : DefaultReleaseMs(motion);
+          motion.Animating = motion.DurationMs > 0.0;
+          // The pending target may carry its own polyline: it describes this segment only and
+          // is dropped when the next real target replaces it.
+          motion.Path = next.Path != null && next.Path.Count >= 2 ? next.Path : null;
+          transition = true;
+          float pendHeading = HeadingFromPoint(motion.X, motion.Y, new Native.Point((int)Math.Round(motion.ToX), (int)Math.Round(motion.ToY)));
+          if (!float.IsNaN(pendHeading)) {
+            motion.HeadingFrom = motion.Heading; motion.HeadingTo = pendHeading;
+            motion.HeadingStartMs = nowMs; motion.HeadingDurationMs = motion.DurationMs;
+            motion.HeadingActive = motion.DurationMs > 0.0; motion.HeadingTail = false;
+          }
+        }
+        if (motion.ReleaseRequested && !motion.ReleaseStarted && !motion.Animating && motion.Pending == null) {
+          Native.Point cursor;
+          bool sampled;
+          if (Cursor != null) sampled = Cursor(out cursor);
+          else { cursor = default(Native.Point); sampled = false; }
+          motion.ReleaseStarted = true;
+          motion.RemoveWhenHidden = true;
+          if (!sampled) {
+            // Fail closed: no stale fallback point and no unbounded retry. Hide it now and
+            // retire the key so a late row of the same key cannot revive it.
+            if (Report != null) Report("release: cursor sample failed; hiding without merge");
+            motion.Opacity = 0f;
+            motion.OpacityActive = false;
+            motion.HeadingActive = false;
+            motion.Animating = false;
+            motion.Settled = true;
+            removals.Add(key);
+            retired.Add(key);
+            transition = true;
+            continue;
+          } else {
+            transition = true;
+            double ms = motion.ReleaseMotionMs > 0.0 ? motion.ReleaseMotionMs : DefaultReleaseMs(motion);
+            motion.FromX = motion.X; motion.FromY = motion.Y;
+            motion.ToX = cursor.x; motion.ToY = cursor.y;
+            motion.StartMs = nowMs; motion.DurationMs = ms;
+            motion.Animating = ms > 0.0;
+            motion.OpacityFrom = motion.Opacity; motion.OpacityTo = 0f;
+            motion.OpacityStartMs = nowMs; motion.OpacityDurationMs = ms;
+            motion.OpacityActive = true;
+            // The merge keeps whatever restore request the row carried: a released writer
+            // asks for the canonical tip, while a bare fade-only row stays as it is.
+            float mergeHeading = HeadingFromPoint(motion.X, motion.Y, cursor);
+            if (!float.IsNaN(mergeHeading)) {
+              // The tip turns toward the freshly sampled real cursor over the merge itself,
+              // then the arrival tail restores the canonical tip when that was requested.
+              motion.HeadingFrom = motion.Heading; motion.HeadingTo = mergeHeading;
+              motion.HeadingStartMs = nowMs; motion.HeadingDurationMs = ms;
+              motion.HeadingActive = ms > 0.0; motion.HeadingTail = false;
+            }
+          }
         }
         if (motion.HeadingActive) {
           double ht = motion.HeadingDurationMs <= 0.0 ? 1.0 : (nowMs - motion.HeadingStartMs) / motion.HeadingDurationMs;
           if (ht >= 1.0) {
             motion.Heading = motion.HeadingTo; motion.HeadingActive = false;
+            transition = true;
             if (motion.HeadingRestore && Math.Abs(motion.Heading) > 0.01f && !motion.HeadingTail) {
               motion.HeadingFrom = motion.Heading; motion.HeadingTo = 0f;
               motion.HeadingStartMs = nowMs;
@@ -3160,16 +3507,24 @@ namespace DshTakeover {
         }
         if (motion.OpacityActive) {
           double ot = motion.OpacityDurationMs <= 0.0 ? 1.0 : (nowMs - motion.OpacityStartMs) / motion.OpacityDurationMs;
-          if (ot >= 1.0) { motion.Opacity = motion.OpacityTo; motion.OpacityActive = false; }
+          if (ot >= 1.0) { motion.Opacity = motion.OpacityTo; motion.OpacityActive = false; transition = true; }
           else { if (ot < 0.0) ot = 0.0; motion.Opacity = (float)(motion.OpacityFrom + (motion.OpacityTo - motion.OpacityFrom) * ot); }
         }
-        // Release anchors disappear by themselves once tween and fade are done;
-        // the writer may keep the row until its sweep without leaving a ghost.
-        if (motion.RemoveWhenHidden && !motion.Animating && !motion.HeadingActive && !motion.OpacityActive && motion.Opacity <= 0.001f)
-          expired.Add(key);
+        // Settled exactly when both travel and fade finished on real time. Checked after the
+        // fade update so the step that reaches final opacity is the one that settles; the
+        // arrival signal above already asked for that frame, so the next tick is a no-op.
+        if (motion.ReleaseStarted && !motion.Animating && !motion.OpacityActive && motion.Opacity <= 0.001f)
+          motion.Settled = true;
+        // A settled pointer disappears only after the writer drops its row: until then the
+        // row may still be rewritten, and the identity watermarks stay in place.
+        if (motion.Settled && !motion.RowPresent) {
+          removals.Add(key);
+          retired.Add(key);
+          transition = true;
+        }
       }
-      foreach (var key in expired) motions.Remove(key);
-      return expired.Count > 0;
+      foreach (var key in removals) motions.Remove(key);
+      return transition;
     }
 
     internal bool TryGet(string key, out double x, out double y) {
@@ -3206,6 +3561,8 @@ namespace DshTakeover {
     readonly bool allowCapture;
     readonly PointerAnchorResolver anchorResolver = new PointerAnchorResolver();
     readonly MultiPointerAnimator animator = new MultiPointerAnimator();
+    // Hard-clear generation seen in the state file; -1 = none yet (first read only records it).
+    long lastRevision = -1;
     readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     readonly ManualResetEventSlim wake = new ManualResetEventSlim(false);
     readonly UTF8Encoding traceEncoding = new UTF8Encoding(false);
@@ -3237,6 +3594,10 @@ namespace DshTakeover {
       tracePath = Environment.GetEnvironmentVariable("DSH_MULTI_POINTER_FRAME_TRACE");
       screen = SystemInformation.VirtualScreen;
       allowCapture = Environment.GetEnvironmentVariable("DSH_MULTI_POINTER_CAPTURE") == "1";
+      // The animator owns the real-cursor samples (spawn anchors and the deferred merge);
+      // the frame only injects the sampler and the log sink.
+      animator.Cursor = SampleCursor;
+      animator.Report = delegate (string message) { AppendLog(logPath, message); };
       AutoScaleMode = AutoScaleMode.None;
       FormBorderStyle = FormBorderStyle.None;
       ShowInTaskbar = false;
@@ -3430,26 +3791,39 @@ namespace DshTakeover {
       if (IsDisposed || !IsHandleCreated) return;
       double now = clock.Elapsed.TotalMilliseconds;
       bool changed = RefreshTargets(force, now);
-      if (targetVisuals.Count == 0) {
-        animator.Clear();
+      // Nothing visible: hide, but never clear identity/tombstone state here. An empty file is
+      // a natural sweep, not a hard reset; ghosts keep the overlay up until they settle.
+      if (targetVisuals.Count == 0 && !animator.AnyVisible) {
         if (layerVisible) { HideLayer(); layerVisible = false; }
         return;
       }
-      // Expiry inside Advance removes a released marker; that removal still
-      // needs one present so the last painted frame cannot stay on screen.
+      // Expiry inside Advance drops a settled pointer; that removal still needs one
+      // present so the last painted frame cannot stay on screen.
       bool expired = animator.Advance(now);
       if (!changed && !expired && !animator.AnyAnimating && !presentDirty) return;
-      Present(BuildRendered(), now);
+      var rendered = BuildRendered();
+      if (rendered.Count == 0) {
+        // Every live pointer already settled/hidden: clear the layered window instead of
+        // blitting a fully transparent frame every 16 ms.
+        if (layerVisible) { HideLayer(); layerVisible = false; }
+        presentDirty = false;
+        return;
+      }
+      Present(rendered, now);
       presentDirty = false;
     }
 
     bool RefreshTargets(bool force, double now) {
       try {
         if (!File.Exists(statePath)) {
-          if (targetVisuals.Count == 0) return false;
+          // Missing file IS a hard clear (writer gone / mode stopped): drop ghosts, tombstones
+          // and identity watermarks, then hide.
+          bool hadVisible = targetVisuals.Count > 0 || animator.AnyVisible;
           targetVisuals = new List<PointerVisual>();
           animator.Clear();
           anchorResolver.Clear();
+          lastRevision = -1;
+          if (!hadVisible) return false;
           presentDirty = true;
           stateVersion++;
           return true;
@@ -3459,11 +3833,24 @@ namespace DshTakeover {
         lastWrite = info.LastWriteTimeUtc;
         var raw = File.ReadAllText(statePath, Encoding.UTF8);
         var data = new CommandJson().Deserialize<Dictionary<string, object>>(raw);
+        long revision = RevisionOf(data);
+        if (revision >= 0 && lastRevision >= 0 && revision != lastRevision) {
+          // An explicit stop / task switch / unmount bumped the hard-clear generation: drop
+          // everything at once, including ghosts and tombstones. A natural sweep never bumps it.
+          animator.Clear();
+          anchorResolver.Clear();
+          targetVisuals = new List<PointerVisual>();
+          presentDirty = true;
+          stateVersion++;
+          AppendLog(logPath, "state: hard clear revision " + lastRevision + " -> " + revision);
+        }
+        if (revision >= 0) lastRevision = revision;
         object rawPointers = null;
         var items = data != null && data.TryGetValue("pointers", out rawPointers) ? rawPointers as System.Collections.IList : null;
         var targets = new List<MultiPointerAnimator.PointerTarget>();
         int index = 0;
-        if (items == null || items.Count == 0) anchorResolver.Clear();
+        // An empty table only means the writer shows nothing right now (natural sweep).
+        // Identity watermarks stay; only revision or missing-file paths hard-clear them.
         if (items != null) {
           foreach (var rawItem in items) {
             var item = rawItem as Dictionary<string, object>;
@@ -3501,7 +3888,11 @@ namespace DshTakeover {
         // failures hide the pointer (fail closed) and leave a log line.
         var resolved = anchorResolver.Resolve(targets, SampleCursor, delegate (string key) { return animator.ContainsKey(key); }, delegate (string message) { AppendLog(logPath, message); });
         var visuals = new List<PointerVisual>();
+        var seenVisual = new HashSet<string>(StringComparer.Ordinal);
         foreach (var target in resolved) {
+          // release-first resolves to dispatch + release for one key; draw it once, keeping
+          // the request order, so half-transparent layers never stack into a darker triangle.
+          if (target == null || target.Key == null || !seenVisual.Add(target.Key)) continue;
           var monitor = Native.DisplayFromPoint(target.Point);
           visuals.Add(new PointerVisual(target.Key, target.Name, target.Colour, target.Point, monitor, Native.ScaleForDisplay(monitor), target.HeadingDeg, target.Opacity));
         }
@@ -3525,18 +3916,43 @@ namespace DshTakeover {
     // seam is clipped by the monitor it is over at that instant.
     List<PointerVisual> BuildRendered() {
       var list = new List<PointerVisual>(targetVisuals.Count);
+      var seen = new HashSet<string>(StringComparer.Ordinal);
       foreach (var target in targetVisuals) {
         double x, y;
         // A released marker whose tween/fade already expired has no motion any
         // more; skip it instead of resurrecting it at its last written point.
         if (!animator.TryGet(target.Key, out x, out y)) continue;
+        if (!seen.Add(target.Key)) continue;
+        float opacity; if (!animator.TryGetOpacity(target.Key, out opacity)) opacity = target.Opacity;
+        if (opacity <= 0.001f) continue;
         var point = new Native.Point((int)Math.Round(x), (int)Math.Round(y));
         var monitor = Native.DisplayFromPoint(point);
         float heading; if (!animator.TryGetHeading(target.Key, out heading)) heading = float.NaN;
-        float opacity; if (!animator.TryGetOpacity(target.Key, out opacity)) opacity = target.Opacity;
         list.Add(new PointerVisual(target.Key, target.Name, target.Color, point, monitor, Native.ScaleForDisplay(monitor), heading, opacity));
       }
+      // Rows that vanished before their own deadline still own a live motion: keep drawing
+      // them as ghosts (same shape, same palette) until the merge settles, then drop them.
+      foreach (var key in animator.GhostKeys) {
+        if (seen.Contains(key)) continue;
+        double x, y;
+        if (!animator.TryGet(key, out x, out y)) continue;
+        float opacity; if (!animator.TryGetOpacity(key, out opacity)) continue;
+        if (opacity <= 0.001f) continue;
+        string name; Color colour;
+        if (!animator.TryGetLook(key, out name, out colour)) continue;
+        var point = new Native.Point((int)Math.Round(x), (int)Math.Round(y));
+        var monitor = Native.DisplayFromPoint(point);
+        float heading; if (!animator.TryGetHeading(key, out heading)) heading = float.NaN;
+        list.Add(new PointerVisual(key, name, colour, point, monitor, Native.ScaleForDisplay(monitor), heading, opacity));
+      }
       return list;
+    }
+
+    // Hard-clear generation of one state document; -1 when the field is absent.
+    internal static long RevisionOf(Dictionary<string, object> data) {
+      object raw;
+      if (data == null || !data.TryGetValue("revision", out raw) || raw == null) return -1;
+      try { return Convert.ToInt64(raw, System.Globalization.CultureInfo.InvariantCulture); } catch { return -1; }
     }
 
     // Lazily create the one persistent DIB-backed surface. The Bitmap wraps the

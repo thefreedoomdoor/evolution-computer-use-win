@@ -23,7 +23,7 @@ test('pointer spawn/release anchors sample the real cursor without a window', {
     "if ($null -eq $method) { throw 'PointerLifecycleTests.Run missing' }",
     "if ([System.Windows.Forms.Application]::OpenForms.Count -ne 0) { throw 'unexpected WinForms window before lifecycle tests' }",
     "$result = $method.Invoke($null, @())",
-    "if ($result -ne 'POINTER_LIFECYCLE_OK 20') { throw \"Expected all 20 lifecycle checks, got: $result\" }",
+    "if ($result -ne 'POINTER_LIFECYCLE_OK 21') { throw \"Expected all 21 lifecycle checks, got: $result\" }",
     "if ([System.Windows.Forms.Application]::OpenForms.Count -ne 0) { throw 'lifecycle tests opened a WinForms window' }",
     'Write-Output $result',
   ].join('\n');
