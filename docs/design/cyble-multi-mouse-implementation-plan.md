@@ -473,3 +473,18 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - task-165 在隔离临时目录中读取并执行生产入口正文，只替换 `spawn` 与 `tmpdir` 导入到假模块；14 个启动/卸载用例覆盖 disabled、import/export/runtime/writer/mount 失败、单写者、清理、卸载竞态及状态目录保留。
 - 最终 [`npm run typecheck`](<../../artifacts/cyble-validation-20261129/startup-164-165-rerun-1795920502361-typecheck.log>) exit 0；五文件专项 [`160/160`](<../../artifacts/cyble-validation-20261129/startup-164-165-rerun-1795920502361-targeted.tap#L967-L974>)；`npm run build` exit 0；[全量](<../../artifacts/cyble-validation-20261129/startup-164-165-final-1795920547652-full.tap#L5005-L5012>) 829 项、827 pass、0 fail/cancel、2 skip，45,659.3627 ms。跳过项为 Edge 与微信实屏测试。全量同时报告 `POINTER_RENDER_OK 15`、`POINTER_ANIMATION_OK 31`、`POINTER_LIFECYCLE_OK 20`。
 - 验证进程未设置 `ECU_EDGE_TEST`、`ECU_DESKTOP_TEST`、`EVOLUTION_CU_BROKER_PIPE`、`EVOLUTION_CU_ARBITER`；未执行桌面/网页输入，未证明当前宿主 writer/helper 或真实指针可见。真实 2 子 1 孙、A7–A16、Q3–Q5 仍未验收；须由用户按既有 C18 手动重开当前 DSH 后再继续。
+
+## 49. 真实启动错误：Cordis 上下文所有权兼容（2026-11-29 Asia/Shanghai）
+
+- 用户在重开后提供 host/startup fatal：`cannot get property "pointerWriter" without inject`，栈指向 [fc04bd9 原入口第182行](<https://github.com/thefreedoomdoor/evolution-computer-use-win/blob/fc04bd9466509374e72f33cc856f4865a3411813/probes/desktop-multi-pointer/index.mjs#L182>)。这确认本次宿主的首个挂载失败点，不倒推其它宿主代际，也不证明所有覆盖层问题均已定位。
+- 已安装 Cordis 的上下文代理对未声明属性读取报 `without inject`、赋值报 `without provide`；入口不应以 `ctx.pointerWriter` 存放私有状态。上一轮挂载夹具使用普通对象，未覆盖这一宿主约束；离线绿不构成真实挂载通过。
+- 用户选择“实施这处最小修正并补受限上下文回归（推荐）”。task-166 仅修[既有入口](<../../probes/desktop-multi-pointer/index.mjs>)，删除非法上下文存取，复用原 runtime/module 单写者守卫和 attachPointerWriter，并在重复挂载告警中使用核心 logger；task-167 仅修[挂载测试](<../../tests/desktopMultiPointer.test.mjs>)，受限上下文拒绝并记录非法 get/set，检查成功、重复挂载、失败与卸载全路径无越界访问。
+- lead 仅契约、文档、审查和统一门禁；两作者不执行命令、测试或桌面/网页输入。不新增服务/inject/observer/probe/日志系统，不修改 profile/arbiter/marker/native/renderer；保留 F10 错误回传和卸载安全、F3/F7/F8/F9 行为。本节记录实施准备时状态；最终门禁见下一节，未恢复真实输入。
+
+## 50. Cordis 上下文兼容修正：最终离线门禁（2026-11-29 Asia/Shanghai）
+
+- task-166 冻结[生产入口](<../../probes/desktop-multi-pointer/index.mjs#L179-L295>)：完全移除 `ctx.pointerWriter` 的读取、赋值与清理，仅保留原 `runtime[WRITER_OWNER]`、`moduleWriter` 及身份守卫清理；两条重复挂载告警改用已安装 Cordis 支持的核心 `ctx.logger.warn`。启动 Promise 回传、失败回滚、目录删除边界及晚结果不复活不变。
+- task-167 的[受限上下文夹具](<../../tests/desktopMultiPointer.test.mjs#L778-L846>)执行生产正文，仅替换原有 spawn/tmpdir 两个依赖；未知 get/set 按真实报错记录并拒绝，正常生命周期在卸载后断言零非法访问，故 safeCall 吞错也不能掩盖。保留原 14 个 lifecycle 用例，补[代理负例](<../../tests/desktopMultiPointer.test.mjs#L981-L1041>)和[moduleWriter 守卫](<../../tests/desktopMultiPointer.test.mjs#L1227-L1253>)；不将该夹具称为真实 Cordis 宿主启动测试。
+- lead 独立 [`npm run typecheck`](<../../artifacts/cyble-validation-20261129/cordis-166-167-1795922819844-typecheck.log>) exit 0；[五文件专项](<../../artifacts/cyble-validation-20261129/cordis-166-167-1795922819844-targeted.tap#L167-L174>) 162/162、0 fail/cancel/skip，1502.7873 ms。[build](<../../artifacts/cyble-validation-20261129/cordis-166-167-final-1795922938553-build.log>) exit 0；[全量](<../../artifacts/cyble-validation-20261129/cordis-166-167-final-1795922938553-full.tap#L860-L867>) 831 项、829 pass、0 fail/cancel、2 skip，29415.7444 ms。日志沿用 .tap 扩展名，本轮实际为 Node spec reporter，统计以日志原文为准。
+- 跳过仍为 Edge 实机与微信实屏；同轮输出 `POINTER_ANIMATION_OK 31`、`POINTER_LIFECYCLE_OK 20`、`POINTER_RENDER_OK 15`。F3/F7/F8/F9 相关回归包含在全量，未变更其实现或削弱断言。
+- 四个 live/override 环境变量未设置，未启动真实 helper 或发桌面/网页输入，未修改 profile、清 marker/reset unknown/杀 broker。离线门禁不证明当前 DSH 重开成功、writer/helper 健康、应用响应或指针可见性；真实 2 子 1 孙、A7–A16、Q3–Q5 仍待用户按 C18 手动重开后继续。

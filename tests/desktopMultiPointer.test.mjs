@@ -775,11 +775,31 @@ function lifecycleProbeSource() {
     .replace(LIFECYCLE_OS_IMPORT, "import { tmpdir } from '../../fixtures/fake-os.mjs'")
 }
 
+const LIFECYCLE_CONTEXT_RESERVED = ['prototype', 'then']
+
+function isLifecycleSpecialProperty(prop) {
+  return typeof prop === 'symbol' ||
+    LIFECYCLE_CONTEXT_RESERVED.includes(prop) ||
+    parseInt(prop, 10).toString() === prop ||
+    prop.startsWith('_')
+}
+
 function lifecycleContext() {
   const warnings = []
+  const errors = []
   const effects = []
-  const ctx = {
-    pointerWriter: undefined,
+  const illegal = []
+  const logger = {
+    warn(message) {
+      warnings.push(String(message))
+    },
+    error(message) {
+      errors.push(String(message))
+    },
+    info() {},
+    debug() {},
+  }
+  const members = {
     effect(fn) {
       const cleanup = fn()
       assert.equal(typeof cleanup, 'function', 'the production effect must register a teardown function')
@@ -789,18 +809,40 @@ function lifecycleContext() {
     on() {
       return () => {}
     },
-    warn(message) {
-      warnings.push(String(message))
-    },
+    logger,
   }
+  const target = Object.create(null)
+  const ctx = new Proxy(target, {
+    get(value, prop, receiver) {
+      if (isLifecycleSpecialProperty(prop)) return Reflect.get(value, prop, receiver)
+      if (Object.hasOwn(members, prop)) return Reflect.get(members, prop, receiver)
+      illegal.push({ operation: 'get', property: String(prop) })
+      throw new Error('cannot get property "' + String(prop) + '" without inject')
+    },
+    set(value, prop, replacement, receiver) {
+      if (isLifecycleSpecialProperty(prop)) return Reflect.set(value, prop, replacement, receiver)
+      illegal.push({ operation: 'set', property: String(prop) })
+      throw new Error('cannot set property "' + String(prop) + '" without provide')
+    },
+  })
   return {
     ctx,
     warnings,
+    errors,
     effects,
+    illegal,
     teardown() {
       for (const cleanup of effects.splice(0).reverse()) cleanup()
     },
   }
+}
+
+function assertLifecycleContextClean(pack, label = 'the lifecycle context') {
+  assert.deepEqual(
+    pack.illegal,
+    [],
+    label + ': the production probe may only use effect, on and logger; unknown access is recorded even when safeCall swallows the error',
+  )
 }
 
 function lifecycleConfig(root, overrides = {}) {
@@ -932,10 +974,71 @@ async function makeLifecycleHarness(t, options = {}) {
   return h
 }
 
-function assertLifecycleOwnerCleared(h, ctx, runtime) {
-  assert.equal(ctx.pointerWriter, undefined)
+function assertLifecycleOwnerCleared(_h, runtime) {
   if (runtime) assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], undefined)
 }
+
+test('the restricted Cordis context rejects unknown properties and records them even when swallowed', () => {
+  const pack = lifecycleContext()
+  pack.ctx.logger.warn('a real warning')
+  pack.ctx.logger.error('a real error')
+  assert.equal(typeof pack.ctx.on('agent/created', () => {}), 'function')
+  assert.deepEqual(pack.warnings, ['a real warning'])
+  assert.deepEqual(pack.errors, ['a real error'])
+  assertLifecycleContextClean(pack)
+
+  let getError
+  try {
+    void pack.ctx.pointerWriter
+  } catch (error) {
+    getError = error
+  }
+  assert.ok(getError instanceof Error)
+  assert.equal(getError.message, 'cannot get property "pointerWriter" without inject')
+  assert.deepEqual(pack.illegal, [{ operation: 'get', property: 'pointerWriter' }])
+
+  let setError
+  try {
+    pack.ctx.pointerWriter = () => {}
+  } catch (error) {
+    setError = error
+  }
+  assert.ok(setError instanceof Error)
+  assert.equal(setError.message, 'cannot set property "pointerWriter" without provide')
+  assert.deepEqual(pack.illegal, [
+    { operation: 'get', property: 'pointerWriter' },
+    { operation: 'set', property: 'pointerWriter' },
+  ])
+
+  let warnError
+  try {
+    void pack.ctx.warn
+  } catch (error) {
+    warnError = error
+  }
+  assert.ok(warnError instanceof Error)
+  assert.equal(warnError.message, 'cannot get property "warn" without inject')
+
+  const safeCall = (fn) => {
+    try {
+      fn()
+    } catch {}
+  }
+  safeCall(() => pack.ctx.desktopMode)
+  assert.deepEqual(pack.illegal, [
+    { operation: 'get', property: 'pointerWriter' },
+    { operation: 'set', property: 'pointerWriter' },
+    { operation: 'get', property: 'warn' },
+    { operation: 'get', property: 'desktopMode' },
+  ], 'a swallowed unknown access is still recorded')
+
+  pack.illegal.length = 0
+  assert.equal(pack.ctx.then, undefined)
+  assert.equal(pack.ctx.prototype, undefined)
+  assert.equal(pack.ctx._private, undefined)
+  assert.equal(pack.ctx[0], undefined)
+  assertLifecycleContextClean(pack)
+})
 
 test('the probe does nothing when the overlay is disabled', async (t) => {
   const h = await makeLifecycleHarness(t)
@@ -947,6 +1050,7 @@ test('the probe does nothing when the overlay is disabled', async (t) => {
   assert.equal(pack.effects.length, 0)
   assert.equal(h.spawned.length, 0)
   assert.equal(h.writers.length, 0)
+  assertLifecycleContextClean(pack)
 })
 
 test('a built-module import failure rejects apply, starts nothing and leaves no owner', async (t) => {
@@ -969,7 +1073,8 @@ test('a built-module import failure rejects apply, starts nothing and leaves no 
   )
   assert.equal(h.spawned.length, 0)
   assert.equal(h.writers.length, 0)
-  assertLifecycleOwnerCleared(h, pack.ctx, null)
+  assertLifecycleOwnerCleared(h, null)
+  assertLifecycleContextClean(pack)
 })
 
 test('a stale built writer export rejects apply without mounting or spawning', async (t) => {
@@ -988,7 +1093,8 @@ test('a stale built writer export rejects apply without mounting or spawning', a
   )
   assert.equal(h.spawned.length, 0)
   assert.equal(h.writers.length, 0)
-  assertLifecycleOwnerCleared(h, pack.ctx, null)
+  assertLifecycleOwnerCleared(h, null)
+  assertLifecycleContextClean(pack)
 })
 
 test('a writer factory that throws rejects apply without taking ownership or spawning', async (t) => {
@@ -1008,7 +1114,8 @@ test('a writer factory that throws rejects apply without taking ownership or spa
   )
   assert.equal(h.spawned.length, 0)
   assert.equal(h.writers.length, 0)
-  assertLifecycleOwnerCleared(h, pack.ctx, runtime)
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(pack)
 })
 
 test('an unavailable runtime singleton rejects apply without spawning a helper', async (t) => {
@@ -1027,7 +1134,8 @@ test('an unavailable runtime singleton rejects apply without spawning a helper',
   )
   assert.equal(h.spawned.length, 0)
   assert.equal(h.writers.length, 0)
-  assertLifecycleOwnerCleared(h, pack.ctx, null)
+  assertLifecycleOwnerCleared(h, null)
+  assertLifecycleContextClean(pack)
 })
 
 test('a mount failure rolls back ownership and a later mount can still succeed', async (t) => {
@@ -1041,8 +1149,8 @@ test('a mount failure rolls back ownership and a later mount can still succeed',
     h.probe.apply(first.ctx, lifecycleConfig(h.root)),
     (error) => error instanceof Error && error.message.includes('child hook exploded'),
   )
-  assert.equal(first.ctx.pointerWriter, undefined)
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], undefined)
+  assertLifecycleContextClean(first)
   assert.equal(h.kills, 1)
   assert.equal(h.writers.length, 1)
   assert.equal(h.writers[0].record.clear, 1)
@@ -1051,10 +1159,10 @@ test('a mount failure rolls back ownership and a later mount can still succeed',
   const second = lifecycleContext()
   await h.probe.apply(second.ctx, lifecycleConfig(h.root))
   assert.equal(h.writers.length, 2)
-  assert.equal(second.ctx.pointerWriter, h.writers[1])
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], h.writers[1])
   second.teardown()
-  assertLifecycleOwnerCleared(h, second.ctx, runtime)
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(second)
   assert.equal(h.writers[1].record.clear, 1)
   assert.equal(h.kills, 2)
 })
@@ -1069,12 +1177,13 @@ test('a successful mount owns the writer until teardown, which is idempotent', a
   assert.equal(typeof result.then, 'function')
   await result
   const writer = h.writers[0]
-  assert.equal(pack.ctx.pointerWriter, writer)
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], writer)
+  assertLifecycleContextClean(pack)
   assert.equal(h.spawned.length, 1)
   assert.ok(writer.record.flush >= 1)
   pack.teardown()
-  assertLifecycleOwnerCleared(h, pack.ctx, runtime)
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(pack)
   assert.equal(writer.record.clear, 1)
   assert.equal(h.kills, 1)
   pack.teardown()
@@ -1094,23 +1203,53 @@ test('a duplicate apply does not replace the first writer or spawn a second help
   await h.probe.apply(duplicate.ctx, lifecycleConfig(h.root))
   assert.equal(h.writers.length, 1)
   assert.equal(h.spawned.length, 1)
-  assert.equal(duplicate.ctx.pointerWriter, undefined)
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], firstWriter)
   assert.deepEqual(duplicate.warnings, ['desktop-multi-pointer: this runtime already has a pointer writer; not starting a second one'])
+  assertLifecycleContextClean(first)
+  assertLifecycleContextClean(duplicate)
 
   first.teardown()
-  assertLifecycleOwnerCleared(h, first.ctx, runtime)
+  assertLifecycleOwnerCleared(h, runtime)
   const later = lifecycleContext()
   await h.probe.apply(later.ctx, lifecycleConfig(h.root))
   assert.equal(h.writers.length, 2)
   const laterWriter = h.writers[1]
   first.teardown()
-  assert.equal(later.ctx.pointerWriter, laterWriter)
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], laterWriter)
+  assertLifecycleContextClean(later)
   assert.equal(laterWriter.record.clear, 0)
   later.teardown()
-  assertLifecycleOwnerCleared(h, later.ctx, runtime)
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(later)
   assert.equal(laterWriter.record.clear, 1)
+})
+
+test('a second apply against a fresh runtime still refuses the module-wide writer', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const firstRuntime = h.makeRuntime()
+  h.setRuntime(firstRuntime)
+  const first = lifecycleContext()
+  await h.probe.apply(first.ctx, lifecycleConfig(h.root))
+  const firstWriter = h.writers[0]
+  const emptyRuntime = h.makeRuntime()
+  h.setRuntime(emptyRuntime)
+  const duplicate = lifecycleContext()
+  await h.probe.apply(duplicate.ctx, lifecycleConfig(h.root))
+  assert.equal(h.writers.length, 1)
+  assert.equal(h.spawned.length, 1)
+  assert.equal(emptyRuntime[LIFECYCLE_WRITER_SYMBOL], undefined)
+  assert.equal(firstRuntime[LIFECYCLE_WRITER_SYMBOL], firstWriter)
+  assert.deepEqual(duplicate.warnings, ['desktop-multi-pointer: a pointer writer is already mounted in this process; not starting a second one'])
+  assertLifecycleContextClean(first)
+  assertLifecycleContextClean(duplicate)
+
+  first.teardown()
+  assertLifecycleOwnerCleared(h, firstRuntime)
+  assertLifecycleContextClean(first)
+  assertLifecycleContextClean(duplicate)
+  assert.equal(firstWriter.record.clear, 1)
+  assert.equal(h.kills, 1)
 })
 
 test('an unload while the built modules are still importing never mounts or spawns', async (t) => {
@@ -1139,7 +1278,8 @@ test('an unload while the built modules are still importing never mounts or spaw
     assert.equal(await pending, undefined)
     assert.equal(h.spawned.length, 0)
     assert.equal(h.writers.length, 0)
-    assertLifecycleOwnerCleared(h, pack.ctx, null)
+    assertLifecycleOwnerCleared(h, null)
+    assertLifecycleContextClean(pack)
   } finally {
     try {
       if (pack) pack.teardown()
@@ -1180,7 +1320,8 @@ test('a late import rejection after unload resolves apply and never mounts', asy
     assert.equal(await pending, undefined)
     assert.equal(h.spawned.length, 0)
     assert.equal(h.writers.length, 0)
-    assertLifecycleOwnerCleared(h, pack.ctx, null)
+    assertLifecycleOwnerCleared(h, null)
+    assertLifecycleContextClean(pack)
   } finally {
     try {
       if (pack) pack.teardown()
@@ -1225,6 +1366,7 @@ test('a configured stateDir survives success and mount failure, whether pre-exis
     pack.teardown()
     assert.equal(existsSync(stateDir), true, 'a configured directory is never removed by its owner')
     assert.equal(existsSync(join(stateDir, 'sentinel.txt')), true, 'the configured directory keeps its contents')
+    assertLifecycleContextClean(pack)
     return { h, stateDir }
   }
   for (const preExisting of [true, false]) {
@@ -1252,6 +1394,7 @@ test('a default fallback directory that existed before apply is preserved', asyn
   assert.equal(h.writers[0].record.clear, 1)
   assert.equal(existsSync(fallback), true, 'a fallback directory that pre-existed is never removed')
   assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+  assertLifecycleContextClean(pack)
 })
 
 test('the default fallback directory is created and removed by its owner', async (t) => {
@@ -1267,6 +1410,7 @@ test('the default fallback directory is created and removed by its owner', async
   assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
   pack.teardown()
   assert.equal(existsSync(fallback), false)
+  assertLifecycleContextClean(pack)
 })
 
 test('an older teardown does not clear or delete the resources of a newer owner', async (t) => {
@@ -1300,15 +1444,13 @@ test('an older teardown does not clear or delete the resources of a newer owner'
     },
   }
   runtime[LIFECYCLE_WRITER_SYMBOL] = newerWriter
-  pack.ctx.pointerWriter = newerWriter
   pack.teardown()
 
   assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], newerWriter)
-  assert.equal(pack.ctx.pointerWriter, newerWriter)
   assert.equal(oldWriter.record.clear, 0)
   assert.equal(existsSync(fallback), true)
   assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+  assertLifecycleContextClean(pack)
   delete runtime[LIFECYCLE_WRITER_SYMBOL]
-  delete pack.ctx.pointerWriter
   rmSync(fallback, { recursive: true, force: true })
 })

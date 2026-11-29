@@ -179,22 +179,14 @@ function toActionEvent(evt) {
 function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   // Single-writer mount guard. The probe owns the state file, so a second mount must not attach a
   // competing writer (which would overwrite the live state of the instance that got there first).
-  if (ctx && ctx.pointerWriter) {
-    safeCall(() => {
-      if (typeof ctx.warn === 'function') ctx.warn('desktop-multi-pointer: pointer writer already mounted; not starting a second one')
-    })
-    return
-  }
+  // The runtime symbol and the module-level writer are the only ownership records this probe keeps;
+  // the Cordis context is not used to store a writer.
   if (runtime && runtime[WRITER_OWNER]) {
-    safeCall(() => {
-      if (typeof ctx.warn === 'function') ctx.warn('desktop-multi-pointer: this runtime already has a pointer writer; not starting a second one')
-    })
+    logWarn(ctx, 'desktop-multi-pointer: this runtime already has a pointer writer; not starting a second one')
     return
   }
   if (moduleWriter) {
-    safeCall(() => {
-      if (typeof ctx.warn === 'function') ctx.warn('desktop-multi-pointer: a pointer writer is already mounted in this process; not starting a second one')
-    })
+    logWarn(ctx, 'desktop-multi-pointer: a pointer writer is already mounted in this process; not starting a second one')
     return
   }
 
@@ -253,7 +245,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
 
   // Registered before this instance writes any ownership pointer. A failure from here on (a spawn
   // whose exit hook throws, for example) rolls back through this same cleanup instead of leaving
-  // ctx.pointerWriter, moduleWriter or runtime[WRITER_OWNER] pinned to a writer nobody owns.
+  // moduleWriter or runtime[WRITER_OWNER] pinned to a writer nobody owns.
   const disposeMount = () => {
     active = false
     stopHelper()
@@ -289,11 +281,6 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     } catch {
       /* ignore */
     }
-    try {
-      if (ctx.pointerWriter === writer) delete ctx.pointerWriter
-    } catch {
-      /* ignore */
-    }
     // Only the fallback directory this instance itself made is removed, and only while the writer
     // still belongs to this instance: a configured stateDir is the user's, a pre-existing directory
     // is not ours, and a directory a newer instance now owns is not ours either.
@@ -303,7 +290,6 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   }
   cleanups.push(disposeMount)
 
-  ctx.pointerWriter = writer
   moduleWriter = writer
   try {
     if (runtime) runtime[WRITER_OWNER] = writer
@@ -590,6 +576,13 @@ function bind(ctx, type, handler) {
   } catch {
     return null
   }
+}
+
+function logWarn(ctx, message) {
+  safeCall(() => {
+    const logger = ctx && ctx.logger
+    if (logger && typeof logger.warn === 'function') logger.warn(message)
+  })
 }
 
 function errorText(error) {
