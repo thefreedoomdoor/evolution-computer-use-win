@@ -457,3 +457,19 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - 独立 [横幅专项](<../../artifacts/cyble-validation-20261128/sign-160-161-locale-1795872553180-special.tap#L10-L18>) 6/6 通过、0 失败/跳过；[最终 typecheck](<../../artifacts/cyble-validation-20261128/sign-160-161-locale-1795872553180-typecheck.log>) exit 0；[build](<../../artifacts/cyble-validation-20261128/sign-160-161-1795872688623-build.log>) exit 0。
 - [最终全量](<../../artifacts/cyble-validation-20261128/sign-160-161-1795872688623-full.tap#L844-L851>) 815 项、813 通过、0 失败/取消、2 跳过，50760.9453ms。跳过为 Edge/微信 live 测试；绘制 POINTER_RENDER_OK 15、动画 POINTER_ANIMATION_OK 31、生命周期 POINTER_LIFECYCLE_OK 20 通过。F3 的 orphan/marker/unknown 阻断、F7 的矛盾身份拒绝与无点坐标、F8 的 lazy 身份绑定相关回归在同轮通过；这不是当前宿主真机验收。
 - lead 只审查、文档和独立测试，实现全部由上述子 Agent 编写。阶段提交仅含生产助手、专项测试、离线夹具和本方案；本地项目卡/验收目录不夹带。真实桌面尚未恢复输入，multi_mouse 已关闭，默认 marker/unknown 未清理；下一步须确保当前宿主加载修复，再继续原 2 子 1 孙及 A7–A16/Q3–Q5 验收。
+
+## 47. 覆盖层既有启动链的最小可观察性修正（2026-11-28 Asia/Shanghai）
+
+- 用户选择‘修正既有错误回传并补挂载回归（推荐）’。本轮只调整[现有多指针入口](<../../probes/desktop-multi-pointer/index.mjs>)的apply/effect启动与必要回滚，及[挂载回归](<../../tests/desktopMultiPointer.test.mjs>)；不新增service、observer、probe或日志系统，不改profile、输入仲裁、marker、native身份或renderer。
+- task-164由input-architect写生产、task-165由gateway-architect写测试，写域不重叠；lead只负责契约、文档、diff与统一离线门禁。两作者不运行命令/测试或电脑输入，先交契约再编辑。
+- 已证的静态缺口是detached启动Promise失败被本地catch吞，apply未返回该链，因而active清单不证明writer/helper就绪；当前实例实际失败分支仍未知。本轮先使现有初始化失败可见，不能提前称覆盖层或真机验收已修复。
+- 保留F1/F2造型与200ms动画、F3 FIFO/unknown/marker、F7身份/物理点、F8 lazy caller及F9同步取消；覆盖built-only失败不启动、成功挂载与卸载、初始化中卸载不复活、部分失败回滚及单写者。待文件冻结后由lead运行typecheck、专项、build、全量；当前profile重载仍由用户手动。
+- lead已批准的具体形态：apply同步通过ctx.effect登记幂等teardown，再直接返回原动态导入/校验/mount启动Promise；失败走同一回滚并拒绝，卸载后晚到结果不复活。拒绝新增config.modules/config.spawn生产测试注入口；回归只在测试侧隔离依赖、执行从生产文件读取的启动正文。
+- 本轮保留既有helper spawn/重启及首flush、订阅等best-effort行为；这不构成helper健康或覆盖层ready保证。必要部分失败回滚必须身份守卫且不能因提前清理而删除未创建、非本实例所有的目录。
+
+## 48. 启动链可观察性修正：最终离线门禁（2026-11-29 Asia/Shanghai）
+
+- task-164 冻结生产改动：`apply` 同步注册幂等 teardown，并返回原启动 Promise；built 模块导入/导出、runtime 或必要 mount 失败会回滚并向宿主拒绝，卸载后晚到结果不再挂载。helper 启动/重启及首 flush、订阅仍保留既有 best-effort，不将其描述为 ready。
+- task-165 在隔离临时目录中读取并执行生产入口正文，只替换 `spawn` 与 `tmpdir` 导入到假模块；14 个启动/卸载用例覆盖 disabled、import/export/runtime/writer/mount 失败、单写者、清理、卸载竞态及状态目录保留。
+- 最终 [`npm run typecheck`](<../../artifacts/cyble-validation-20261129/startup-164-165-rerun-1795920502361-typecheck.log>) exit 0；五文件专项 [`160/160`](<../../artifacts/cyble-validation-20261129/startup-164-165-rerun-1795920502361-targeted.tap#L967-L974>)；`npm run build` exit 0；[全量](<../../artifacts/cyble-validation-20261129/startup-164-165-final-1795920547652-full.tap#L5005-L5012>) 829 项、827 pass、0 fail/cancel、2 skip，45,659.3627 ms。跳过项为 Edge 与微信实屏测试。全量同时报告 `POINTER_RENDER_OK 15`、`POINTER_ANIMATION_OK 31`、`POINTER_LIFECYCLE_OK 20`。
+- 验证进程未设置 `ECU_EDGE_TEST`、`ECU_DESKTOP_TEST`、`EVOLUTION_CU_BROKER_PIPE`、`EVOLUTION_CU_ARBITER`；未执行桌面/网页输入，未证明当前宿主 writer/helper 或真实指针可见。真实 2 子 1 孙、A7–A16、Q3–Q5 仍未验收；须由用户按既有 C18 手动重开当前 DSH 后再继续。

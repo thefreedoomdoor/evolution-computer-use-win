@@ -60,76 +60,72 @@ export function pointerLabel(agent, ordinal) {
  * the cursor, and never fabricates a 0,0 origin.
  *
  * The writer implementation is loaded ONLY from the built ../../lib/desktop/pointerState.js.
- * If that artifact is missing, empty or stale the probe warns and fails closed: it starts no
- * writer and no renderer helper, and it never falls back to src, in-process compilation or a
- * scripted trajectory.
+ * If that artifact is missing, empty or stale, or the multi-mouse runtime is unavailable, the probe
+ * fails closed by rejecting the plugin apply: it starts no writer and no renderer helper, and it
+ * never falls back to src, in-process compilation or a scripted trajectory. That contract covers
+ * startup only: not every error raised after a mount succeeded is reported this way.
  */
 export function apply(ctx, config = {}) {
   if (config.enabled === false) return
-  ctx.effect(() => {
-    let closed = false
-    const cleanups = []
-    const teardown = () => {
-      closed = true
-      const pending = cleanups.splice(0).reverse()
-      for (const fn of pending) {
-        try {
-          fn()
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    // Fail closed when the built writer artifact is absent or stale: no src fallback, no
-    // in-process compilation, no writer and no renderer helper are started in that case.
-    const warn = (message) => {
+  let closed = false
+  const cleanups = []
+  const teardown = () => {
+    if (closed) return
+    closed = true
+    const pending = cleanups.splice(0).reverse()
+    for (const fn of pending) {
       try {
-        if (typeof ctx.warn === 'function') {
-          ctx.warn(message)
-          return
-        }
-      } catch {
-        /* fall through to console */
-      }
-      try {
-        if (typeof console !== 'undefined' && typeof console.warn === 'function') console.warn(message)
+        fn()
       } catch {
         /* ignore */
       }
     }
-    Promise.all([
+  }
+  // Registered before the first await: the fiber can unload while the built modules are still being
+  // imported, and this teardown is what tells the startup below to stop instead of mounting.
+  ctx.effect(() => teardown)
+  // Returned rather than awaited inside an effect: Cordis awaits what apply returns, so a startup
+  // failure reaches the host as a failed fiber and is logged, instead of being swallowed by the
+  // effect body. A failure that happens after an unload is not reported again.
+  return startup(ctx, config, cleanups, () => closed).catch((err) => {
+    const wasClosed = closed
+    teardown()
+    if (wasClosed) return
+    throw err
+  })
+}
+
+async function startup(ctx, config, cleanups, isClosed) {
+  let runtimeMod
+  let writerMod
+  try {
+    ;[runtimeMod, writerMod] = await Promise.all([
       import('../../plugin/lib/multi-mouse-runtime.mjs'),
       import('../../lib/desktop/pointerState.js'),
     ])
-      .then(([runtimeMod, writerMod]) => {
-        if (closed) return
-        const createPointerStateWriter = writerMod && writerMod.createPointerStateWriter
-        if (typeof createPointerStateWriter !== 'function') {
-          throw new Error(
-            'built lib/desktop/pointerState.js has no createPointerStateWriter export (stale or empty build) - run npm run build',
-          )
-        }
-        const runtime =
-          runtimeMod && typeof runtimeMod.getMultiMouseRuntime === 'function' ? runtimeMod.getMultiMouseRuntime() : null
-        // Without the runtime bus the probe can never receive an action event; starting a writer
-        // and renderer helper anyway would leave an empty overlay process behind.
-        if (!runtime || typeof runtime.subscribe !== 'function') {
-          warn('desktop-multi-pointer: multi-mouse runtime singleton is unavailable; pointer overlay disabled (no writer/helper started)')
-          return
-        }
-        mount(ctx, config, runtime, createPointerStateWriter, cleanups)
-      })
-      .catch((err) => {
-        if (closed) return
-        const message = err && err.message ? err.message : String(err)
-        warn(
-          'desktop-multi-pointer: pointer overlay disabled: ' +
-            message +
-            ' - the built module is required (run npm run build); no src fallback is attempted',
-        )
-      })
-    return teardown
-  })
+  } catch (err) {
+    // Keep the original failure as the cause: the built artifacts are the only accepted source.
+    throw new Error('desktop-multi-pointer: built modules are required (run npm run build): ' + errorText(err), {
+      cause: err,
+    })
+  }
+  if (isClosed()) return
+  const createPointerStateWriter = writerMod && writerMod.createPointerStateWriter
+  if (typeof createPointerStateWriter !== 'function') {
+    throw new Error(
+      'built lib/desktop/pointerState.js has no createPointerStateWriter export (stale or empty build) - run npm run build',
+    )
+  }
+  const runtime =
+    runtimeMod && typeof runtimeMod.getMultiMouseRuntime === 'function' ? runtimeMod.getMultiMouseRuntime() : null
+  // Without the runtime bus the probe can never receive an action event; starting a writer and
+  // renderer helper anyway would leave an empty overlay process behind. That is a startup failure
+  // the host has to see, not a warning that leaves the fiber looking active.
+  if (!runtime || typeof runtime.subscribe !== 'function') {
+    throw new Error('desktop-multi-pointer: multi-mouse runtime singleton is unavailable; pointer overlay not started')
+  }
+  if (isClosed()) return
+  mount(ctx, config, runtime, createPointerStateWriter, cleanups)
 }
 
 function finitePoint(p) {
@@ -205,6 +201,9 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   const runtimeStatePath =
     runtime && typeof runtime.pointerStatePath === 'function' ? safeCall(() => runtime.pointerStatePath()) : null
   const ownStateDir = !config.statePath && typeof runtimeStatePath !== 'string'
+  // The fallback directory under tmpdir() is the only one this probe may delete. A stateDir the
+  // caller configured belongs to the user, even when this instance had to create it.
+  const removableStateDir = ownStateDir && !config.stateDir
   const stateDir = config.stateDir || (ownStateDir ? join(tmpdir(), 'dsh-multi-pointer-' + process.pid) : '')
   const statePath = config.statePath || (typeof runtimeStatePath === 'string' ? runtimeStatePath : join(stateDir, 'state.json'))
   const logPath = config.logPath || join(stateDir || tmpdir(), 'helper.log')
@@ -236,6 +235,74 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     modeEpoch: typeof config.modeEpoch === 'function' ? config.modeEpoch : selectedModeEpoch,
     defaultLabel: (_actor, ordinal) => 'Agent ' + ordinal,
   })
+  let active = true
+  let nextOrdinal = 0
+  let helper = null
+  let helperAttempts = 0
+  let restartTimer = null
+  let sweepTimer = null
+  let interval = null
+  let unsubscribe = []
+  let detachWriter = null
+  let attachedWriter = false
+  let createdStateDir = false
+  const agentById = new Map()
+  const ordinalByKey = new Map()
+  const actorByKey = new Map()
+  let lastMode = null
+
+  // Registered before this instance writes any ownership pointer. A failure from here on (a spawn
+  // whose exit hook throws, for example) rolls back through this same cleanup instead of leaving
+  // ctx.pointerWriter, moduleWriter or runtime[WRITER_OWNER] pinned to a writer nobody owns.
+  const disposeMount = () => {
+    active = false
+    stopHelper()
+    if (sweepTimer) {
+      clearTimeout(sweepTimer)
+      sweepTimer = null
+    }
+    if (interval) {
+      clearInterval(interval)
+      interval = null
+    }
+    for (const off of unsubscribe.splice(0)) {
+      try {
+        off()
+      } catch {
+        /* ignore */
+      }
+    }
+    // Only clear the shared state file while this instance still owns it; a later mounted
+    // instance must never lose its rows to an older instance's teardown.
+    const ownsState = moduleWriter === writer && (!runtime || runtime[WRITER_OWNER] === writer)
+    if (ownsState) safeCall(() => writer.clear())
+    if (moduleWriter === writer) moduleWriter = null
+    if (typeof detachWriter === 'function') {
+      try {
+        detachWriter()
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (runtime && runtime[WRITER_OWNER] === writer) delete runtime[WRITER_OWNER]
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (ctx.pointerWriter === writer) delete ctx.pointerWriter
+    } catch {
+      /* ignore */
+    }
+    // Only the fallback directory this instance itself made is removed, and only while the writer
+    // still belongs to this instance: a configured stateDir is the user's, a pre-existing directory
+    // is not ours, and a directory a newer instance now owns is not ours either.
+    if (ownsState && removableStateDir && createdStateDir && stateDir) {
+      safeCall(() => rmSync(stateDir, { recursive: true, force: true }))
+    }
+  }
+  cleanups.push(disposeMount)
+
   ctx.pointerWriter = writer
   moduleWriter = writer
   try {
@@ -244,18 +311,13 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     /* ignore */
   }
 
-  let active = true
-  let nextOrdinal = 0
-  let helper = null
-  let helperAttempts = 0
-  let restartTimer = null
-  let sweepTimer = null
-  const agentById = new Map()
-  const ordinalByKey = new Map()
-  const actorByKey = new Map()
-  let lastMode = null
-
-  if (ownStateDir) safeCall(() => mkdirSync(stateDir, { recursive: true }))
+  if (ownStateDir) {
+    // mkdirSync with recursive answers with the path it created, and undefined when the directory
+    // was already there (including a race where another actor created it first). Only that answer
+    // marks the directory as this instance's own.
+    const made = safeCall(() => mkdirSync(stateDir, { recursive: true }))
+    createdStateDir = typeof made === 'string'
+  }
   safeCall(() => writer.flush())
 
   function stopHelper() {
@@ -468,7 +530,6 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     scheduleSweep()
   }
 
-  const unsubscribe = []
   function subscribe(type, handler) {
     if (!runtime || typeof runtime.subscribe !== 'function') return
     try {
@@ -485,8 +546,6 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   subscribe('mode', handleMode)
   subscribe('actor-disposed', handleActorDisposed)
 
-  let detachWriter = null
-  let attachedWriter = false
   if (runtime && typeof runtime.attachPointerWriter === 'function') {
     detachWriter = safeCall(() => runtime.attachPointerWriter(writer))
     attachedWriter = typeof detachWriter === 'function'
@@ -514,53 +573,13 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
   if (bindCreated) cleanups.push(bindCreated)
   if (bindDisposed) cleanups.push(bindDisposed)
 
-  const interval = setInterval(() => {
+  interval = setInterval(() => {
     if (!active) return
     safeCall(() => writer.sweep())
   }, Math.max(200, Math.floor(releaseMs) + 80))
   if (interval && typeof interval.unref === 'function') interval.unref()
 
   startHelper()
-
-  cleanups.push(() => {
-    active = false
-    stopHelper()
-    if (sweepTimer) {
-      clearTimeout(sweepTimer)
-      sweepTimer = null
-    }
-    clearInterval(interval)
-    for (const off of unsubscribe.splice(0)) {
-      try {
-        off()
-      } catch {
-        /* ignore */
-      }
-    }
-    // Only clear the shared state file while this instance still owns it; a later mounted
-    // instance must never lose its rows to an older instance's teardown.
-    const ownsState = moduleWriter === writer && (!runtime || runtime[WRITER_OWNER] === writer)
-    if (ownsState) safeCall(() => writer.clear())
-    if (moduleWriter === writer) moduleWriter = null
-    if (typeof detachWriter === 'function') {
-      try {
-        detachWriter()
-      } catch {
-        /* ignore */
-      }
-    }
-    try {
-      if (runtime && runtime[WRITER_OWNER] === writer) delete runtime[WRITER_OWNER]
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (ctx.pointerWriter === writer) delete ctx.pointerWriter
-    } catch {
-      /* ignore */
-    }
-    if (ownStateDir && stateDir) safeCall(() => rmSync(stateDir, { recursive: true, force: true }))
-  })
 }
 
 function bind(ctx, type, handler) {
@@ -571,6 +590,10 @@ function bind(ctx, type, handler) {
   } catch {
     return null
   }
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function safeCall(fn) {

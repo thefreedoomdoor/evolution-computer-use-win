@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { readFileSync, readdirSync, mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pointerLabel, shouldTrackAgent } from '../probes/desktop-multi-pointer/index.mjs'
@@ -704,4 +704,611 @@ test('output seq strictly increases and sampleMs never decreases over one action
   assert.equal(first(store).x, 140)
   assert.equal(first(store).y, 115)
   assert.equal(first(store).path, undefined)
+})
+
+
+// ---------------------------------------------------------------------------
+// apply() lifecycle harness
+//
+// These tests execute the real production probe body. A temporary mirror keeps
+// its relative module layout, but the two static dependency imports the probe
+// owns are redirected to fixtures: spawn (no real helper may start) and tmpdir
+// (the fallback directory stays inside this test's temporary root). Every other
+// line of the probe is the production text, read from disk unchanged.
+// ---------------------------------------------------------------------------
+
+const LIFECYCLE_PROBE = fileURLToPath(new URL('../probes/desktop-multi-pointer/index.mjs', import.meta.url))
+const LIFECYCLE_CHILD_IMPORT = "import { spawn } from 'node:child_process'"
+const LIFECYCLE_OS_IMPORT = "import { tmpdir } from 'node:os'"
+const LIFECYCLE_WRITER_SYMBOL = Symbol.for('evolution-computer-use.multi-pointer.writerOwner')
+
+const LIFECYCLE_RUNTIME_SOURCE = String.raw`let runtime = null
+export function setRuntime(value) { runtime = value }
+export function getMultiMouseRuntime() { return runtime }
+`
+
+const LIFECYCLE_WRITER_SOURCE = String.raw`let factory = null
+export function setWriterFactory(value) { factory = value }
+export function createPointerStateWriter(options) {
+  if (typeof factory !== 'function') throw new Error('the lifecycle harness has no writer factory')
+  return factory(options)
+}
+`
+
+const LIFECYCLE_CHILD_SOURCE = String.raw`let active = null
+export function setSpawn(value) { active = value }
+export function spawn(...args) {
+  if (typeof active !== 'function') throw new Error('the lifecycle harness has no fake spawn')
+  return active(...args)
+}
+`
+
+const LIFECYCLE_OS_SOURCE = String.raw`let root = null
+export function setTmpdir(value) { root = value }
+export function tmpdir() {
+  if (typeof root !== 'string') throw new Error('the lifecycle harness has no fake tmpdir')
+  return root
+}
+`
+
+function lifecycleDelayedRuntimeSource(key) {
+  return 'await globalThis[' + JSON.stringify(key) + '].promise\n' +
+    'let runtime = null\n' +
+    'export function setRuntime(value) { runtime = value }\n' +
+    'export function getMultiMouseRuntime() { return runtime }\n'
+}
+
+function lifecycleProbeSource() {
+  const production = readFileSync(LIFECYCLE_PROBE, 'utf8')
+  assert.equal(
+    production.split(LIFECYCLE_CHILD_IMPORT).length - 1,
+    1,
+    'the production probe must import child_process.spawn exactly once; the harness must never fall back to a real spawn',
+  )
+  assert.equal(
+    production.split(LIFECYCLE_OS_IMPORT).length - 1,
+    1,
+    'the production probe must import os.tmpdir exactly once; the harness must keep its fallback directory local',
+  )
+  return production
+    .replace(LIFECYCLE_CHILD_IMPORT, "import { spawn } from '../../fixtures/fake-child-process.mjs'")
+    .replace(LIFECYCLE_OS_IMPORT, "import { tmpdir } from '../../fixtures/fake-os.mjs'")
+}
+
+function lifecycleContext() {
+  const warnings = []
+  const effects = []
+  const ctx = {
+    pointerWriter: undefined,
+    effect(fn) {
+      const cleanup = fn()
+      assert.equal(typeof cleanup, 'function', 'the production effect must register a teardown function')
+      effects.push(cleanup)
+      return cleanup
+    },
+    on() {
+      return () => {}
+    },
+    warn(message) {
+      warnings.push(String(message))
+    },
+  }
+  return {
+    ctx,
+    warnings,
+    effects,
+    teardown() {
+      for (const cleanup of effects.splice(0).reverse()) cleanup()
+    },
+  }
+}
+
+function lifecycleConfig(root, overrides = {}) {
+  return {
+    enabled: true,
+    statePath: join(root, 'state', 'state.json'),
+    logPath: join(root, 'state', 'helper.log'),
+    scriptPath: join(root, 'helper.ps1'),
+    ...overrides,
+  }
+}
+
+function lifecycleChild(h, { throwOnHook = false } = {}) {
+  const child = {
+    on(type, fn) {
+      if (throwOnHook) throw new Error('child hook exploded')
+      if (type === 'exit') child.exit = fn
+      return child
+    },
+    kill() {
+      h.kills += 1
+      return true
+    },
+    unref() {},
+  }
+  h.spawned.push(child)
+  return child
+}
+
+async function makeLifecycleHarness(t, options = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-multi-pointer-harness-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }))
+  mkdirSync(join(root, 'probes', 'desktop-multi-pointer'), { recursive: true })
+  mkdirSync(join(root, 'plugin', 'lib'), { recursive: true })
+  mkdirSync(join(root, 'lib', 'desktop'), { recursive: true })
+  mkdirSync(join(root, 'fixtures'), { recursive: true })
+  writeFileSync(join(root, 'probes', 'desktop-multi-pointer', 'index.mjs'), lifecycleProbeSource())
+  writeFileSync(join(root, 'plugin', 'lib', 'multi-mouse-runtime.mjs'), options.runtimeSource ?? LIFECYCLE_RUNTIME_SOURCE)
+  writeFileSync(join(root, 'lib', 'desktop', 'pointerState.js'), options.writerSource ?? LIFECYCLE_WRITER_SOURCE)
+  writeFileSync(join(root, 'fixtures', 'fake-child-process.mjs'), LIFECYCLE_CHILD_SOURCE)
+  writeFileSync(join(root, 'fixtures', 'fake-os.mjs'), LIFECYCLE_OS_SOURCE)
+  const tmpRoot = join(root, 'tmp')
+  mkdirSync(tmpRoot, { recursive: true })
+
+  const h = {
+    root,
+    tmpRoot,
+    probePath: join(root, 'probes', 'desktop-multi-pointer', 'index.mjs'),
+    runtimePath: join(root, 'plugin', 'lib', 'multi-mouse-runtime.mjs'),
+    writerPath: join(root, 'lib', 'desktop', 'pointerState.js'),
+    writers: [],
+    spawned: [],
+    kills: 0,
+    warnings: [],
+    subscriptions: [],
+    attachedWriters: [],
+    storeSize: 0,
+  }
+  h.probe = await import(pathToFileURL(h.probePath).href)
+  h.childModule = await import(pathToFileURL(join(root, 'fixtures', 'fake-child-process.mjs')).href)
+  h.tmpModule = await import(pathToFileURL(join(root, 'fixtures', 'fake-os.mjs')).href)
+  h.tmpModule.setTmpdir(tmpRoot)
+  h.childModule.setSpawn(() => lifecycleChild(h))
+  if (!options.noRuntimeModule) h.runtimeModule = await import(pathToFileURL(h.runtimePath).href)
+  if (!options.noWriterModule) h.writerModule = await import(pathToFileURL(h.writerPath).href)
+  h.setSpawn = (fn) => h.childModule.setSpawn(fn)
+  h.setRuntime = (value) => h.runtimeModule.setRuntime(value)
+  h.setWriterFactory = (fn) => h.writerModule.setWriterFactory(fn)
+  h.makeRuntime = (overrides = {}) => ({
+    pointerStatePath() {
+      return overrides.pointerStatePath
+    },
+    activeRootId() {
+      return 'root-1'
+    },
+    getMode() {
+      return { rootId: 'root-1', enabled: true, task: '', epoch: 1 }
+    },
+    subscribe(type, handler) {
+      h.subscriptions.push({ type, handler })
+      return () => {}
+    },
+    attachPointerWriter(writer) {
+      h.attachedWriters.push(writer)
+      return () => {}
+    },
+    ...overrides,
+  })
+  h.installWriterFactory = () => {
+    h.setWriterFactory((options) => {
+      const record = { clear: 0, flush: 0, dispose: 0 }
+      const writer = {
+        statePath: options.statePath,
+        record,
+        store: { size: () => h.storeSize },
+        spawn() {},
+        ingest() {
+          return false
+        },
+        release() {
+          record.dispose += 1
+        },
+        dispose() {
+          record.dispose += 1
+        },
+        sweep() {
+          return false
+        },
+        clear() {
+          record.clear += 1
+          return true
+        },
+        flush() {
+          record.flush += 1
+          return true
+        },
+        snapshot() {
+          return { pointers: [] }
+        },
+        payload() {
+          return { pointers: [] }
+        },
+      }
+      h.writers.push(writer)
+      return writer
+    })
+  }
+  return h
+}
+
+function assertLifecycleOwnerCleared(h, ctx, runtime) {
+  assert.equal(ctx.pointerWriter, undefined)
+  if (runtime) assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], undefined)
+}
+
+test('the probe does nothing when the overlay is disabled', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  h.setRuntime(h.makeRuntime())
+  const pack = lifecycleContext()
+  const result = h.probe.apply(pack.ctx, { ...lifecycleConfig(h.root), enabled: false })
+  assert.equal(result, undefined)
+  assert.equal(pack.effects.length, 0)
+  assert.equal(h.spawned.length, 0)
+  assert.equal(h.writers.length, 0)
+})
+
+test('a built-module import failure rejects apply, starts nothing and leaves no owner', async (t) => {
+  const h = await makeLifecycleHarness(t, {
+    runtimeSource: 'throw new Error("fixture runtime import exploded")\n',
+    noRuntimeModule: true,
+  })
+  h.installWriterFactory()
+  const pack = lifecycleContext()
+  h.setSpawn(() => {
+    throw new Error('a failed import must never reach spawn')
+  })
+  await assert.rejects(
+    h.probe.apply(pack.ctx, lifecycleConfig(h.root)),
+    (error) =>
+      error instanceof Error &&
+      error.message.includes('desktop-multi-pointer: built modules are required') &&
+      error.cause instanceof Error &&
+      error.cause.message.includes('fixture runtime import exploded'),
+  )
+  assert.equal(h.spawned.length, 0)
+  assert.equal(h.writers.length, 0)
+  assertLifecycleOwnerCleared(h, pack.ctx, null)
+})
+
+test('a stale built writer export rejects apply without mounting or spawning', async (t) => {
+  const h = await makeLifecycleHarness(t, {
+    writerSource: 'export const notTheWriter = true\n',
+    noWriterModule: true,
+  })
+  h.setRuntime(h.makeRuntime())
+  const pack = lifecycleContext()
+  h.setSpawn(() => {
+    throw new Error('a stale writer must never reach spawn')
+  })
+  await assert.rejects(
+    h.probe.apply(pack.ctx, lifecycleConfig(h.root)),
+    (error) => error instanceof Error && error.message.includes('has no createPointerStateWriter export'),
+  )
+  assert.equal(h.spawned.length, 0)
+  assert.equal(h.writers.length, 0)
+  assertLifecycleOwnerCleared(h, pack.ctx, null)
+})
+
+test('a writer factory that throws rejects apply without taking ownership or spawning', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.setWriterFactory(() => {
+    throw new Error('writer factory exploded')
+  })
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  h.setSpawn(() => {
+    throw new Error('a failed writer factory must never reach spawn')
+  })
+  await assert.rejects(
+    h.probe.apply(pack.ctx, lifecycleConfig(h.root)),
+    (error) => error instanceof Error && error.message === 'writer factory exploded',
+  )
+  assert.equal(h.spawned.length, 0)
+  assert.equal(h.writers.length, 0)
+  assertLifecycleOwnerCleared(h, pack.ctx, runtime)
+})
+
+test('an unavailable runtime singleton rejects apply without spawning a helper', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  h.setRuntime(null)
+  const pack = lifecycleContext()
+  h.setSpawn(() => {
+    throw new Error('an unavailable runtime must never reach spawn')
+  })
+  await assert.rejects(
+    h.probe.apply(pack.ctx, lifecycleConfig(h.root)),
+    (error) =>
+      error instanceof Error &&
+      error.message.includes('multi-mouse runtime singleton is unavailable'),
+  )
+  assert.equal(h.spawned.length, 0)
+  assert.equal(h.writers.length, 0)
+  assertLifecycleOwnerCleared(h, pack.ctx, null)
+})
+
+test('a mount failure rolls back ownership and a later mount can still succeed', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  h.setSpawn(() => lifecycleChild(h, { throwOnHook: true }))
+  const first = lifecycleContext()
+  await assert.rejects(
+    h.probe.apply(first.ctx, lifecycleConfig(h.root)),
+    (error) => error instanceof Error && error.message.includes('child hook exploded'),
+  )
+  assert.equal(first.ctx.pointerWriter, undefined)
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], undefined)
+  assert.equal(h.kills, 1)
+  assert.equal(h.writers.length, 1)
+  assert.equal(h.writers[0].record.clear, 1)
+
+  h.setSpawn(() => lifecycleChild(h))
+  const second = lifecycleContext()
+  await h.probe.apply(second.ctx, lifecycleConfig(h.root))
+  assert.equal(h.writers.length, 2)
+  assert.equal(second.ctx.pointerWriter, h.writers[1])
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], h.writers[1])
+  second.teardown()
+  assertLifecycleOwnerCleared(h, second.ctx, runtime)
+  assert.equal(h.writers[1].record.clear, 1)
+  assert.equal(h.kills, 2)
+})
+
+test('a successful mount owns the writer until teardown, which is idempotent', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  const result = h.probe.apply(pack.ctx, lifecycleConfig(h.root))
+  assert.equal(typeof result.then, 'function')
+  await result
+  const writer = h.writers[0]
+  assert.equal(pack.ctx.pointerWriter, writer)
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], writer)
+  assert.equal(h.spawned.length, 1)
+  assert.ok(writer.record.flush >= 1)
+  pack.teardown()
+  assertLifecycleOwnerCleared(h, pack.ctx, runtime)
+  assert.equal(writer.record.clear, 1)
+  assert.equal(h.kills, 1)
+  pack.teardown()
+  assert.equal(writer.record.clear, 1)
+  assert.equal(h.kills, 1)
+})
+
+test('a duplicate apply does not replace the first writer or spawn a second helper', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const first = lifecycleContext()
+  await h.probe.apply(first.ctx, lifecycleConfig(h.root))
+  const firstWriter = h.writers[0]
+  const duplicate = lifecycleContext()
+  await h.probe.apply(duplicate.ctx, lifecycleConfig(h.root))
+  assert.equal(h.writers.length, 1)
+  assert.equal(h.spawned.length, 1)
+  assert.equal(duplicate.ctx.pointerWriter, undefined)
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], firstWriter)
+  assert.deepEqual(duplicate.warnings, ['desktop-multi-pointer: this runtime already has a pointer writer; not starting a second one'])
+
+  first.teardown()
+  assertLifecycleOwnerCleared(h, first.ctx, runtime)
+  const later = lifecycleContext()
+  await h.probe.apply(later.ctx, lifecycleConfig(h.root))
+  assert.equal(h.writers.length, 2)
+  const laterWriter = h.writers[1]
+  first.teardown()
+  assert.equal(later.ctx.pointerWriter, laterWriter)
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], laterWriter)
+  assert.equal(laterWriter.record.clear, 0)
+  later.teardown()
+  assertLifecycleOwnerCleared(h, later.ctx, runtime)
+  assert.equal(laterWriter.record.clear, 1)
+})
+
+test('an unload while the built modules are still importing never mounts or spawns', async (t) => {
+  const key = '__dshMultiPointerLifecycleDeferredResolve'
+  const deferred = {}
+  deferred.promise = new Promise((resolve, reject) => {
+    deferred.resolve = resolve
+    deferred.reject = reject
+  })
+  deferred.promise.catch(() => {})
+  globalThis[key] = deferred
+  let pack
+  let pending
+  try {
+    const h = await makeLifecycleHarness(t, {
+      runtimeSource: lifecycleDelayedRuntimeSource(key),
+      noRuntimeModule: true,
+    })
+    h.installWriterFactory()
+    pack = lifecycleContext()
+    pending = h.probe.apply(pack.ctx, lifecycleConfig(h.root))
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(pack.effects.length, 1)
+    pack.teardown()
+    deferred.resolve()
+    assert.equal(await pending, undefined)
+    assert.equal(h.spawned.length, 0)
+    assert.equal(h.writers.length, 0)
+    assertLifecycleOwnerCleared(h, pack.ctx, null)
+  } finally {
+    try {
+      if (pack) pack.teardown()
+    } catch {}
+    deferred.resolve()
+    if (pending) {
+      try {
+        await pending
+      } catch {}
+    }
+    delete globalThis[key]
+  }
+})
+
+test('a late import rejection after unload resolves apply and never mounts', async (t) => {
+  const key = '__dshMultiPointerLifecycleDeferredReject'
+  const deferred = {}
+  deferred.promise = new Promise((resolve, reject) => {
+    deferred.resolve = resolve
+    deferred.reject = reject
+  })
+  deferred.promise.catch(() => {})
+  globalThis[key] = deferred
+  let pack
+  let pending
+  try {
+    const h = await makeLifecycleHarness(t, {
+      runtimeSource: lifecycleDelayedRuntimeSource(key),
+      noRuntimeModule: true,
+    })
+    h.installWriterFactory()
+    pack = lifecycleContext()
+    pending = h.probe.apply(pack.ctx, lifecycleConfig(h.root))
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(pack.effects.length, 1)
+    pack.teardown()
+    deferred.reject(new Error('late fixture import failed'))
+    assert.equal(await pending, undefined)
+    assert.equal(h.spawned.length, 0)
+    assert.equal(h.writers.length, 0)
+    assertLifecycleOwnerCleared(h, pack.ctx, null)
+  } finally {
+    try {
+      if (pack) pack.teardown()
+    } catch {}
+    deferred.resolve()
+    if (pending) {
+      try {
+        await pending
+      } catch {}
+    }
+    delete globalThis[key]
+  }
+})
+
+test('a configured stateDir survives success and mount failure, whether pre-existing or created', async (t) => {
+  const run = async (preExisting, throwOnHook) => {
+    const h = await makeLifecycleHarness(t)
+    h.installWriterFactory()
+    h.setRuntime(h.makeRuntime())
+    const stateDir = join(h.root, 'configured-state-' + (preExisting ? 'existing' : 'fresh') + '-' + (throwOnHook ? 'fail' : 'ok'))
+    if (preExisting) {
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(join(stateDir, 'sentinel.txt'), 'keep me')
+    }
+    if (throwOnHook) h.setSpawn(() => lifecycleChild(h, { throwOnHook: true }))
+    const pack = lifecycleContext()
+    const config = lifecycleConfig(h.root, { statePath: undefined, stateDir })
+    if (throwOnHook) {
+      await assert.rejects(
+        h.probe.apply(pack.ctx, config),
+        (error) => error instanceof Error && error.message.includes('child hook exploded'),
+      )
+    } else {
+      await h.probe.apply(pack.ctx, config)
+    }
+    assert.equal(existsSync(stateDir), true, 'the configured directory is present after apply')
+    if (preExisting) {
+      assert.equal(existsSync(join(stateDir, 'sentinel.txt')), true, 'a pre-existing sentinel survives apply')
+    } else {
+      writeFileSync(join(stateDir, 'sentinel.txt'), 'created by this instance')
+    }
+    pack.teardown()
+    assert.equal(existsSync(stateDir), true, 'a configured directory is never removed by its owner')
+    assert.equal(existsSync(join(stateDir, 'sentinel.txt')), true, 'the configured directory keeps its contents')
+    return { h, stateDir }
+  }
+  for (const preExisting of [true, false]) {
+    for (const throwOnHook of [false, true]) {
+      const result = await run(preExisting, throwOnHook)
+      assert.equal(existsSync(result.stateDir), true)
+      assert.equal(existsSync(join(result.stateDir, 'sentinel.txt')), true)
+    }
+  }
+})
+
+test('a default fallback directory that existed before apply is preserved', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  h.setRuntime(h.makeRuntime())
+  const fallback = join(h.tmpRoot, 'dsh-multi-pointer-' + process.pid)
+  mkdirSync(fallback, { recursive: true })
+  writeFileSync(join(fallback, 'sentinel.txt'), 'keep the pre-existing fallback')
+  const pack = lifecycleContext()
+  const config = { enabled: true, logPath: join(h.root, 'helper.log'), scriptPath: join(h.root, 'helper.ps1') }
+  await h.probe.apply(pack.ctx, config)
+  assert.equal(h.writers.length, 1)
+  assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+  pack.teardown()
+  assert.equal(h.writers[0].record.clear, 1)
+  assert.equal(existsSync(fallback), true, 'a fallback directory that pre-existed is never removed')
+  assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+})
+
+test('the default fallback directory is created and removed by its owner', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  h.setRuntime(h.makeRuntime())
+  const pack = lifecycleContext()
+  const config = { enabled: true, logPath: join(h.root, 'helper.log'), scriptPath: join(h.root, 'helper.ps1') }
+  await h.probe.apply(pack.ctx, config)
+  const fallback = join(h.tmpRoot, 'dsh-multi-pointer-' + process.pid)
+  assert.equal(existsSync(fallback), true)
+  writeFileSync(join(fallback, 'sentinel.txt'), 'owned by the fallback')
+  assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+  pack.teardown()
+  assert.equal(existsSync(fallback), false)
+})
+
+test('an older teardown does not clear or delete the resources of a newer owner', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  const config = { enabled: true, logPath: join(h.root, 'helper.log'), scriptPath: join(h.root, 'helper.ps1') }
+  await h.probe.apply(pack.ctx, config)
+  const oldWriter = h.writers[0]
+  const fallback = join(h.tmpRoot, 'dsh-multi-pointer-' + process.pid)
+  assert.equal(existsSync(fallback), true)
+  writeFileSync(join(fallback, 'sentinel.txt'), 'belongs to the newer owner')
+
+  const newerWriter = {
+    clear() {
+      throw new Error('the newer writer must not be cleared by the older instance')
+    },
+    store: { size: () => 0 },
+    flush() {},
+    ingest() {},
+    release() {},
+    dispose() {},
+    sweep() {},
+    snapshot() {
+      return { pointers: [] }
+    },
+    payload() {
+      return { pointers: [] }
+    },
+  }
+  runtime[LIFECYCLE_WRITER_SYMBOL] = newerWriter
+  pack.ctx.pointerWriter = newerWriter
+  pack.teardown()
+
+  assert.equal(runtime[LIFECYCLE_WRITER_SYMBOL], newerWriter)
+  assert.equal(pack.ctx.pointerWriter, newerWriter)
+  assert.equal(oldWriter.record.clear, 0)
+  assert.equal(existsSync(fallback), true)
+  assert.equal(existsSync(join(fallback, 'sentinel.txt')), true)
+  delete runtime[LIFECYCLE_WRITER_SYMBOL]
+  delete pack.ctx.pointerWriter
+  rmSync(fallback, { recursive: true, force: true })
 })
