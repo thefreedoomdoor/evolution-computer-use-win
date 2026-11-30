@@ -7,7 +7,8 @@ import { installActivity } from '../plugin/lib/activity.mjs'
 
 function createRuntime() {
   const modes = new Map()
-  const listeners = new Set()
+  const modeListeners = new Set()
+  const actionListeners = new Set()
   let selected = null
   const rt = {
     disposed: 0,
@@ -22,13 +23,18 @@ function createRuntime() {
       if (patch && patch.enabled === true) selected = rootId
       if (next.enabled !== before.enabled || next.task !== before.task) next.epoch = before.epoch + 1
       modes.set(rootId, next)
-      for (const fn of Array.from(listeners)) { try { fn({ rootId, enabled: next.enabled, task: next.task, epoch: next.epoch }) } catch {} }
+      for (const fn of Array.from(modeListeners)) { try { fn({ rootId, enabled: next.enabled, task: next.task, epoch: next.epoch }) } catch {} }
       return next
     },
+    emitAction(evt) {
+      for (const fn of Array.from(actionListeners)) { try { fn(evt) } catch {} }
+      return rt
+    },
     subscribe(type, fn) {
-      if (type !== 'mode') return () => {}
-      listeners.add(fn)
-      return () => { listeners.delete(fn); rt.unsubs += 1 }
+      const set = type === 'mode' ? modeListeners : (type === 'action' ? actionListeners : null)
+      if (!set || typeof fn !== 'function') return () => {}
+      set.add(fn)
+      return () => { if (set.delete(fn)) rt.unsubs += 1 }
     },
     publishRootThinking(rootId, patch) {
       const mode = modes.get(rootId)
@@ -249,11 +255,96 @@ test('switching task epoch drops the previous main thought text', async (t) => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('disposing activity only unsubscribes its mode listener and never disposes shared runtime', async (t) => {
-  const { dir, runtime, host } = setup(t)
+test('disposing activity unsubscribes its mode and action listeners and never disposes the shared runtime', async (t) => {
+  const { dir, file, runtime, host } = setup(t)
   await host.emit('dispose')
-  assert.equal(runtime.disposed, 0)
-  assert.equal(runtime.unsubs, 1)
+  assert.equal(runtime.disposed, 0, 'the settings plugin never disposes the shared runtime')
+  assert.equal(runtime.unsubs, 2, 'both the mode and the action listener are released')
+  const snapshot = readFileSync(file, 'utf8')
+  runtime.emitAction({ rootId: 'root-1', agentId: 'child-a', depth: 1, requestId: 'req-after-dispose', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 })
+  assert.equal(readFileSync(file, 'utf8'), snapshot, 'a disposed plugin no longer reacts to runtime actions')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('a child runtime action wakes the root frame without borrowing child text', async (t) => {
+  const { dir, file, runtime, host } = setup(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  await host.emit('agent/assistant-stream', { agent: childAgent(), frame: { type: 'start', turn: 4, step: 1, attemptId: 'c4' } })
+  await host.emit('agent/assistant-stream', { agent: childAgent(), frame: { type: 'chunk', attemptId: 'c4', chunk: { type: 'reasoning-delta', text: 'CHILD-SECRET' } } })
+  flush(host)
+  assert.equal(readBody(file).active, false, 'a child stream alone never opens the root frame in multi-mouse mode')
+  runtime.emitAction({ rootId: 'root-1', agentId: 'child-a', depth: 1, requestId: 'req-1', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 })
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true, 'a trusted child runtime action opens the root frame itself')
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.indicator, true, 'the in-flight child desktop action shows the activity indicator')
+  assert.equal(body.turn, null, 'no child turn may be borrowed for the root frame')
+  assert.ok(body.progress, 'the root frame keeps an empty progress object for later root text')
+  assert.ok(!body.progress.action, 'a child action never writes the root action label')
+  assert.ok(!body.progress.reasoning, 'a child action never writes root reasoning')
+  assert.equal(JSON.stringify(body).includes('CHILD-SECRET'), false, 'child text never leaks into the activity body')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('repeated phases hold the root frame once and the done phase hands it back to the idle rule', async (t) => {
+  const { dir, file, runtime, host } = setup(t)
+  const clock = useClock(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  const action = (phase, seq, requestId = 'req-1') => runtime.emitAction({ rootId: 'root-1', agentId: 'child-a', depth: 1, requestId: requestId, phase: phase, kind: 'move', seq: seq, lifetime: 1 })
+  action('executing', 1)
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  action('approaching', 2)
+  action('progress', 3)
+  flush(host)
+  assert.equal(readBody(file).active, true, 'repeated phases for one request never double count the hold')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'a request that never reported done outlives the idle window')
+  action('succeeded', 4)
+  flush(host)
+  let body = readBody(file)
+  assert.equal(body.active, true, 'done ends the operation but the frame still follows the idle rule')
+  assert.equal(body.indicator, true)
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true, 'one millisecond before the idle window the frame is still up')
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false, 'exactly one idle window after the last operation the frame hides')
+  action('succeeded', 5)
+  flush(host)
+  assert.equal(readBody(file).active, false, 'a repeated done phase neither reactivates the frame nor throws')
+  action('executing', 1, 'req-2')
+  flush(host)
+  body = readBody(file)
+  assert.equal(body.active, true, 'a new child request can wake the frame again once the map is cleared')
+  assert.equal(body.sessionId, 'root-1')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('actions that are not a trusted child request never wake the root frame', async (t) => {
+  const { dir, file, runtime, host } = setup(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  const ignored = [
+    { rootId: 'root-1', agentId: 'child-a', depth: 0, requestId: 'req-1', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 },
+    { rootId: 'root-1', agentId: 'root-1', depth: 1, requestId: 'req-2', phase: 'executing', kind: 'click', seq: 1, lifetime: 1 },
+    { rootId: 'root-2', agentId: 'child-a', depth: 1, requestId: 'req-3', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 },
+    { rootId: 'root-1', agentId: 'child-a', depth: 1, requestId: '', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 },
+    {},
+  ]
+  for (const evt of ignored) {
+    runtime.emitAction(evt)
+    flush(host)
+    assert.equal(readBody(file).active, false, 'only a trusted direct-child request on the selected root counts')
+    assert.equal(readBody(file).sessionId, null)
+  }
+  runtime.publishMode('root-1', { enabled: false })
+  runtime.emitAction({ rootId: 'root-1', agentId: 'child-a', depth: 1, requestId: 'req-9', phase: 'executing', kind: 'move', seq: 1, lifetime: 1 })
+  flush(host)
+  assert.equal(readBody(file).active, false, 'a disabled multi-mouse root ignores child actions')
+  assert.equal(readBody(file).sessionId, null)
   rmSync(dir, { recursive: true, force: true })
 })
 

@@ -220,6 +220,9 @@ export function installActivity(ctx, file, options) {
   const early = new Map();
   // 只释放本插件自己向 runtime 订阅的监听；共享 runtime 的进程级所有权不属于 settings 插件。
   const runtimeUnsubs = [];
+  // runtime action 的每个子请求 -> 它唤起的 root holder；只用于配对 begin/end，不保存 child 身份。
+  const childOps = new Map();
+  const RUNTIME_DONE_PHASES = new Set(['succeeded', 'cancelled', 'failed', 'uncertain', 'done', 'end', 'cancel', 'settle-done']);
   let multiEpoch = 0; // 已接入过的主思考任务 epoch；任务切换时不能复用旧文本
   let lastThinkingSignature = ''; // Companion.thinking 最近一次同步的内容指纹（避免每秒重复写盘）
 
@@ -467,6 +470,37 @@ export function installActivity(ctx, file, options) {
         });
       }
     } catch { /* Companion 文本同步失败不影响工具/浮窗 */ }
+  }
+
+  /**
+   * runtime 的真实子动作广播：只在当前 selected+enabled root 下，用根 holder 的在途计数
+   * 唤醒主思考框；只记 child request 对应的 holder，不写 child 文本、不把 child 当 root。
+   * 所有分支都不抛异常，不依赖 runtime 的监听器隔离。
+   */
+  function onRuntimeAction(evt) {
+    try {
+      if (!evt || typeof evt !== 'object') return;
+      if (!evt.rootId || !evt.agentId || !evt.requestId) return;
+      if (!Number.isInteger(evt.depth) || evt.depth <= 0) return;
+      if (String(evt.agentId) === String(evt.rootId)) return;
+      const active = activeMulti();
+      if (!active || String(evt.rootId) !== active.rootId) return;
+      const key = String(evt.rootId) + '|' + String(evt.requestId);
+      if (RUNTIME_DONE_PHASES.has(evt.phase)) {
+        const holder = childOps.get(key);
+        if (!holder) return;
+        childOps.delete(key);
+        endRootOp(holder);
+        publish();
+        return;
+      }
+      if (childOps.has(key)) return;
+      const holder = ensureRootHolder(evt.rootId, undefined, undefined);
+      if (!holder) return;
+      beginRootOp(holder, false);
+      childOps.set(key, holder);
+      publish();
+    } catch { /* action 展示失败不影响真实输入链 */ }
   }
 
   /**
@@ -815,6 +849,8 @@ export function installActivity(ctx, file, options) {
     if (runtime && typeof runtime.subscribe === 'function') {
       const off = runtime.subscribe('mode', onRuntimeMode);
       if (typeof off === 'function') runtimeUnsubs.push(off);
+      const offAction = runtime.subscribe('action', onRuntimeAction);
+      if (typeof offAction === 'function') runtimeUnsubs.push(offAction);
     }
   } catch (error) {
     console.error('[evolution-desktop-mode] 订阅多鼠标模式失败：', error);
@@ -838,6 +874,7 @@ export function installActivity(ctx, file, options) {
     owner = undefined;
     lingering = undefined;
     early.clear();
+    childOps.clear();
     try { publish(); } catch { /* 卸载时的写入失败不用管 */ }
   });
   return { publish, refresh: publish };
