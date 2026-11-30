@@ -679,6 +679,44 @@ test('a bare page_click tool name counts as a page action with the page label', 
   assert.equal(readBody(file).active, false)
 })
 
+// 直接子 Agent：会话头声明 origin/parentSession，活动层只能靠这条链解析根（rootOf 不可用时）。
+function childAgentWithHeader(id, parentSession) {
+  return { session: { id: id, header: { origin: 'subagent', parentSession: parentSession } } }
+}
+
+// rootOf 缺失或抛错时，模拟宿主只能通过 agents.get(parentSession) 找回根对象。
+function hostWithoutResidency(host, rootOf) {
+  host.ctx.subagents = rootOf === undefined ? {} : { rootOf: rootOf }
+  host.ctx.get = (name) => {
+    if (name === 'subagents') return host.ctx.subagents
+    // 真实宿主 Agent 一定有 id；parentRootOf 以 parent.id 认定父会话是根。
+    if (name === 'agents') return { get: (id) => (String(id) === 'root-1' ? { ...rootAgent(), id: 'root-1' } : undefined) }
+    return undefined
+  }
+}
+
+async function assertChildDesktopResolvesRoot(t, rootOf) {
+  const { file, runtime, host } = setup(t)
+  runtime.publishMode('root-1', { enabled: true, task: '主任务' })
+  hostWithoutResidency(host, rootOf)
+  const child = childAgentWithHeader('child-a', 'root-1')
+  // 子 Agent 自己的回合文本：既不能变成主框正文，也不能提供回合号。
+  await host.emit('agent/assistant-stream', { agent: child, frame: { type: 'start', turn: 4, step: 1, attemptId: 'c4' } })
+  await host.emit('agent/assistant-stream', { agent: child, frame: { type: 'chunk', attemptId: 'c4', chunk: { type: 'reasoning-delta', text: 'CHILD-SECRET' } } })
+  const call = deferredCall(host, child, 'desktop', 4)
+  await tick()
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true, 'a direct child desktop action wakes the single root main frame')
+  assert.equal(body.sessionId, 'root-1', 'the frame belongs to the root session, never the child session')
+  assert.equal(body.indicator, true, 'a desktop action counts as keyboard/mouse activity')
+  assert.equal(body.turn, null, 'the child turn (4) is never adopted as the root turn')
+  assert.equal(body.turn === 4, false)
+  assert.ok(!JSON.stringify(body.progress).includes('CHILD-SECRET'), 'child reasoning never enters the root frame')
+  assert.ok(!body.progress.action, 'a child action never writes the root action label')
+  await call.release()
+}
+
 test('bare lookalike tool names never activate the frame', async (t) => {
   const { file, host } = setup(t)
   const clock = useClock(t)
@@ -692,4 +730,12 @@ test('bare lookalike tool names never activate the frame', async (t) => {
   clock.now += 1
   flush(host)
   assert.equal(readBody(file).active, false)
+})
+
+test('a direct child desktop action resolves the root session when rootOf is missing', async (t) => {
+  await assertChildDesktopResolvesRoot(t, undefined)
+})
+
+test('a direct child desktop action resolves the root session when rootOf throws', async (t) => {
+  await assertChildDesktopResolvesRoot(t, () => { throw new Error('agent has no active runtime owner') })
 })

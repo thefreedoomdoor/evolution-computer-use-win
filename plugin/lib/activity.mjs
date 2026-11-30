@@ -128,13 +128,50 @@ export function installActivity(ctx, file, options) {
   // 多鼠标任务模式（plugin/lib/multi-mouse-runtime.mjs 的进程单例）。拿不到就照旧单窗逻辑。
   const getMultiMouse = settings0.getMultiMouse || (() => null);
   const multiMouse = () => { try { return getMultiMouse() || null; } catch { return null; } };
-  const rootIdOf = (agent, session) => {
+  const agentsOf = () => {
+    try {
+      const direct = ctx && ctx.agents;
+      if (direct && typeof direct.get === 'function') return direct;
+      const viaGet = ctx && typeof ctx.get === 'function' ? ctx.get('agents') : null;
+      return viaGet && typeof viaGet.get === 'function' ? viaGet : null;
+    } catch { return null; }
+  };
+  // 宿主登记表里的根；拿不到就是拿不到，绝不退回子会话。
+  const hostRootOf = (agent) => {
     try {
       const subs = (ctx && ctx.subagents)
         || (ctx && typeof ctx.get === 'function' ? ctx.get('subagents') : null);
       const root = subs && typeof subs.rootOf === 'function' ? subs.rootOf(agent) : null;
-      if (root && root.id) return String(root.id);
-    } catch { /* 没有 subagents 服务时退回会话 id */ }
+      if (root && root.id) return root;
+    } catch { /* 没有 subagents 服务 */ }
+    return null;
+  };
+  // rootOf 不可用或失败时，只沿真实子会话的 header.parentSession 往上找；父会话不存在就保持未知。
+  const parentRootOf = (agent) => {
+    try {
+      const agents = agentsOf();
+      if (!agents) return null;
+      let current = agent;
+      for (let depth = 0; depth < 8; depth += 1) {
+        const session = current && current.session;
+        const header = session && session.header;
+        if (!header || header.origin !== 'subagent') return null;
+        const parentId = typeof header.parentSession === 'string' ? header.parentSession : '';
+        if (!parentId) return null;
+        const parent = agents.get(parentId);
+        if (!parent || !parent.id) return null;
+        const parentHeader = parent.session && parent.session.header;
+        if (!parentHeader || parentHeader.origin !== 'subagent') return parent;
+        current = parent;
+      }
+    } catch { /* 父会话解析失败就保持未知 */ }
+    return null;
+  };
+  const rootIdOf = (agent, session) => {
+    const root = hostRootOf(agent) || parentRootOf(agent);
+    if (root && root.id) return String(root.id);
+    const header = agent && agent.session && agent.session.header;
+    if (header && header.origin === 'subagent') return null;
     return session && session.id ? String(session.id) : null;
   };
   // 当前“本任务”的根：必须同时是 runtime 显式选中的 root 且处于 enabled。
@@ -151,14 +188,12 @@ export function installActivity(ctx, file, options) {
     return { runtime: runtime, rootId: String(rootId), mode: mode };
   };
 
-  // 根对象的可信来源：优先宿主 subagents.rootOf，退化到该会话本身。
+  // 根对象的可信来源：优先宿主 subagents.rootOf，其次真实 parentSession 链，最后仅根会话可退回自身。
   const rootAgentOf = (agent, session) => {
-    try {
-      const subs = (ctx && ctx.subagents)
-        || (ctx && typeof ctx.get === 'function' ? ctx.get('subagents') : null);
-      const root = subs && typeof subs.rootOf === 'function' ? subs.rootOf(agent) : null;
-      if (root && root.id) return root;
-    } catch { /* 没有 subagents 服务时退回会话 */ }
+    const root = hostRootOf(agent) || parentRootOf(agent);
+    if (root && root.id) return root;
+    const header = agent && agent.session && agent.session.header;
+    if (header && header.origin === 'subagent') return null;
     return session && session.id ? { id: String(session.id), session: session } : null;
   };
   const rootTurnOf = (root) => {
