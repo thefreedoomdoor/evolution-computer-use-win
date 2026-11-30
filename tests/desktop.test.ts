@@ -1,7 +1,10 @@
 // tests/desktop.test.ts
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AppEntry } from '../src/apps/index.ts';
 import { createDesktop } from '../src/desktop/desktop.ts';
 
 // 真机上一个进程只有一个跨进程 broker；这些假助手单测不需要跨进程串行，一个进程内的本地闸门就够，也不会拉起任何子进程。
@@ -28,9 +31,9 @@ function fake(windows: typeof WECHAT[], overrides: Record<string, (args: Args) =
   const driver = { call: async (op: string, args: Args = {}) => { calls.push([op, args]); return (answers[op] ?? (() => ({})))(args); } };
   return { calls, driver, ops: () => calls.map(([op]) => op) };
 }
-function setup(windows: typeof WECHAT[] = [TERMINAL, WECHAT], overrides: Record<string, (args: Args) => Args> = {}, running: string[] = []) {
+function setup(windows: typeof WECHAT[] = [TERMINAL, WECHAT], overrides: Record<string, (args: Args) => Args> = {}, running: string[] = [], apps?: { resolve(name: string): AppEntry | undefined }) {
   const f = fake(windows, overrides);
-  return { ...f, desktop: createDesktop({ driver: f.driver, running: async exe => running.includes(exe), settleMs: 0, appearMs: 50 }) };
+  return { ...f, desktop: createDesktop({ driver: f.driver, ...(apps ? { apps } : {}), running: async exe => running.includes(exe), settleMs: 0, appearMs: 50 }) };
 }
 
 test('an open window is pictured; her pixels are mapped to the window and she sees the result', async () => {
@@ -153,9 +156,10 @@ test('running with no window and no tray icon is never launched again', async ()
 
 test('a program that is not running is launched from the Start menu, and the focus goes back', async () => {
   const windows = [TERMINAL];
-  const s = setup(windows, { launch: () => { windows.push(WECHAT); return {}; } });
+  const s = setup(windows, { launch: () => { windows.push(WECHAT); return { pid: WECHAT.pid }; } });
   const opened = await s.desktop.act({ action: 'open', app: '微信' });
   assert.deepEqual(s.calls.find(([op]) => op === 'launch')![1], { appId: 'D:\\微信\\Weixin\\Weixin.exe' });
+  assert.deepEqual(s.calls.find(([op]) => op === 'tree')![1], { pid: WECHAT.pid });
   assert.match(opened.text, /^微信 没开，已经启动；焦点还给了用户原来的窗口。\n/);
 });
 
@@ -275,4 +279,83 @@ test('open with a url goes to the agent browser behind everything and pictures t
   const shot = f.calls.find(([op]) => op === 'shot')!;
   assert.equal(shot[1].hwnd, BROWSER.hwnd, 'the picture is the agent browser window');
   assert.match(result.text, /已在后台浏览器打开 https:\/\/www\.bilibili\.com\/.*前台窗口没有变/);
+});
+
+test('a window the launch itself started is chosen over a larger one that appeared meanwhile', async () => {
+  const STRANGER = { hwnd: 700, pid: 222, exe: 'Stranger', title: '别人的窗口', minimized: false, width: 2400, height: 1400 };
+  const LAUNCHED = { hwnd: 800, pid: 111, exe: 'Demo', title: '演示程序', minimized: false, width: 1200, height: 800 };
+  const windows = [TERMINAL];
+  const s = setup(windows, { launch: () => { windows.push(STRANGER, LAUNCHED); return { pid: LAUNCHED.pid }; } });
+  const opened = await s.desktop.act({ action: 'open', path: 'C:\\Tools\\demo.exe' });
+  assert.match(opened.text, /^已启动 C:\\Tools\\demo\.exe（窗口：演示程序）；看截图确认。/);
+  const shots = s.calls.filter(([op]) => op === 'shot');
+  assert.equal(shots.length, 1);
+  assert.equal((shots[0][1] as { hwnd: number }).hwnd, LAUNCHED.hwnd);
+  assert.deepEqual(s.calls.find(([op]) => op === 'tree')![1], { pid: LAUNCHED.pid });
+  assert.ok(s.ops().indexOf('launch') < s.ops().indexOf('tree'));
+  assert.ok(s.ops().indexOf('tree') < s.ops().indexOf('shot'));
+  assert.equal(s.ops().includes('close'), false);
+});
+
+test('a window opened by a child process of the launch is still adopted', async () => {
+  const LAUNCHED = { hwnd: 800, pid: 111, exe: 'Demo', title: '演示程序', minimized: false, width: 1200, height: 800 };
+  const CHILD = { hwnd: 900, pid: 333, exe: 'Demo', title: '演示程序（子进程）', minimized: false, width: 1200, height: 800 };
+  const windows = [TERMINAL];
+  const s = setup(windows, {
+    launch: () => { windows.push(CHILD); return { pid: LAUNCHED.pid }; },
+    tree: () => ({ pids: [LAUNCHED.pid, CHILD.pid] }),
+  });
+  const opened = await s.desktop.act({ action: 'open', path: 'C:\\Tools\\demo.exe' });
+  assert.match(opened.text, /窗口：演示程序（子进程）/);
+  assert.equal((s.calls.find(([op]) => op === 'shot')![1] as { hwnd: number }).hwnd, CHILD.hwnd);
+  assert.deepEqual(s.calls.find(([op]) => op === 'tree')![1], { pid: LAUNCHED.pid });
+});
+
+test('a launch that will not say which process it started is refused instead of adopting a stranger window', async () => {
+  const STRANGER = { hwnd: 700, pid: 222, exe: 'Stranger', title: '别人的窗口', minimized: false, width: 2400, height: 1400 };
+  const windows = [TERMINAL];
+  const s = setup(windows, { launch: () => { windows.push(STRANGER); return {}; } });
+  await assert.rejects(s.desktop.act({ action: 'open', path: 'C:\\Tools\\demo.exe' }), /系统没有返回启动进程号，为避免操作到别的窗口，这一步没有继续/);
+  assert.equal(s.ops().includes('tree'), false);
+  assert.equal(s.ops().includes('shot'), false);
+  assert.equal(s.ops().includes('close'), false);
+});
+
+test('a launch whose own window never shows does not adopt a larger stranger window', async () => {
+  const STRANGER = { hwnd: 700, pid: 222, exe: 'Stranger', title: '别人的窗口', minimized: false, width: 2400, height: 1400 };
+  const windows = [TERMINAL];
+  const s = setup(windows, { launch: () => { windows.push(STRANGER); return { pid: 111 }; } });
+  await assert.rejects(s.desktop.act({ action: 'open', path: 'C:\\Tools\\demo.exe' }), /启动了 C:\\Tools\\demo\.exe，但 0\.05 秒内没有出现窗口/);
+  assert.equal(s.ops().includes('shot'), false);
+  assert.equal(s.ops().includes('close'), false);
+});
+
+test('a document opened with the default program only adopts a window of the process it started', async () => {
+  const STRANGER = { hwnd: 700, pid: 222, exe: 'Stranger', title: '别人的窗口', minimized: false, width: 2400, height: 1400 };
+  const LAUNCHED = { hwnd: 800, pid: 111, exe: 'Demo', title: '演示程序', minimized: false, width: 1200, height: 800 };
+  const dir = mkdtempSync(join(tmpdir(), 'evolution-cu-desktop-test-'));
+  try {
+    const file = join(dir, 'notes.txt');
+    writeFileSync(file, 'x');
+    const windows = [TERMINAL];
+    const s = setup(windows, { openfile: () => { windows.push(STRANGER, LAUNCHED); return { pid: LAUNCHED.pid }; } });
+    const opened = await s.desktop.act({ action: 'open', file });
+    assert.deepEqual(s.calls.find(([op]) => op === 'openfile')![1], { file });
+    assert.match(opened.text, /^已用默认程序打开 .*notes\.txt（窗口：演示程序）；看截图确认。/);
+    assert.equal((s.calls.find(([op]) => op === 'shot')![1] as { hwnd: number }).hwnd, LAUNCHED.hwnd);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a known program started from its exe path only adopts a window of the process tree it started', async () => {
+  const DEMO: AppEntry = { id: 'demo', name: '演示程序', exe: process.execPath, source: 'app-paths', lastSeen: '2026-01-01T00:00:00.000Z', exists: true };
+  const STRANGER = { hwnd: 700, pid: 222, exe: 'node', title: '另一个 Node 窗口', minimized: false, width: 2400, height: 1400 };
+  const LAUNCHED = { hwnd: 800, pid: 111, exe: 'node', title: 'Node 窗口', minimized: false, width: 1200, height: 800 };
+  const windows = [TERMINAL];
+  const s = setup(windows, { launch: () => { windows.push(STRANGER, LAUNCHED); return { pid: LAUNCHED.pid }; } }, [], { resolve: name => (name === '演示程序' ? DEMO : undefined) });
+  const opened = await s.desktop.act({ action: 'open', app: '演示程序' });
+  assert.deepEqual(s.calls.find(([op]) => op === 'launch')![1], { path: process.execPath, args: '' });
+  assert.match(opened.text, /^演示程序 没开，已经从软件位置表启动；焦点还给了用户原来的窗口。\n/);
+  assert.equal((s.calls.find(([op]) => op === 'shot')![1] as { hwnd: number }).hwnd, LAUNCHED.hwnd);
 });

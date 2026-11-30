@@ -1715,20 +1715,70 @@ function BrowserProfile($expected, $pids) {
   }
 }
 
+# Read-only: the process itself and every descendant, so a launch that hands its window to a child process is still
+# recognised as that launch. One snapshot; at most 8 levels and 128 pids; the root is always included. A tree that
+# cannot be read says only the root rather than guessing a wider set.
+function ProcessTree($rootPid) {
+  [long]$root = 0
+  if (-not [long]::TryParse([string]$rootPid, [ref]$root)) { throw 'tree: pid must be an integer' }
+  if ($root -le 0) { throw 'tree: pid must be positive' }
+  $ids = [System.Collections.Generic.List[long]]::new()
+  $ids.Add($root)
+  $rows = @()
+  try { $rows = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop) }
+  catch { return @{ pids = @($root) } }
+  $byParent = @{}
+  foreach ($row in $rows) {
+    [long]$child = 0
+    [long]$parent = 0
+    if (-not [long]::TryParse([string]$row.ProcessId, [ref]$child)) { continue }
+    if (-not [long]::TryParse([string]$row.ParentProcessId, [ref]$parent)) { continue }
+    if ($child -le 0 -or $parent -le 0) { continue }
+    $key = [string]$parent
+    if (-not $byParent.ContainsKey($key)) { $byParent[$key] = [System.Collections.Generic.List[long]]::new() }
+    if (-not $byParent[$key].Contains($child)) { $byParent[$key].Add($child) }
+  }
+  $seen = @{}
+  $seen[[string]$root] = $true
+  $frontier = [System.Collections.Generic.List[long]]::new()
+  $frontier.Add($root)
+  for ($depth = 1; $depth -le 8; $depth++) {
+    $next = [System.Collections.Generic.List[long]]::new()
+    foreach ($parentPid in $frontier) {
+      $key = [string]$parentPid
+      if (-not $byParent.ContainsKey($key)) { continue }
+      foreach ($child in $byParent[$key]) {
+        $seenKey = [string]$child
+        if ($seen.ContainsKey($seenKey)) { continue }
+        if ($ids.Count -ge 128) { break }
+        $seen[$seenKey] = $true
+        $ids.Add($child)
+        $next.Add($child)
+      }
+      if ($ids.Count -ge 128) { break }
+    }
+    if ($ids.Count -ge 128 -or $next.Count -eq 0) { break }
+    $frontier = $next
+  }
+  return @{ pids = @($ids) }
+}
+
 function Run($op, $a) {
   # One input at a time: remember where a stop would be signalled and forget the last action's coordinates.
   [Desk]::ResetAct([string]$(if ($a) { $a.cancelFile } else { '' }))
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
     'apps' { return @{ apps = @(Get-StartApps | ForEach-Object { @{ name = $_.Name; appId = $_.AppID } }) } }
+    'tree' { return (ProcessTree $a.pid) }
     'launch' {
       if ($a.path) {
         $start = @{ FilePath = [string]$a.path }
         if ($a.args) { $start.ArgumentList = @([string]$a.args) }
-        Start-Process @start
-        return @{}
+        $p = Start-Process @start -PassThru
+        return @{ pid = [int]$(if ($p) { $p.Id } else { 0 }) }
       }
-      Start-Process "shell:AppsFolder\$($a.appId)"; return @{}
+      $p = Start-Process "shell:AppsFolder\$($a.appId)" -PassThru
+      return @{ pid = [int]$(if ($p) { $p.Id } else { 0 }) }
     }
     # ShellExecute: the browser fetches the page itself; no synthetic keys into Chromium.
     'url' { Start-Process -FilePath ([string]$a.url); return @{} }
@@ -1755,7 +1805,10 @@ function Run($op, $a) {
     # Read-only: which of the browser pids the caller got from this browser's own SystemInfo really run on the profile
     # directory it launched with. Not an input: no cancel file, no pointer, no activation.
     'browserProfile' { return BrowserProfile $a.expected $a.pids }
-    'openfile' { Start-Process -FilePath ([string]$a.file); return @{} }
+    'openfile' {
+      $p = Start-Process -FilePath ([string]$a.file) -PassThru
+      return @{ pid = [int]$(if ($p) { $p.Id } else { 0 }) }
+    }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return [Desk]::ActReply() }
     'key' { [Desk]::Key([long]$a.hwnd, [int]$a.vk, [int[]]@($a.modifiers | Where-Object { $null -ne $_ }), [int]$a.hold); return [Desk]::ActReply() }
     'restore' { return @{ restored = [Desk]::Restore([long]$a.hwnd) } }

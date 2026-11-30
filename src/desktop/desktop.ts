@@ -114,6 +114,26 @@ export function createDesktop(deps: {
     const data = await call('windows');
     return { windows: (data.windows as Listed[] | undefined) ?? [], foreground: Number(data.foreground ?? 0) };
   }
+  /** The pid a launch or document open says it started; a launch that will not say is refused rather than guessed. */
+  function startedPid(answer: Record<string, unknown>): number {
+    const value = answer.pid;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+      throw new Error('系统没有返回启动进程号，为避免操作到别的窗口，这一步没有继续');
+    }
+    return value;
+  }
+  /** The process itself and its descendants from the helper's one read-only snapshot; an unreadable tree is only the root. */
+  async function treeOf(pid: number): Promise<Set<number>> {
+    const pids = new Set<number>([pid]);
+    try {
+      const answer = await call('tree', { pid });
+      const list = Array.isArray(answer.pids) ? answer.pids : [];
+      for (const entry of list) {
+        if (typeof entry === 'number' && Number.isInteger(entry) && entry > 0) pids.add(entry);
+      }
+    } catch { /* the tree could not be read: this launch is still its own process, and nothing wider is guessed */ }
+    return pids;
+  }
   function current(): Window {
     if (!window) throw new Error('还没有打开窗口：先 desktop open 一个程序');
     return window;
@@ -176,12 +196,15 @@ export function createDesktop(deps: {
   }
 
   /** Waits for a window of the program to show up, as one does after a click on the tray or a launch. */
-  async function appear(name: string, exe: string | undefined, before: Set<number>): Promise<Listed[]> {
+  async function appear(name: string, exe: string | undefined, before: Set<number>, allowedPids?: Set<number>, treePid?: number): Promise<Listed[]> {
+    const allowed = (entry: Listed) => !allowedPids || allowedPids.has(entry.pid);
     for (const deadline = Date.now() + appearMs; ;) {
+      if (treePid !== undefined && allowedPids) for (const found of await treeOf(treePid)) allowedPids.add(found);
       const { windows } = await list();
-      const fresh = windows.filter(entry => !before.has(entry.hwnd));
-      const mine = windowsNamed(windows, name).length ? windowsNamed(windows, name)
-        : exe ? windows.filter(entry => entry.exe.toLowerCase() === exe.toLowerCase()) : [];
+      const fresh = windows.filter(entry => !before.has(entry.hwnd) && allowed(entry));
+      const named = windowsNamed(windows, name);
+      const mine = (named.length ? named
+        : exe ? windows.filter(entry => entry.exe.toLowerCase() === exe.toLowerCase()) : []).filter(allowed);
       if (mine.length) return mine;
       if (Date.now() >= deadline) return fresh.length === 1 ? fresh : [];
       await pause(Math.min(500, appearMs));
@@ -219,8 +242,8 @@ export function createDesktop(deps: {
     if (known?.exe && existsSync(known.exe)) {
       const exe = known.exe.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
       if (await running(exe)) throw new Error(`${known.name} 开着，但没有窗口，托盘里也找不到它的图标；再启动会多开一个，所以不启动。请用户把它打开。`);
-      await call('launch', { path: known.exe, args: known.args ?? '' });
-      const windows = await appear(known.name, exe, before);
+      const pid = startedPid(await call('launch', { path: known.exe, args: known.args ?? '' }));
+      const windows = await appear(known.name, exe, before, await treeOf(pid), pid);
       if (!windows.length) throw new Error(`${known.name} 启动了，但 ${appearMs / 1000} 秒内没有出现窗口`);
       return { windows, told: `${known.name} 没开，已经从软件位置表启动；${await giveBack(foreground)}\n` };
     }
@@ -230,15 +253,17 @@ export function createDesktop(deps: {
     if (!app) throw new Error(`找不到叫「${name}」的程序：开着的窗口、托盘图标和开始菜单里都没有。不带 app 调 desktop open 看看开着哪些`);
     const exe = executable(app.appId);
     if (exe && await running(exe)) throw new Error(`${app.name} 开着，但没有窗口，托盘里也找不到它的图标；再启动会多开一个，所以不启动。请用户把它打开。`);
-    await call('launch', { appId: app.appId });
-    const windows = await appear(app.name, exe, before);
+    const pid = startedPid(await call('launch', { appId: app.appId }));
+    const windows = await appear(app.name, exe, before, await treeOf(pid), pid);
     if (!windows.length) throw new Error(`${app.name} 启动了，但 ${appearMs / 1000} 秒内没有出现窗口`);
     return { windows, told: `${app.name} 没开，已经启动；${await giveBack(foreground)}\n` };
   }
-  /** Waits for whichever window the launch or document open produced; a new window is not a known title yet. */
-  async function waitFresh(before: Set<number>): Promise<Listed | undefined> {
+  /** Waits for a window produced by this launch's own process tree; a new window is not a known title yet. */
+  async function waitFresh(before: Set<number>, pid: number): Promise<Listed | undefined> {
+    const allowed = new Set<number>([pid]);
     for (const deadline = Date.now() + appearMs; ;) {
-      const fresh = (await list()).windows.filter(entry => !before.has(entry.hwnd) && !entry.minimized && entry.title);
+      for (const found of await treeOf(pid)) allowed.add(found);
+      const fresh = (await list()).windows.filter(entry => !before.has(entry.hwnd) && !entry.minimized && entry.title && allowed.has(entry.pid));
       if (fresh.length) return largest(fresh);
       if (Date.now() >= deadline) return undefined;
       await pause(400);
@@ -253,16 +278,16 @@ export function createDesktop(deps: {
   async function launchPath(path: string): Promise<DesktopResult> {
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
     const exe = path.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
-    await call('launch', { path });
-    const entry = await waitFresh(before);
+    const pid = startedPid(await call('launch', { path }));
+    const entry = await waitFresh(before, pid);
     if (!entry) throw new Error(`启动了 ${path}，但 ${appearMs / 1000} 秒内没有出现窗口`);
     return adopt(entry, exe || path, `已启动 ${path}（窗口：${entry.title}）；看截图确认。`);
   }
   async function openDocument(file: string): Promise<DesktopResult> {
     if (!existsSync(file)) throw new Error(`要打开的文档不存在：${file}`);
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
-    await call('openfile', { file });
-    const entry = await waitFresh(before);
+    const pid = startedPid(await call('openfile', { file }));
+    const entry = await waitFresh(before, pid);
     if (!entry) throw new Error(`用默认程序打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
     return adopt(entry, '文档', `已用默认程序打开 ${file}（窗口：${entry.title}）；看截图确认。`);
   }
