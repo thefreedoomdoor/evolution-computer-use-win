@@ -628,3 +628,68 @@ test('a candidate root id that matches but carries the child session is discarde
   }
   await assertEmptyRootFrame(file, host, clock, () => calls)
 })
+
+test('a bare desktop tool name drives the main frame and its action label', async (t) => {
+  const { file, host } = setup(t)
+  const clock = useClock(t)
+  const call = deferredCall(host, rootAgent(), 'desktop', 1)
+  await tick()
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true, 'a bare desktop name is a real computer action')
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, 1)
+  assert.equal(body.indicator, true, 'a desktop action counts as keyboard/mouse activity')
+  assert.equal(body.progress.tool, 'desktop', 'the frame names the bare tool as-is')
+  assert.equal(body.progress.action, '操作电脑', 'the bare desktop tool gets its human action label')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'an in-flight desktop action holds the frame past the idle window')
+  await call.release()
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})
+
+test('a bare page_click tool name counts as a page action with the page label', async (t) => {
+  const { file, host } = setup(t)
+  const clock = useClock(t)
+  const call = deferredCall(host, rootAgent(), 'page_click', 1)
+  await tick()
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, true, 'a bare page_click is a real computer action')
+  assert.equal(body.sessionId, 'root-1')
+  assert.equal(body.turn, 1)
+  assert.equal(body.indicator, false, 'a page action runs in the background browser and is not keyboard/mouse activity')
+  assert.equal(body.progress.tool, 'page_click', 'the frame names the bare page tool as-is')
+  assert.equal(body.progress.action, '点击网页', 'a bare page_* keeps the page dictionary label')
+  clock.now += 30_001
+  flush(host)
+  assert.equal(readBody(file).active, true, 'an in-flight page action holds the frame past the idle window')
+  await call.release()
+  clock.now += 29_999
+  flush(host)
+  assert.equal(readBody(file).active, true)
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})
+
+test('bare lookalike tool names never activate the frame', async (t) => {
+  const { file, host } = setup(t)
+  const clock = useClock(t)
+  await host.emit('tools/execute', execFor(rootAgent(), 'desktop_extra', 1), async () => ({}))
+  await host.emit('tools/execute', execFor(rootAgent(), 'read_file', 1), async () => ({}))
+  flush(host)
+  const body = readBody(file)
+  assert.equal(body.active, false, 'desktop_extra and read_file are not computer actions')
+  assert.equal(body.sessionId, null)
+  assert.ok(!body.progress, 'no main frame text is written for lookalike tools')
+  clock.now += 1
+  flush(host)
+  assert.equal(readBody(file).active, false)
+})

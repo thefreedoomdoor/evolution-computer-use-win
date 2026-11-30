@@ -26,7 +26,8 @@ export const IDLE_MS = 30000;
 
 /** evolution 自己的桌面/浏览器工具：这些动作一定值得上浮窗。 */
 // inbox_read / desktop_mode 也算：看信箱和切模式都是在操作这台电脑。
-const DESKTOP_TOOL = /^(?:mcp__)?(?:evo-cu-local|evolution-computer-use-win|evolution-computer-use)__(?:desktop|desktop_mode|page_\w+|computer_use|procedure_\w+|inbox_read)$/;
+const DESKTOP_TOOL = /^(?:(?:mcp__)?(?:evo-cu-local|evolution-computer-use-win|evolution-computer-use)__)?(?:desktop|desktop_mode|page_\w+|computer_use|procedure_\w+|inbox_read)$/;
+const PAGE_TOOL = /^(?:.*__)?page_\w+$/;
 
 const LABELS = {
   zh: {
@@ -60,7 +61,7 @@ const lastText = (text, limit) => {
 };
 const tail = (text, limit) => (text.length > limit ? '…' + lastText(text, limit - 1) : text);
 
-const shortName = (name) => String(name === undefined ? '' : name).replace(/^(?:mcp__)?(?:evo-cu-local|evolution-computer-use)__/, '');
+const shortName = (name) => String(name === undefined ? '' : name).replace(/^(?:mcp__)?(?:evo-cu-local|evolution-computer-use-win|evolution-computer-use)__/, '');
 
 /** 工具调用的人话标签：只由工具名和参数形状决定，绝不带上输入的文字、网址、坐标。 */
 export function actionLabel(name, args, locale) {
@@ -683,7 +684,7 @@ export function installActivity(ctx, file, options) {
     const rootId = rootIdOf(exec.agent, session);
     if (runtime && rootId) { try { runtime.observeRoot({ rootId: rootId }); } catch { /* 展示桥失败不影响工具 */ } }
     const active = activeMulti();
-    const isPage = /__page_\w+$/.test(name);
+    const isPage = PAGE_TOOL.test(name);
     if (active) {
       if (String(rootId) !== active.rootId) return next();
       if (String(session.id) !== active.rootId) {
