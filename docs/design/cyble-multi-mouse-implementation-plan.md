@@ -523,3 +523,10 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - lead已完整终审四生产与六测试的最终差异，task-176/177/178/179交付与独立只读报告均已收齐；所有实现由子Agent编写。F1造型/绘制、F2单调截止/真实Path/忙帧/持久DIB、F3仲裁unknown/FIFO/marker、F7/F8可信身份、F9紧急停止、F10挂载所有权相关回归随全量通过，不外推为真机操作或60fps证据。
 - 本轮离线实现：电脑/page在途计数保留唯一根思考框、最后操作结束后30秒收起且普通流不续命；正式视觉派出/移动/归并默认1200ms，当前段固定截止并仅合并一个latest目标，正常结束等待末段后采新cursor归并，显式off/stop即时清除。release-first、最终擦除与跨快照生命期两层防线已走过红绿回归。
 - A17安全关闭本轮新窗、A18主框实屏、A19真实工具1200ms仍待用户手动重开后的复测；完整G9/A7–A16/Q3–Q5及严格像素60fps仍未通过。本轮未新开或关闭任何测试应用，先前零进程快照不声称由lead清理。阶段提交只包含本轮11份已审tracked文件，只推用户指定fork，不含本地项目卡、验收附件或用户数据。
+
+## 54. native 传输下主思考浮窗未启动（2026-11-30 Asia/Shanghai）
+
+- 当前真实 DSH profile 配置为 `toolTransport: native`。只读定位确认 [插件入口](<../../src/plugin.ts#L110-L130>) 的 native 分支安装网关后直接 return，未调用 `startThoughtOverlay`；该启动器此前只存在于 [CLI/MCP 路径](<../../src/cli.ts#L181>) 和 [overlay 实现](<../../src/desktop/overlay.ts#L189>)。因此 `activity.json` 持续更新但没有任何进程读取它并启动 `scripts/windows-takeover.ps1`，右上角主思考框完全不出现。
+- 本轮只修启动链，不改思考框视觉、activity 统计、multi-mouse runtime 或 overlay helper。task-181 仅改 `src/plugin.ts`：native 分支按设置插件的 `defaultDataDir()` 规则（`EVOCU_DATA_DIR` 或 `~/.evolution-computer-use`）解析 `activity.json`，默认启动，`overlayEnabled:false` 不启动，并把 `overlay.stop()` 与 `gateway.dispose()` 放入同一 `ctx.effect` 卸载链。task-182 仅改 `tests/nativeTools.test.ts`：旧 native transport 用例显式关闭浮窗，新增受控回归验证默认启动会生成 `overlay.lock`、dispose 后释放且不弹真实浮窗。
+- 该修复只解释“主思考框为何完全不存在”，不证明 A18 实屏通过，也不改变 A17 新窗安全关闭、A19 真实 1200ms、完整 G9/A7–A16/Q3–Q5 的验收状态。实现与测试均由子 Agent 编写，lead 只做契约、文档和独立门禁。
+- 2026-11-30 本地门禁：`npm run typecheck`、`npm run build` 均 exit 0；[nativeTools.test.ts](<../../tests/nativeTools.test.ts>) 61/61 通过；全量 848 项 846 通过、0 失败、2 个既有实屏 live 用例跳过。日志见 `artifacts/cyble-validation-20261130/overlay-181-182-typecheck.log`、`overlay-181-182-native.tap`、`overlay-181-182-full.tap`。以上仍不等同于 A18 实屏或完整 G9 验收。

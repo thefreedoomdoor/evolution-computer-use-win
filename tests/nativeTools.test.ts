@@ -3,7 +3,8 @@
  * identity checks, the image conversion and the registration lifecycle can all be exercised offline.
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -641,24 +642,108 @@ test('the native transport mounts the gateway without the MCP bridge or the prob
       return dispose;
     },
   };
-  const { apply } = await import('../src/plugin.ts');
-  await apply(ctx as never, {
-    toolTransport: 'native',
-    dataDir: scratch('plugin-transport'),
-    autoInit: false,
-    modeFile: false,
-    stopFile: false,
-    multiMouse: false,
-  });
-  assert.deepEqual(mounted, []);
+  const overlayDir = scratch('plugin-no-overlay');
+  // The overlay takes its activity file (and from it the lock path) from EVOCU_DATA_DIR, not from this plugin's config:
+  // a gateway that ignored overlayEnabled:false would otherwise write into the real home even in this test.
+  const restoreDataDir = pointOverlayAt(overlayDir);
+  const restorePath = shimPowerShell();
+  let disposed = false;
+  try {
+    const { apply } = await import('../src/plugin.ts');
+    await apply(ctx as never, {
+      toolTransport: 'native',
+      dataDir: scratch('plugin-transport'),
+      autoInit: false,
+      modeFile: false,
+      stopFile: false,
+      multiMouse: false,
+      overlayEnabled: false,
+    });
+    assert.deepEqual(mounted, []);
 
-  const root = host.addAgent('session-native');
-  await host.emit('agent/created', { agent: root });
-  assert.ok(host.live(root).includes('computer_use'));
+    // The first overlay tick lands 500ms after the start: give a gateway that ignored the switch time to show itself.
+    await wait(700);
+    assert.equal(
+      existsSync(join(overlayDir, 'overlay.lock')),
+      false,
+      'overlayEnabled:false must not start the thought overlay',
+    );
 
-  // Await the real gateway's disposal so the runtime this test built is fully stopped before the process moves on.
-  for (const dispose of [...disposers].reverse()) await dispose();
-  assert.deepEqual(host.live(root), []);
+    const root = host.addAgent('session-native');
+    await host.emit('agent/created', { agent: root });
+    assert.ok(host.live(root).includes('computer_use'));
+
+    // Await the real gateway's disposal so the runtime this test built is fully stopped before the process moves on.
+    for (const dispose of [...disposers].reverse()) await dispose();
+    disposed = true;
+    assert.deepEqual(host.live(root), []);
+  } finally {
+    if (!disposed) for (const dispose of [...disposers].reverse()) await dispose();
+    restorePath();
+    restoreDataDir();
+  }
+});
+
+test('the native transport starts the thought overlay and releases it on dispose', async () => {
+  const host = new FakeHost();
+  const mounted: unknown[] = [];
+  const disposers: Array<() => unknown> = [];
+  const ctx = {
+    ...host.ctx,
+    plugin(plugin: unknown) {
+      mounted.push(plugin);
+    },
+    effect(effect: () => (() => void) | void) {
+      const dispose = effect();
+      if (typeof dispose === 'function') disposers.push(dispose);
+      return dispose;
+    },
+  };
+  const overlayDir = scratch('plugin-overlay-live');
+  const restoreDataDir = pointOverlayAt(overlayDir);
+  const restorePath = shimPowerShell();
+  try {
+    const { apply } = await import('../src/plugin.ts');
+    await apply(ctx as never, {
+      toolTransport: 'native',
+      dataDir: scratch('plugin-overlay-gateway'),
+      autoInit: false,
+      modeFile: false,
+      stopFile: false,
+      multiMouse: false,
+    });
+    assert.deepEqual(mounted, []);
+
+    // The overlay claims its lock on the first tick. Poll for it and read its holder in the same attempt: a fake helper
+    // that exits on its own only makes the overlay respawn (and keep the lock), so this read must not race it.
+    const lockFile = join(overlayDir, 'overlay.lock');
+    let holder: string | undefined;
+    const deadline = Date.now() + 3000;
+    while (holder === undefined && Date.now() < deadline) {
+      try {
+        holder = readFileSync(lockFile, 'utf8').trim();
+      } catch {
+        holder = undefined;
+      }
+      if (holder === undefined) await wait(25);
+    }
+    assert.equal(holder, String(process.pid), 'the native transport must start the thought overlay under its own lock');
+
+    for (const dispose of [...disposers].reverse()) await dispose();
+    assert.equal(existsSync(lockFile), false, 'disposing the plugin must release the overlay lock');
+
+    // The gateway listener is gone too: an agent created after disposal gets no registration and no runtime.
+    const late = host.addAgent('session-after-dispose');
+    await host.emit('agent/created', { agent: late });
+    await wait(50);
+    assert.deepEqual(host.live(late), [], 'a disposed gateway must not register tools for a later agent');
+    assert.deepEqual(host.registrations, [], 'no tool registration may appear after disposal');
+    // Deliberately no wait for the fake helper to exit: it never answers the close command, so the overlay only kills
+    // it after its own timeout, and this test must not spend that time.
+  } finally {
+    restorePath();
+    restoreDataDir();
+  }
 });
 
 function scratch(name: string): string {
@@ -667,6 +752,42 @@ function scratch(name: string): string {
 
 function wait(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * The thought overlay spawns a real PowerShell helper. These tests must never show a real window, so `powershell.exe` is
+ * replaced on PATH by a copy of cmd.exe: it ignores the helper arguments, draws nothing, and cannot survive a botched
+ * run as a visible overlay. The guard proves the shim is what answers before any test relies on it; a real PowerShell
+ * prints the literal %COMSPEC% instead of expanding it.
+ */
+function shimPowerShell(): () => void {
+  const bin = scratch('plugin-fake-powershell');
+  copyFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'), join(bin, 'powershell.exe'));
+  const previous = process.env.PATH;
+  process.env.PATH = bin;
+  const restore = () => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  };
+  const probe = spawnSync('powershell.exe', ['/c', 'echo', '%COMSPEC%'], { env: { ...process.env, PATH: bin }, encoding: 'utf8' });
+  const output = String(probe.stdout);
+  if (probe.error || probe.status !== 0 || /%COMSPEC%/.test(output) || !/cmd\.exe/i.test(output)) {
+    restore();
+    throw new Error('the fake powershell did not take over PATH, so this test refuses to risk a real helper', {
+      cause: { status: probe.status, error: String(probe.error), stdout: output, stderr: String(probe.stderr) },
+    });
+  }
+  return restore;
+}
+
+/** Point the overlay's activity file (and with it the lock path) at a scratch directory; returns the restore. */
+function pointOverlayAt(dir: string): () => void {
+  const previous = process.env.EVOCU_DATA_DIR;
+  process.env.EVOCU_DATA_DIR = dir;
+  return () => {
+    if (previous === undefined) delete process.env.EVOCU_DATA_DIR;
+    else process.env.EVOCU_DATA_DIR = previous;
+  };
 }
 
 function lifetimeOf(path: string | null): number {

@@ -124,8 +124,30 @@ export async function apply(ctx: any, config: PluginConfig = {}): Promise<void> 
       ...(config.multiMouse === false ? { multiMouse: false } : {}),
       autoInit: config.autoInit !== false,
     });
-    // The gateway's own registrations, runtimes, file polling and stop sign go with the plugin.
-    ctx.effect(() => () => gateway.dispose());
+    // The settings plugin writes activity.json under routes.js defaultDataDir() (EVOCU_DATA_DIR or
+    // ~/.evolution-computer-use); config.dataDir only configures the native gateway, it must not move this file.
+    const activityDir = process.env.EVOCU_DATA_DIR || join(homedir(), '.evolution-computer-use');
+    let overlay: { stop(): void } | undefined;
+    try {
+      if (config.overlayEnabled !== false) {
+        const { startThoughtOverlay } = await import('./desktop/overlay.ts');
+        overlay = startThoughtOverlay({
+          activityFile: join(activityDir, 'activity.json'),
+          log: (text: string) => {
+            try { ctx.logger?.info?.(text); } catch { /* logging must not break the overlay */ }
+          },
+        });
+      }
+      // The overlay helper and the gateway's registrations, runtimes, file polling and stop sign
+      // all go with the plugin.
+      ctx.effect(() => () => {
+        try { overlay?.stop(); } finally { gateway.dispose(); }
+      });
+    } catch (error) {
+      try { overlay?.stop(); } catch { /* keep the startup error */ }
+      gateway.dispose();
+      throw error;
+    }
     return;
   }
   if (config.toolTransport === 'native-probe') {
