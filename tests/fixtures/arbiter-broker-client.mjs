@@ -26,7 +26,7 @@ socket.on('data', chunk => {
     let message;
     try { message = JSON.parse(line); } catch { continue; }
     // 'granted' and 'lost' both carry no body worth keeping beyond the lease id.
-    say({ event: message.op, ...(message.id === undefined ? {} : { lease: message.id }) });
+    say({ event: message.op, ...(message.id === undefined ? {} : { lease: message.id }), ...(message.reason === undefined ? {} : { reason: message.reason }) });
   }
 });
 socket.on('error', () => { /* the test decides what a dead socket means */ });

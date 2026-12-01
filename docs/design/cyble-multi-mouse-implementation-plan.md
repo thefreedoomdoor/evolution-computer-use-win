@@ -585,3 +585,32 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - Q9 落地时发现生产顺序缺陷并已修复：`MultiPointerAnimator.Advance` 原先在到达帧先 `HeadingActive=false` 再走通用 heading 补间，导致归并落点角度冻结在中点（实测 157.5°，应为 225°），尖端落地那刻不指向真实光标。task-195 rev5 在 [windows-takeover.cs](<../../scripts/windows-takeover.cs#L3510-L3520>) 的到达分支先 `motion.Heading = motion.HeadingTo; motion.HeadingActive = false;` 再隐藏，:3516 的原 `HeadingActive = false` 成为无害冗余；通用 heading/tail、透明度、`DefaultReleaseMs`、RowPresent/sweep 与 FIFO/unknown/marker/身份均未改。task-200 rev6 把已删除的 heading 尾巴断言改为 Q9 语义：到达帧即不可见、`Advance(540)` 后 heading 仍为 225°（无尾巴复活），途中 0.5<heading<224.5 与落点 225 的断言未放宽。
 - 最终门禁（lead 实跑，串行 job）：`npm run typecheck` exit 0；五个专项 tests/appearance.test.ts + tests/desktopMultiPointer.test.mjs + tests/desktopPointerAnimation.test.ts + tests/desktopPointerLifecycle.test.ts + tests/multiMousePanelRefresh.test.mjs **78 tests / 78 pass / 0 fail**，含 `POINTER_ANIMATION_OK 41` 与 `POINTER_LIFECYCLE_OK 21`；`npm run build` exit 0；`npm test` 全量 **868 tests / 866 pass / 0 fail / 0 cancel / 2 skip**（30,983.1202ms，两条 skip 为既有 Edge/微信实屏 live）。日志见 D:/evolution-computer-use/artifacts/cyble-validation-20261201/q789-final-typecheck.log、q789-final-targeted.tap、q789-final-build.log、q789-final-full.tap。
 - 门禁只证明离线行为：Q7 审计抑制、Q8 1091ms 与速度设置、Q9 到达即消失都还需要用户完整退出重开后由新助手进程实屏目视；本轮 DSH 宿主仍是旧脚本。A8 同应用并发真机复测、A7/A11/A12/A13/A16 与 Q3–Q5 仍未进行。
+
+## 60. 第三次遗留阻断：孤儿 broker + 陈旧标记受控恢复与自动接管（2026-12-01 Asia/Shanghai）
+
+- 用户完整重开到 GUI http://127.0.0.1:6818（宿主 PID 6900）后，首个真实子 Agent 的 desktop open 立即失败，原文「输入仲裁服务断开了，这一步的结果不明。（source=broker-lost; phase=waiting-grant; reason=marker-create-failed）」，未建窗口、无补动作。这是同类阻断第三次复发（前两次为 .phase2b-backup-3/-4）。
+- 只读证据链：活动标记 evolution-cu-arbiter-lease-2caad7ea2955e5b184c111c09f135750b3bdcec5.marker 为 139 B、写于 2026-11-30T15:27:27.7693599Z、SHA256 0261EB0C…181A，内容 pid=5988，而该进程早已不存在；默认管道仍存在，其服务端为孤儿 broker PID 27684（DeepSeek Harness.exe、父进程 12680 已退出、命令行 3716 字符、SHA256 BAEAB010…B8C8 与本项 BROKER_SOURCE 一致），该 broker 首笔授予即自我 fenced，permanently 拒绝；本代 broker 又因管道被占无法监听。
+- 用户授权（卡 cyble-stale-broker-third-20261201 答 route=fix-and-recover、concurrent=none）：一次性受控恢复 + 子代理实现自动接管。受控恢复实测：gate 全部条件通过后，把该单一标记原样复制为 .phase2b-backup-5（139 B、同 SHA256），用固定进程句柄核对名称/路径/父进程后停止 27684（waitExited=true、procAliveAfter=false），移除活动标记（sourceMarkerExists=false），默认管道消失（pipeExistsAfter=false）。未批量杀进程、未删备份、未改 profile 或产品代码。
+- 根因有两处，均在 broker 内：① 宿主退出后 broker 不退出，继续占着默认管道，且一旦 fenced 就永不重新评估，导致下一代宿主只能连到这个永不授予的僵尸；② 标记只记录 holder pid、从不校验其存活，holder 死后标记永久挡住所有授予，只能人工处理。
+- 已派 task-202（input-architect，写域仅 src/desktop/arbiter.ts 的 BROKER_SOURCE）实现：ownerGone 只认 ESRCH；quarantineStale 需标记可解析、pipe 精确相等、pid 已死、年龄 ≥ STALE_MS（env EVOLUTION_CU_ARBITER_STALE_MS，默认 10000）才把标记原子改名为 *.stale-* 保留证据并重试一次；grant 在“已死但未满宽限期”时不得 failClosed，改为回队等待宽限期满；宿主消失（ppid 已死，EPERM 视为活着）且无 active 无 waiter 时 server.close 后退出（间隔 env EVOLUTION_CU_ARBITER_HOST_MS，默认 2000）。协议字段、所有既有 lost reason、FIFO、poison/orphan/marker-remove 语义与 marker 内容结构一律不变。
+- 已派 task-203（gateway-architect，写域仅 tests/desktopArbiterBroker.test.ts，必要时 fixtures/arbiter-broker-server.mjs 仅透传 env）：反转“killed broker 留下标记就永不授予”的旧不变量为“持有者已死且过宽限期后隔离旧标记并正常授予”，新增未满宽限期等待、损坏/异管道/活 pid 三类仍 fail-closed、假宿主退出后 broker 自退且管道消失等用例；活持有者仍必须拒绝。
+- 安全口径变化（须记录）：本次为了不再需要人工恢复，自动接管放宽了 R11 中“等人工确认”的部分——只在持有者进程已死（ESRCH）且标记超过 10 秒宽限期时接管，未确认的旧未知输入仍以 *.stale-* 文件留证；同一时刻仍只可能有一个 holder（marker 互斥未变），不同 Agent 不会并发写入。若用户不同意这条取舍，可按 task-202 的实现回退为“只自动隔离、不放行”。
+- 尚未做：typecheck/build/专项/全量门禁、提交与推 fork、用户重开后的 Q7/Q8/Q9 实屏目视、A8 同应用并发复测、A7/A11/A12/A13/A16 与 Q3–Q5。
+
+### 60.1 生产实现冻结（task-202 rev6，只改 src/desktop/arbiter.ts）
+- 全部改动在 BROKER_SOURCE 字符串内，外层 TypeScript 协议与 spawn 逻辑未动：
+  - :439 `msFromEnv(name, fallback)`；:440 STALE_MS 默认 10000（EVOLUTION_CU_ARBITER_STALE_MS）；:441 HOST_MS 默认 2000（EVOLUTION_CU_ARBITER_HOST_MS）；:442 HOST_PID = process.ppid。
+  - :448 `ownerGone(pid)` 只有在 process.kill(pid,0) 抛 ESRCH 时才判死；EPERM 或其它错误一律当作“仍活着”，pid<2 或等于自身也不算死。
+  - :449 `readMarkerEntry` 要求 pipe 严格全等、at 为有限正数；:450 `markerState` 返回 null（读不出）/ 0（可接管）/ 剩余毫秒，age 为负时返回整段 STALE_MS（时钟回拨不立即接管）。
+  - :452 `quarantineStale` 先在 remaining===0 时才进入，再读一次并比对 id/at/pid，三点都一致才 rename 成 `<marker>.stale-<at>-<8位hex>`；任何不一致返回 false（别人刚写了新标记就不动它）。
+  - :453 `retryGrant` 单定时器，延迟 Math.max(1, Math.min(1000, 剩余毫秒))，到期重新走 grant。
+  - :460-466 grant 三分支：读不出 → failClosed("marker-create-failed") 并把 lost 原文发回；未满宽限 → 同一个 next unshift 回队首后等待；已到期 → quarantineStale() 成功且 takeMarker 成功才 granted，否则同上 fail-closed。FIFO 顺序、marker 互斥、fail-closed 文案均未变。
+- 关键缺陷（lead 静态审查发现，作者未自报）：原 :494 宿主自退条件是 `if (active || wait.length > 0) return;`，而 :468-475 持租 socket 断开只把 `active.orphan` 置 true、不把 active 清空，于是孤儿 broker 永远不会退出，继续占用默认 pipe：新 broker listen 失败 exit(1)，客户端连到旧 broker 只收到 orphan lost——阻断原样存在，只是文案变了。
+- 修正（task-202 rev6 只改这一行）：:494 改为 `if (wait.length > 0 || !(active === null || active.orphan === true)) return;`，即宿主已退出、队列为空、且没有正常持有者（空或 orphan）时才 server.close() + exit(0)。orphan 不 unlink marker、不给新 acquire 放行——证据留在 marker 里，由下一代 broker 按“pid 已死 + 超过宽限期”接管。宿主仍存活时绝不退出，正常持租时绝不退出。
+- 尚未验证：未运行 typecheck/构建/仲裁专项/全量，未提交，未在真实宿主复测接管。
+
+### 60.2 回归、测试隔离与最终门禁（2026-12-01）
+- 回归（task-203，只改 tests/desktopArbiterBroker.test.ts 与 tests/fixtures/arbiter-broker-client.mjs）：反转“死持有者留下的 marker 永不授予”为“pid 已死且超过 STALE_MS 后隔离为 *.stale-* 并授予”；新增未满宽限期只等待不报错、损坏/异管道/活 pid 三类仍 fail-closed 且 marker 字节不变、假宿主退出后 broker 自退、宿主持租被 kill 后新 broker 接管等用例。夹具补 reason 透传（server 报文才带得回客户端）。
+- 测试卫生缺陷与修正：原用例对“开发机默认 pipe 的真实 marker”做 before/after 快照断言，但活宿主会正常创建并释放租约（实测 r2 absent→present、r3 present→absent，方向相反），该断言不可判定且会误报。改为文件级结构性隔离：测试文件在定义用例前 mkdtemp 一个 home，并设 USERPROFILE/HOME 指向它（broker 继承进程环境按 home 派生 marker），测试结束 after 清理；watchMarkerHygiene 只保留本 bench 自己 pipe 的 *.stale-* 清理断言；新增守卫用例断言 homedir()===isolatedHome 且 markerFor(uniquePipe()) 落在隔离 home 下。生产与其它断言未改。
+- 最终门禁（串行 job pwsh-91f703dccbfd4219）：TYPECHECK=0、TARGETED=0、BUILD=0、FULL=0；仲裁专项 56/56 通过（9,329.009ms）；全量 875 项 873 通过、0 失败、0 取消、2 个既有实屏 live（Edge/微信）跳过（53,467.0071ms）。日志 D:/evolution-computer-use/artifacts/cyble-validation-20261201/stale-202-203-r4-{typecheck.log,targeted.tap,build.log,full.tap,summary.log}。
+- 尚未做：提交/推 fork、用户重开后的真实接管复测、Q7/Q8/Q9 实屏目视、A8 同应用并发复测、A7/A11–A13/A16 与 Q3–Q5。

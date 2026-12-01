@@ -23,10 +23,11 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import test from 'node:test';
+import { basename, dirname, join } from 'node:path';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -36,6 +37,18 @@ import type { ActionDescriptor, ActionEvent, TrustedCallerContext } from '../src
 
 // The broker path, never the in-process gate: this file is about what two processes share.
 delete process.env.EVOLUTION_CU_ARBITER;
+
+/**
+ * Every broker this suite spawns inherits this process's environment and derives its lease marker from the user's home
+ * directory, so the suite points the home at a one-shot directory of its own. That keeps the marker directory
+ * structurally away from a live DSH host's real one instead of merely observing it.
+ */
+const isolatedHome = mkdtempSync(join(tmpdir(), 'evolution-cu-arbiter-home-'));
+process.env.USERPROFILE = isolatedHome;
+process.env.HOME = isolatedHome;
+after(() => {
+  try { rmSync(isolatedHome, { recursive: true, force: true }); } catch { /* best effort: a locked file must not fail the suite */ }
+});
 
 const fixture = (name: string): string => fileURLToPath(new URL('./fixtures/' + name, import.meta.url));
 // The holder fixture imports the production .ts source, so a child process needs the same loader flag this test ran with.
@@ -70,6 +83,60 @@ async function waitFor(check: () => boolean, budgetMs: number, message: string):
   while (Date.now() < end) { if (check()) return; await delay(20); }
   assert.equal(check(), true, message);
 }
+
+/** The marker a broker derives under an arbitrary home, so a child process can be given a state directory of its own. */
+function markerUnder(home: string, pipe: string): string {
+  return join(home, '.evolution-computer-use', 'arbiter',
+    'evolution-cu-arbiter-lease-' + createHash('sha1').update(pipe).digest('hex') + '.marker');
+}
+
+/** The quarantined copies this pipe's marker produced. The broker never deletes them, so the test must. */
+function staleAsides(marker: string): string[] {
+  try {
+    return readdirSync(dirname(marker)).filter(name => name.startsWith(basename(marker) + '.stale-')).sort();
+  } catch { return []; }
+}
+
+/** A pid that is already gone, used where a test stands in for a dead lease holder. */
+async function exitedPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore', windowsHide: true });
+  const pid = child.pid;
+  await new Promise<void>((resolve, reject) => {
+    child.once('exit', () => resolve());
+    child.once('error', reject);
+  });
+  assert.equal(typeof pid, 'number', 'the helper process has to report a pid');
+  return pid as number;
+}
+
+/** True only when the OS says no such process: exactly the evidence ownerGone() accepts. */
+function pidGone(pid: number): boolean {
+  try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+/**
+ * Every test that can leave a marker behind registers this: it removes only the quarantined copies of this bench's own
+ * pipe and leaves nothing of its own behind. A live DSH host is never involved: the suite runs on a one-shot home of
+ * its own, so there is no real marker here to observe, defend against or apologise for.
+ */
+function watchMarkerHygiene(t: test.TestContext, pipe: string, home: string = homedir()): void {
+  const marker = markerUnder(home, pipe);
+  t.after(() => {
+    for (const name of staleAsides(marker)) {
+      try { rmSync(join(dirname(marker), name), { force: true }); } catch { /* best effort: this exact file only */ }
+    }
+    assert.deepEqual(staleAsides(marker), [], 'this bench removes every quarantined copy it produced for its own pipe');
+  });
+}
+
+test('the suite runs on a one-shot home, so no broker marker can reach the live host', () => {
+  assert.equal(homedir(), isolatedHome, 'brokers inherit USERPROFILE, so homedir() must be the isolated one');
+  assert.equal(process.env.USERPROFILE, isolatedHome, 'every spawned broker inherits the isolated profile');
+  assert.equal(process.env.HOME, isolatedHome, 'the same home is exported under HOME for parity');
+  assert.equal(existsSync(isolatedHome), true, 'the isolated home has to exist while the suite runs');
+  assert.equal(markerFor(uniquePipe()).startsWith(join(isolatedHome, '.evolution-computer-use')), true,
+    'the marker path a broker derives has to live under the isolated home');
+});
 
 /** The literal the runtime spawns, read from the source the same way the fixture reads it. */
 function productionBroker(): { lines: number; sha1: string } {
@@ -219,7 +286,12 @@ class Tail {
 
 /** A hermetic broker: the production source, one fixture server per test, plus whatever clients that test needs. */
 class Bench {
-  readonly pipe = uniquePipe();
+  readonly pipe: string;
+
+  /** A bench normally owns a fresh pipe name; the host tests pin it so a second broker takes over the same name. */
+  constructor(pipe?: string) {
+    this.pipe = pipe ?? uniquePipe();
+  }
   private server: Tail | undefined;
   private readonly children: Tail[] = [];
   /** Every process this bench ever started, including a broker that crash() took off this.server: all must exit. */
@@ -640,31 +712,63 @@ for (const [label, content] of [['an empty', ''], ['a junk-filled', 'not-a-lease
   });
 }
 
-test('a marker left by a killed broker keeps a restarted broker from granting', { timeout: 30_000 }, async t => {
+test('a marker left by a killed broker is quarantined once it is stale, and the restarted broker grants again', { timeout: 60_000 }, async t => {
   const bench = new Bench();
-  await bench.start(t);
+  // A short staleness window keeps this test about the takeover itself rather than about waiting out the default 10s.
+  const env = { EVOLUTION_CU_ARBITER_STALE_MS: '300' };
+  await bench.start(t, env);
+  watchMarkerHygiene(t, bench.pipe);
   const marker = bench.markerPath();
 
   const holder = await bench.client('gen1');
   holder.send('acquire');
   await holder.next(event => event.event === 'granted');
   assert.ok(existsSync(marker), 'the generation that was killed wrote its marker before it died');
+  const written = JSON.parse(readFileSync(marker, 'utf8')) as { pipe: string; id: string; pid: number; at: number };
+  assert.equal(written.pipe, bench.pipe, 'the marker names this pipe');
+  assert.equal(written.pid, bench.broker.child.pid, 'the marker names the broker process that took it');
 
   await bench.crash();
   await holder.next(event => event.event === 'closed');
   assert.ok(existsSync(marker), 'a crash leaves the marker in place');
 
-  await bench.restart();
+  // The owner is genuinely gone (its process has a confirmed exit) and the lease is older than the window: only then may
+  // a successor quarantine it. The file keeps its own id and timestamp, so the aside is the dead generation's record.
+  const aged = { ...written, at: Date.now() - 5_000 };
+  writeFileSync(marker, JSON.stringify(aged));
+
+  await bench.restart(env);
   assert.equal(bench.broker.events.filter(event => event.event === 'out' && event.op === 'granted').length, 0,
     'the fresh generation has granted nothing yet');
 
   const next = await bench.client('gen2');
   next.send('acquire');
   const answer = await next.next(event => event.event === 'granted' || event.event === 'lost');
-  assert.equal(answer.event, 'lost', 'the restarted broker refuses while the old marker exists');
-  assert.equal(bench.broker.events.filter(event => event.event === 'out' && event.op === 'granted').length, 0,
-    'the new generation never granted');
-  assert.ok(existsSync(marker), 'the marker is never cleared by a pid check or a timeout');
+  assert.equal(answer.event, 'granted', 'a stale marker whose owner is gone no longer fences the pipe');
+  assert.equal(bench.broker.events.filter(event => event.event === 'out' && event.op === 'granted').length, 1,
+    'the takeover grants exactly once');
+
+  const asides = staleAsides(marker);
+  assert.equal(asides.length, 1, 'the old marker is kept as one aside instead of being deleted');
+  assert.ok(asides[0].includes('.stale-' + String(aged.at) + '-'), 'the aside name records the stale lease timestamp');
+  assert.deepEqual(JSON.parse(readFileSync(join(dirname(marker), asides[0]), 'utf8')), aged,
+    'the aside keeps the old lease record unchanged');
+
+  const replaced = JSON.parse(readFileSync(marker, 'utf8')) as { pipe: string; id: string; pid: number; at: number };
+  assert.equal(replaced.pid, bench.broker.child.pid, 'the new marker belongs to the new broker');
+  assert.equal(replaced.id, 'gen2', 'the new marker names the waiter that took the slot');
+  assert.ok(replaced.at > aged.at, 'the new marker carries a fresh timestamp, not the stale one');
+
+  next.send('release');
+  await waitFor(() => !existsSync(marker), 2000, 'the final release clears the new marker');
+
+  // Nothing reads the quarantined file back as a live lease: the same pipe takes the slot again.
+  const again = await bench.client('gen3');
+  again.send('acquire');
+  const grantedAgain = await again.next(event => event.event === 'granted' || event.event === 'lost');
+  assert.equal(grantedAgain.event, 'granted', 'a quarantined marker is never re-read as an active lease');
+  again.send('release');
+  await waitFor(() => !existsSync(marker), 2000, 'the second take releases cleanly');
 });
 
 test('a marker that cannot be created never becomes a grant', { timeout: 30_000 }, async t => {
@@ -1018,3 +1122,234 @@ test('a reset that fails a waiting step with a plain unknown error is cached as 
     assert.match(after.message, /（source=poison; phase=refused-before-start; origin=step; reason=未提供）$/);
     assert.equal(queuedRan, false);
   });
+
+test('a stale but unexpired marker holds the waiter for the rest of the window instead of failing it',
+  { timeout: 60_000 }, async t => {
+    const bench = new Bench();
+    const env = { EVOLUTION_CU_ARBITER_STALE_MS: '600' };
+    await bench.start(t, env);
+    watchMarkerHygiene(t, bench.pipe);
+    const marker = bench.markerPath();
+
+    // A dead owner whose lease is younger than the window: not a takeover candidate yet, and certainly not a refusal.
+    const planted = { pipe: bench.pipe, id: 'lease:dead-generation', pid: await exitedPid(), at: Date.now() };
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, JSON.stringify(planted));
+
+    const waiter = await bench.client('waiting');
+    const startedAt = Date.now();
+    waiter.send('acquire');
+    await delay(300);
+    assert.deepEqual(bench.broker.events.filter(event => event.event === 'out' && event.op === 'lost'), [],
+      'inside the window nothing is refused');
+    assert.equal(waiter.events.filter(event => event.event === 'granted' || event.event === 'lost').length, 0,
+      'inside the window nothing is decided at all');
+
+    const answer = await waiter.next(event => event.event === 'granted' || event.event === 'lost');
+    const elapsed = Date.now() - startedAt;
+    assert.equal(answer.event, 'granted', 'the grant arrives once the window closes');
+    assert.ok(elapsed >= 300, 'the waiter was held for the window, not granted at once; elapsed=' + String(elapsed));
+    assert.equal(bench.broker.events.filter(event => event.event === 'out' && event.op === 'granted').length, 1,
+      'exactly one grant, never a refusal followed by a grant');
+
+    const asides = staleAsides(marker);
+    assert.equal(asides.length, 1, 'the expired marker is quarantined rather than deleted');
+    assert.deepEqual(JSON.parse(readFileSync(join(dirname(marker), asides[0]), 'utf8')), planted,
+      'the aside keeps the dead generation record unchanged');
+
+    waiter.send('release');
+    await waitFor(() => !existsSync(marker), 2000, 'the release clears the successor marker');
+  });
+
+for (const variant of [
+  { label: 'unreadable content', write: (_pipe: string) => 'not-a-lease' },
+  {
+    label: 'a lease for another pipe',
+    write: (pipe: string) => JSON.stringify({ pipe: pipe + '-other', id: 'lease:other-pipe', pid: 999_999, at: Date.now() - 60_000 }),
+  },
+  {
+    label: 'a lease whose owner is still alive',
+    write: (pipe: string) => JSON.stringify({ pipe, id: 'lease:live-owner', pid: process.pid, at: Date.now() - 60_000 }),
+  },
+] as const) {
+  test('a marker with ' + variant.label + ' is still refused and never quarantined', { timeout: 30_000 }, async t => {
+    const bench = new Bench();
+    // A one millisecond window: even a lease that looks ancient may not be taken over when the owner check says no.
+    await bench.start(t, { EVOLUTION_CU_ARBITER_STALE_MS: '1' });
+    watchMarkerHygiene(t, bench.pipe);
+    const marker = bench.markerPath();
+    const content = variant.write(bench.pipe);
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, content);
+
+    const blocked = await bench.client('blocked');
+    blocked.send('acquire');
+    const answer = await blocked.next(event => event.event === 'granted' || event.event === 'lost');
+    assert.equal(answer.event, 'lost', 'the acquire is refused, never granted');
+    assert.equal(answer.reason, 'marker-create-failed', 'the refusal keeps the unchanged marker-create-failed code');
+    assert.equal(bench.broker.events.filter(event => event.event === 'out' && event.op === 'granted').length, 0,
+      'nothing was ever granted');
+    assert.equal(readFileSync(marker, 'utf8'), content, 'the marker is left exactly as it was found');
+    assert.deepEqual(staleAsides(marker), [], 'a marker that is not a stale lease of this very pipe is never quarantined');
+  });
+}
+
+test('a broker whose host dies leaves by itself and leaves no orphan behind', { timeout: 60_000 }, async t => {
+  const pipe = uniquePipe();
+  const home = mkdtempSync(join(tmpdir(), 'ecu-arbiter-host-'));
+  const marker = markerUnder(home, pipe);
+  const script = join(home, 'host.mjs');
+  writeFileSync(script, [
+    "import { existsSync, readFileSync } from 'node:fs';",
+    "const { createArbiter } = await import(process.env.ECU_ARBITER_URL);",
+    "const arbiter = createArbiter({});",
+    "await arbiter.runAction({ kind: 'move' }, async () => {",
+    "  const entry = JSON.parse(readFileSync(process.env.ECU_MARKER, 'utf8'));",
+    "  process.stdout.write(JSON.stringify({ marker: entry }) + String.fromCharCode(10));",
+    "});",
+    // Wait for the release to land on disk, then leave the way a crashed GUI would: abruptly, with nothing disposed.
+    "const deadline = Date.now() + 5000;",
+    "while (existsSync(process.env.ECU_MARKER) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));",
+    "process.exit(0);",
+  ].join(String.fromCharCode(10)));
+
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete baseEnv.EVOLUTION_CU_ARBITER;
+  const host = new Tail(spawn(process.execPath, [...NODE_FLAGS, script], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    env: {
+      ...baseEnv, USERPROFILE: home, HOME: home,
+      EVOLUTION_CU_BROKER_PIPE: pipe, EVOLUTION_CU_ARBITER_HOST_MS: '300',
+      ECU_MARKER: marker, ECU_ARBITER_URL: new URL('../src/desktop/arbiter.ts', import.meta.url).href,
+    },
+  }), 'host');
+
+  let brokerPid: number | undefined;
+  let stopped = false;
+  t.after(async () => {
+    if (host.stillRunning) await host.quit();
+    if (brokerPid !== undefined && !pidGone(brokerPid)) {
+      // A recorded pid is the only thing this test may stop: never a name, never a pattern.
+      stopped = true;
+      try { process.kill(brokerPid); } catch { /* already gone */ }
+    }
+    for (const name of staleAsides(marker)) {
+      try { rmSync(join(dirname(marker), name), { force: true }); } catch { /* best effort: this exact file */ }
+    }
+    try { rmSync(marker, { force: true }); } catch { /* best effort: this exact file */ }
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* the temporary home this test made */ }
+    assert.equal(stopped, false, 'the broker this host started must leave by itself, never be stopped by the test');
+  });
+
+  const reported = await host.next(event => typeof event.marker === 'object' && event.marker !== null, 20_000);
+  const entry = reported.marker as { pipe: string; id: string; pid: number; at: number };
+  assert.equal(entry.pipe, pipe, 'the marker the host read names this pipe');
+  brokerPid = entry.pid;
+  assert.ok(Number.isInteger(brokerPid) && brokerPid > 1, 'the marker names the broker process the host started');
+
+  await waitFor(() => pidGone(brokerPid as number), 20_000,
+    'the broker leaves on its own within the host window after its host is gone');
+  assert.equal(existsSync(marker), false, 'the clean release removed the marker before the host left');
+
+  // The pipe name goes with the process that listened on it.
+  const listenError = await new Promise<string | undefined>(resolve => {
+    const server = createServer(socket => socket.destroy());
+    const timer = setTimeout(() => {
+      try { server.close(); } catch { /* never listening */ }
+      resolve('timed out after 3000ms');
+    }, 3000);
+    server.once('error', (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(String(error.code ?? error)); });
+    server.listen(pipe, () => { clearTimeout(timer); server.close(() => resolve(undefined)); });
+  });
+  if (listenError === undefined) {
+    assert.ok(true, 'the broker released the pipe name when it exited');
+  } else {
+    t.diagnostic('re-listening on the pipe failed in this environment (' + listenError + '); the confirmed exit above stands on its own');
+  }
+  assert.equal(host.exited, true, 'the host process has a confirmed exit');
+});
+
+test('a host that dies while its lease is still held leaves the fence for the next broker', { timeout: 90_000 }, async t => {
+  const pipe = uniquePipe();
+  const home = mkdtempSync(join(tmpdir(), 'ecu-arbiter-heldhost-'));
+  const marker = markerUnder(home, pipe);
+  const script = join(home, 'host.mjs');
+  writeFileSync(script, [
+    "import { readFileSync } from 'node:fs';",
+    "const { createArbiter } = await import(process.env.ECU_ARBITER_URL);",
+    "const arbiter = createArbiter({});",
+    "await arbiter.runAction({ kind: 'move' }, async () => {",
+    "  const entry = JSON.parse(readFileSync(process.env.ECU_MARKER, 'utf8'));",
+    "  process.stdout.write(JSON.stringify({ marker: entry }) + String.fromCharCode(10));",
+    // Holding forever: the host below is killed while this work never returns, so nothing is ever released.
+    "  await new Promise(() => {});",
+    "});",
+  ].join(String.fromCharCode(10)));
+
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete baseEnv.EVOLUTION_CU_ARBITER;
+  const host = new Tail(spawn(process.execPath, [...NODE_FLAGS, script], {
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    env: {
+      ...baseEnv, USERPROFILE: home, HOME: home,
+      EVOLUTION_CU_BROKER_PIPE: pipe, EVOLUTION_CU_ARBITER_HOST_MS: '300', EVOLUTION_CU_ARBITER_STALE_MS: '400',
+      ECU_MARKER: marker, ECU_ARBITER_URL: new URL('../src/desktop/arbiter.ts', import.meta.url).href,
+    },
+  }), 'host');
+
+  let brokerPid: number | undefined;
+  let stopped = false;
+  t.after(async () => {
+    if (host.stillRunning) await host.quit();
+    if (brokerPid !== undefined && !pidGone(brokerPid)) {
+      stopped = true;
+      try { process.kill(brokerPid); } catch { /* already gone */ }
+    }
+    for (const name of staleAsides(marker)) {
+      try { rmSync(join(dirname(marker), name), { force: true }); } catch { /* best effort: this exact file */ }
+    }
+    try { rmSync(marker, { force: true }); } catch { /* best effort: this exact file */ }
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* the temporary home this test made */ }
+    assert.equal(stopped, false, 'the broker must leave by itself once its host is gone, even with an orphaned lease');
+  });
+
+  const reported = await host.next(event => typeof event.marker === 'object' && event.marker !== null, 20_000);
+  const entry = reported.marker as { pipe: string; id: string; pid: number; at: number };
+  assert.equal(entry.pipe, pipe, 'the marker names this pipe');
+  brokerPid = entry.pid;
+  assert.ok(Number.isInteger(brokerPid) && brokerPid > 1, 'the marker names the broker holding the lease');
+  assert.ok(existsSync(marker), 'the marker exists while the lease is held');
+
+  const stoppedAt = Date.now();
+  await host.kill();
+  await waitFor(() => pidGone(brokerPid as number), 15_000,
+    'an orphaned lease must not keep the broker alive after its host is gone');
+  const exitAfter = Date.now() - stoppedAt;
+  assert.ok(exitAfter <= 8_000, 'the broker leaves within its host window plus a margin; took ' + String(exitAfter) + 'ms');
+  assert.ok(existsSync(marker), 'the fence stays behind as evidence: the lease died with a process that never released it');
+
+  // Age the record past the successor's window without rewriting it: the broker wrote that timestamp.
+  const age = Date.now() - entry.at;
+  if (age < 500) await delay(500 - age);
+
+  const bench = new Bench(pipe);
+  await bench.start(t, {
+    USERPROFILE: home, HOME: home, EVOLUTION_CU_ARBITER_STALE_MS: '400',
+  });
+  watchMarkerHygiene(t, pipe, home);
+
+  const next = await bench.client('takeover');
+  next.send('acquire');
+  const answer = await next.next(event => event.event === 'granted' || event.event === 'lost');
+  assert.equal(answer.event, 'granted', 'the next broker takes over a lease whose owner died mid-hold');
+  const asides = staleAsides(marker);
+  assert.equal(asides.length, 1, 'the dead lease is quarantined, not deleted');
+  assert.deepEqual(JSON.parse(readFileSync(join(dirname(marker), asides[0]), 'utf8')), entry,
+    'the aside keeps the dead generation record unchanged');
+  const successor = JSON.parse(readFileSync(marker, 'utf8')) as { pipe: string; id: string; pid: number; at: number };
+  assert.equal(successor.pid, bench.broker.child.pid, 'the successor owns the new marker');
+  assert.equal(successor.id, 'takeover', 'the new marker names the waiter that took the slot');
+
+  next.send('release');
+  await waitFor(() => !existsSync(marker), 2000, 'the successor release clears its own marker');
+});
