@@ -140,6 +140,12 @@ export interface WitnessViewport {
   rootClientWidthCss: number;
   /** documentElement.clientHeight. Cross-check only. */
   rootClientHeightCss: number;
+  /**
+   * The tab's own devicePixelRatio, read in the same isolated world as the viewport: the factor that turns these CSS
+   * pixels into the physical pixels of the surface they are drawn on. It is the factor the size proof multiplies the
+   * viewport by, never an assumed 96-DPI ratio.
+   */
+  devicePixelRatio: number;
   /** Page.getLayoutMetrics cssLayoutViewport.clientWidth, over the connection that will send the input. */
   cdpLayoutWidthCss: number;
   /** Page.getLayoutMetrics cssLayoutViewport.clientHeight, over the same connection. */
@@ -517,6 +523,24 @@ export function createGeometryResolver(deps: GeometryDeps): GeometryResolver {
       if (Math.abs(measured.cdpLayoutHeightCss - cssHeight) > CSS_AGREEMENT) return null;
       const viewport = viewportCss(measured);
       if (!viewport) return null;
+      // Size proof: the one visible render widget of this window is the surface of this tab when its physical size is the
+      // tab's own CSS viewport times the tab's own devicePixelRatio, read in the same isolated world at the same moment.
+      // This is what ties the target to the native content area whose origin the helper measured. It is a size argument,
+      // not an identity: it only holds while exactly one visible render widget exists, the tab is neither pinch-zoomed nor
+      // panned, and the window sits on one display's DPI. Any disagreement fails the measurement - the factor is never
+      // averaged, and the rectangle is never nudged towards the expectation.
+      const dpr = measured.devicePixelRatio;
+      if (!finite(dpr) || dpr <= 0) return null;
+      const expectWidth = viewport.width * dpr;
+      const expectHeight = viewport.height * dpr;
+      const toleranceWidth = RECT_SLACK + dpr;
+      const toleranceHeight = RECT_SLACK + dpr;
+      if (!finite(expectWidth) || !finite(expectHeight)) return null;
+      if (Math.abs(picked.renderer.clientRect.width - expectWidth) > toleranceWidth) return null;
+      if (Math.abs(picked.renderer.clientRect.height - expectHeight) > toleranceHeight) return null;
+      const sizeProof = '尺寸一致: render widget ' + picked.renderer.clientRect.width + ' x ' + picked.renderer.clientRect.height
+        + ' 物理像素，CSS viewport ' + viewport.width + ' x ' + viewport.height + ' × dpr ' + dpr
+        + ' = ' + expectWidth + ' x ' + expectHeight + '（容差 ' + toleranceWidth + ' / ' + toleranceHeight + '）';
       const scale = measureScale(picked.renderer.clientRect, viewport);
       if (!scale) return null;
       const evidence = [
@@ -528,6 +552,7 @@ export function createGeometryResolver(deps: GeometryDeps): GeometryResolver {
           + ' x ' + measured.cdpLayoutHeightCss + '，CDP visual ' + measured.cdpVisualWidthCss
           + ' x ' + measured.cdpVisualHeightCss + ' scale ' + measured.cdpVisualScale
           + ' offset ' + measured.cdpVisualOffsetX + ',' + measured.cdpVisualOffsetY + '）',
+        sizeProof,
         '缩放: 实测 ' + scale.scaleX + ' / ' + scale.scaleY + '，两轴相对差 '
           + ((Math.abs(scale.scaleX - scale.scaleY) / Math.min(scale.scaleX, scale.scaleY)) * 100).toFixed(3) + '%',
         '单位: ' + PHYSICAL_UNITS + '，dpiAwareness ' + String(picked.dpiAwareness) + '（仅审计）',

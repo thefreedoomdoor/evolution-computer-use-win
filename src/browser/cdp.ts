@@ -158,6 +158,11 @@ export function readVisualViewport(answer: unknown): VisualViewportRead | null {
 /** The CSS pixel box the input addresses, read inside the tab in a world the document cannot instrument. */
 export interface CssViewportReading {
   innerWidthCss: number; innerHeightCss: number;
+  /**
+   * The tab's own devicePixelRatio, read in the same isolated world: the factor from CSS pixels to the physical pixels of
+   * this surface. It is what the size proof in geometry.ts multiplies the viewport by.
+   */
+  devicePixelRatio: number;
   rootClientWidthCss: number; rootClientHeightCss: number;
   cdpLayoutWidthCss: number; cdpLayoutHeightCss: number;
   cdpVisualScale: number; cdpVisualWidthCss: number; cdpVisualHeightCss: number;
@@ -184,9 +189,11 @@ const WITNESS_EXPRESSION = `(() => {
   const root = document.documentElement;
   const intact = getter(Window.prototype, 'innerWidth')
     && getter(Window.prototype, 'innerHeight')
+    && getter(Window.prototype, 'devicePixelRatio')
     && getter(Element.prototype, 'clientWidth')
     && getter(Element.prototype, 'clientHeight')
     && !hasOwn(window, 'innerWidth') && !hasOwn(window, 'innerHeight')
+    && !hasOwn(window, 'devicePixelRatio')
     && !hasOwn(root, 'clientWidth') && !hasOwn(root, 'clientHeight')
     && document.defaultView === window;
   return {
@@ -194,23 +201,37 @@ const WITNESS_EXPRESSION = `(() => {
     visibility: String(document.visibilityState || ''),
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
+    devicePixelRatio: window.devicePixelRatio,
     rootClientWidth: root.clientWidth,
     rootClientHeight: root.clientHeight,
   };
 })()`;
 
-interface WitnessValue { realmIntact: boolean; visibility: string; innerWidth: number; innerHeight: number; rootClientWidth: number; rootClientHeight: number }
+/**
+ * The largest devicePixelRatio a real display and page zoom combination can produce here. A reading above it is not a
+ * factor anybody measured, so it fails the measurement instead of being clamped into something plausible.
+ */
+const MAX_DEVICE_PIXEL_RATIO = 8;
+
+interface WitnessValue {
+  realmIntact: boolean; visibility: string;
+  innerWidth: number; innerHeight: number;
+  devicePixelRatio: number;
+  rootClientWidth: number; rootClientHeight: number;
+}
 
 function readWitnessValue(value: unknown): WitnessValue | null {
   if (!record(value)) return null;
-  const { realmIntact, visibility, innerWidth, innerHeight, rootClientWidth, rootClientHeight } = value;
+  const { realmIntact, visibility, innerWidth, innerHeight, devicePixelRatio, rootClientWidth, rootClientHeight } = value;
   if (realmIntact !== true || typeof visibility !== 'string') return null;
-  if (!finite(innerWidth, innerHeight, rootClientWidth, rootClientHeight)) return null;
+  if (!finite(innerWidth, innerHeight, devicePixelRatio, rootClientWidth, rootClientHeight)) return null;
   if ((innerWidth as number) <= 0 || (innerHeight as number) <= 0) return null;
+  if ((devicePixelRatio as number) <= 0 || (devicePixelRatio as number) > MAX_DEVICE_PIXEL_RATIO) return null;
   if ((rootClientWidth as number) < 0 || (rootClientHeight as number) < 0) return null;
   return {
     realmIntact: true, visibility,
     innerWidth: innerWidth as number, innerHeight: innerHeight as number,
+    devicePixelRatio: devicePixelRatio as number,
     rootClientWidth: rootClientWidth as number, rootClientHeight: rootClientHeight as number,
   };
 }
@@ -327,8 +348,9 @@ function watchContexts(cdp: Cdp): {
  * layout the same connection reports: window inner size, the document's own client box, the CDP layout viewport and the
  * visual viewport, all at one moment of one document. A visual viewport that is zoomed or panned is refused, because the
  * CSS points the input speaks then no longer describe what is on screen. It is a measurement of the tab, not a place on
- * the screen — turning it into a position also needs proof that the tab and a native content area are one surface, which
- * this does not claim.
+ * the screen — turning it into a position also needs the case that the tab and a native content area are one surface,
+ * which this does not make: geometry.ts makes it from this same measurement by comparing the tab's viewport times its own
+ * devicePixelRatio with the physical size of the one visible render widget, and refuses when they disagree.
  */
 export async function readTabViewport(
   cdp: Cdp,
@@ -398,6 +420,7 @@ export async function readTabViewport(
     }
     const viewport: CssViewportReading = {
       innerWidthCss: value.innerWidth, innerHeightCss: value.innerHeight,
+      devicePixelRatio: value.devicePixelRatio,
       rootClientWidthCss: value.rootClientWidth, rootClientHeightCss: value.rootClientHeight,
       cdpLayoutWidthCss: layout.cssWidth, cdpLayoutHeightCss: layout.cssHeight,
       cdpVisualScale: visual.scale, cdpVisualWidthCss: visual.clientWidth, cdpVisualHeightCss: visual.clientHeight,
@@ -424,7 +447,7 @@ export async function readTabViewport(
         // surface, and this read makes no claim about where the tab sits on the screen.
         '窗口进程 pid ' + candidate.pid + ' 是这个浏览器的进程之一',
         '隔离世界 ' + reading.uniqueId + '（上下文 ' + reading.id + '，' + reading.name + '，frame ' + reading.frameId + '）：窗口 ' + value.innerWidth + ' x ' + value.innerHeight
-          + '，root client ' + value.rootClientWidth + ' x ' + value.rootClientHeight,
+          + '，root client ' + value.rootClientWidth + ' x ' + value.rootClientHeight + '，dpr ' + value.devicePixelRatio,
         'CDP layout ' + layout.cssWidth + ' x ' + layout.cssHeight + '，visual ' + visual.clientWidth + ' x ' + visual.clientHeight
           + ' scale ' + visual.scale + ' offset ' + visual.offsetX + ',' + visual.offsetY
           + (visual.pageY === null ? '' : '（文档 ' + String(visual.pageX) + ',' + String(visual.pageY) + '，仅审计）'),
@@ -440,19 +463,23 @@ export async function readTabViewport(
 }
 
 /**
- * A tab's place on the screen, as the browser's own wiring asks for it: the viewport read above, then proof that this tab
- * and the native content area it is measured against are one and the same surface. That proof is still being worked out
- * and does not exist yet, so there is no position to hand out. The answer is "no position" every time — never a number
- * nobody measured — and the page tools keep running as real input audited without a position.
+ * A tab's place on the screen, as the browser's own wiring asks for it: the viewport read above, handed on with its
+ * evidence once the target is that one visible document of one of this browser's processes.
+ *
+ * The proof that this tab and the native content area it is measured against are one and the same surface is a size
+ * argument made in geometry.ts, not an identity proof: the one visible render widget's physical size has to equal this tab's
+ * CSS viewport times this tab's own devicePixelRatio, measured at the same moment from the same document. That only holds
+ * while exactly one visible render widget exists for the window, the tab is neither pinch-zoomed nor panned, and no
+ * cross-display DPI confusion is in play — a window whose content area is not that many physical pixels is refused there,
+ * never reconciled by an averaged factor. It is not a cryptographic identity of a surface, and it says nothing about
+ * where the tab sits: the position comes from the render widget's own origin, measured by the helper.
  */
 export async function readViewportWitness(
   cdp: Cdp,
   candidate: { targetId: string; pid: number; layout: PageLayout },
   options: { browserPids?: () => Promise<number[]> } = {},
 ): Promise<ViewportWitnessReading> {
-  const reading = await readTabViewport(cdp, candidate, options);
-  if (!reading.ok) return reading;
-  return { ok: false, reason: '量到了这个标签页的视口，但还不能证明它和那个原生内容区是同一表面，给不出屏幕位置' };
+  return readTabViewport(cdp, candidate, options);
 }
 
 /**

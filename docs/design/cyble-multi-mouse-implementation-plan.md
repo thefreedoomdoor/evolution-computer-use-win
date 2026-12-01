@@ -615,3 +615,15 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - 最终门禁（串行 job pwsh-91f703dccbfd4219）：TYPECHECK=0、TARGETED=0、BUILD=0、FULL=0；仲裁专项 56/56 通过（9,329.009ms）；全量 875 项 873 通过、0 失败、0 取消、2 个既有实屏 live（Edge/微信）跳过（53,467.0071ms）。日志 D:/evolution-computer-use/artifacts/cyble-validation-20261201/stale-202-203-r4-{typecheck.log,targeted.tap,build.log,full.tap,summary.log}。
 - 提交 `ef1be8acc1756dbd3ca7e4c5988ec1ca05b4be8e`（fix(desktop): take over stale arbiter leases after holder death，4 文件 402+/13-）已推 fork cyble，本地/远端 HEAD 一致。
 - 尚未做：用户重开后的真实接管复测、Q7/Q8/Q9 实屏目视、A8 同应用并发复测、A7/A11–A13/A16 与 Q3–Q5。
+
+## 61. A16 网页指针闭环：尺寸一致证明（size-proof，2026-12-01）
+
+- 问题定位：A16 的真实网页点击已生效（page_open→page_read→page_click 后页面 #log 变为 CLICKED），但审计行无物理坐标、pointer-state 为空。逐层只读实测后确认 profile 层（helper browserProfile 返回 8 个 pid 全 matched、complete=true）与 content 层（units=physical-screen-pixels、dpi=96、唯一可见 renderer hwnd 带 clientRect）都能给出合格答案；唯一断点是 [cdp.ts](<../../src/browser/cdp.ts>) 的 readViewportWitness 无条件返回 ok:false 占位，注释自述"还不能证明它与原生内容区是同一表面"。因此这不是坐标算法缺失，而是一个刻意的 fail-closed 占位。
+- 用户选择（m49471 卡 a16-witness-route-20261201）：route=size-proof，用"唯一可见 renderer 控件尺寸 == 标签页视口 CSS 尺寸 × devicePixelRatio"认定同一表面，再按控件原点换算屏幕坐标；明确接受这是尺寸推定而非密码学级身份证明，必须写清适用边界与拒绝条件。未选 full-proof，也未退化为 audit-only。
+- 设计（写进 task-226 规格，尚未实现验收）：
+  - [cdp.ts](<../../src/browser/cdp.ts>) 隔离世界表达式增加 window.devicePixelRatio 读数，并纳入 realmIntact 的原生 getter 与 hasOwn 否定检查；readWitnessValue 要求它有限、>0、<=8，否则整次读数作废（宁可 unknown 也不给可疑比例）。
+  - CssViewportReading 与 WitnessViewport 增加 devicePixelRatio 字段，readViewportWitness 删掉占位拒绝，改为透出 readTabViewport 的 ok:true 与 evidence，注释改写为尺寸一致推定的边界说明。
+  - [geometry.ts](<../../src/browser/geometry.ts>) 的 measure 在 viewportCss 之后、measureScale 之前插入判定：|renderer.clientRect.width − viewport.width × dpr| ≤ RECT_SLACK + dpr 才继续，高度同理，不成立返回 null；evidence 增加一行记录 renderer 物理尺寸、viewport CSS 尺寸、dpr、期望物理尺寸与容差。
+  - 不改 viewportCss / measureScale / toPhysical / pickCandidate 的语义与任何既有拒绝分支；尺寸判定只能放在 geometry.ts，因为 [computer.ts](<../../src/computer.ts>) 的 witness 适配只传 {targetId,pid,layout}，拿不到 content 矩形。
+- 分工：task-226 input-architect 写生产（src/browser/cdp.ts、src/browser/geometry.ts），task-227 gateway-architect 写回归（tests/browserGeometry.test.ts、tests/browserGeometryIntegration.test.ts）；两作者不运行任何命令，写域不重叠，lead 负责统一门禁与真机复测。
+- 尚未做：typecheck/build/专项/全量门禁、提交与推 fork、真实子 Agent 网页 page_click 驱动虚拟指针与子审计的复测。

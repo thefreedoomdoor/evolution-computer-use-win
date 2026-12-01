@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createBrowser } from '../src/browser/browser.ts';
-import { WITNESS_WORLD, readTabViewport, type Cdp, type Target } from '../src/browser/cdp.ts';
+import { WITNESS_WORLD, readTabViewport, readViewportWitness, type Cdp, type Target } from '../src/browser/cdp.ts';
 import type { Page } from '../src/browser/page.ts';
 import { browserGeometry } from '../src/computer.ts';
 import { createArbiter, withCall } from '../src/desktop/arbiter.ts';
@@ -56,9 +56,27 @@ interface Scene {
    */
   announce?: Announce[] | null;
   realmIntact?: boolean;
+  /**
+   * What the isolated world reports for window.devicePixelRatio. Leaving it out means the ratio these fixtures are drawn
+   * at: the content area is inner[0] x inner[1] physical pixels and the CSS viewport is the same numbers, so one device
+   * pixel per CSS pixel. An explicit value - including an unusable one - is reported exactly as asked.
+   */
+  dpr?: number | string | null;
   /** The CDP window the tab belongs to; null means the browser will not say. */
   windowId?: number | null;
-  content?: { units?: string; truncated?: boolean; pid?: number; windowVisible?: boolean; rendererVisible?: boolean };
+  content?: {
+    units?: string;
+    truncated?: boolean;
+    pid?: number;
+    windowVisible?: boolean;
+    rendererVisible?: boolean;
+    /**
+     * The render widget's physical size as a factor of the CSS viewport's. 1 is the honest ratio these fixtures are
+     * drawn at; anything else describes a surface whose size the viewport does not explain. Shrinking it keeps the
+     * widget inside its window, so the size proof - not the window containment check - is what has to refuse it.
+     */
+    rendererScale?: number;
+  };
   helperThrows?: boolean;
   point?: { x: number; y: number };
   /** Which processes the browser says it has. */
@@ -89,7 +107,11 @@ function contentOf(scene: Scene) {
     renderer: [{
       hwnd: 12, parent: 11, className: 'Chrome_RenderWidgetHostHWND', pid,
       visible: content.rendererVisible ?? true,
-      clientRect: { x: 100, y: 140, width: inner[0], height: inner[1] },
+      clientRect: {
+        x: 100, y: 140,
+        width: inner[0] * (content.rendererScale ?? 1),
+        height: inner[1] * (content.rendererScale ?? 1),
+      },
     }],
     rendererTruncated: content.truncated ?? false,
   };
@@ -186,6 +208,10 @@ function fakeCdp(scene: Scene, sent: Sent[]): Fake {
             visibility: scene.visibility ?? 'visible',
             innerWidth: inner[0], innerHeight: inner[1],
             rootClientWidth: root[0], rootClientHeight: root[1],
+            // The one visible render widget is inner[0] x inner[1] physical pixels and the CSS viewport is those same
+            // numbers, so the tab these fixtures describe sits at one device pixel per CSS pixel. A scene that names its
+            // own ratio - even an unusable one - is reported exactly as it asked.
+            devicePixelRatio: 'dpr' in scene ? scene.dpr : 1,
           } } } as T;
         }
         if (expression.includes('__evolutionCU.point')) return { result: { value: scene.point ?? { x: 42, y: 24 } } } as T;
@@ -297,12 +323,24 @@ async function read(scene: Scene, candidate = CANDIDATE) {
   return { reading, sent, watching: fake.watching() };
 }
 
-test('a real click drives the tab and is audited without a position while the surface is unproven', async () => {
+/** The same tab, read through the entry point production actually calls: readViewportWitness hands the read on unchanged. */
+async function readWitness(scene: Scene, candidate = CANDIDATE) {
+  const sent: Sent[] = [];
+  const fake = fakeCdp(scene, sent);
+  const reading = await readViewportWitness(fake.cdp, candidate, { browserPids: async () => scene.pids ?? [PID] });
+  return { reading, sent, watching: fake.watching() };
+}
+
+test('a real click drives the tab and is placed once the size proof agrees', async () => {
   const harnessed = harness({});
   await harnessed.withPage(page => page.click({ ref: 1 }));
 
-  assert.deepEqual(spaces(harnessed.events), ['window'], 'no step claims a place on the screen yet');
-  assert.deepEqual(placed(harnessed.events), [], 'no audit event carries coordinates');
+  assert.deepEqual(spaces(harnessed.events), ['window', 'physical'], 'the click claims the place the size proof gave it');
+  const at = placed(harnessed.events);
+  assert.ok(at.length > 0, 'the audit carries the physical place');
+  for (const event of at) {
+    assert.deepEqual(event.to, { x: 142, y: 164 }, 'the place is the render widget origin plus the CSS point');
+  }
   assert.equal(harnessed.events[harnessed.events.length - 1].phase, 'succeeded');
   assert.equal(harnessed.events[0].seq, 1);
 
@@ -350,7 +388,16 @@ test('every click measures again, once', async () => {
   assert.equal(profileCalls(harnessed).length, 2, 'the profile is proven again for the second click, never carried over');
   assert.equal(new Set(harnessed.events.map(event => event.requestId)).size, 2);
   assert.equal(presses(harnessed.sent).length, 2);
-  assert.deepEqual(spaces(harnessed.events), ['window']);
+  assert.deepEqual(spaces(harnessed.events), ['window', 'physical']);
+
+  // Each click measured its own place: two request ids, and each one's own coordinates rather than the first click's.
+  const ids = [...new Set(harnessed.events.map(event => event.requestId))];
+  assert.equal(ids.length, 2);
+  for (const id of ids) {
+    const mine = placed(harnessed.events).filter(event => event.requestId === id);
+    assert.ok(mine.length > 0, 'every click placed its own step');
+    for (const event of mine) assert.deepEqual(event.to, { x: 142, y: 164 }, 'measured again, not carried over');
+  }
 
   await harnessed.browser.stop();
 });
@@ -393,7 +440,8 @@ test('a scratch tab is measured over its own connection, for its own tab', async
   assert.equal(profileCalls(harnessed).length, 1);
   assert.equal(count(harnessed.sent, 'Page.createIsolatedWorld'), 1);
   assert.equal(witnessReads(harnessed.sent).length, 1);
-  assert.deepEqual(spaces(harnessed.events), ['window']);
+  assert.deepEqual(spaces(harnessed.events), ['window', 'physical']);
+  assert.deepEqual(placed(harnessed.events)[0].to, { x: 142, y: 164 });
   assert.equal(harnessed.events[harnessed.events.length - 1].phase, 'succeeded');
 
   await harnessed.browser.stop();
@@ -735,4 +783,47 @@ test('a tampered realm is refused', async () => {
   const { reading, sent } = await read({ realmIntact: false });
   assert.equal(reading.ok, false);
   assert.equal(witnessReads(sent).length, 1, 'the read happened, and its answer was rejected');
+});
+
+test('a render widget that is not the size the viewport claims is not placed', async () => {
+  // The widget is 5% narrower and shorter than the CSS viewport times the ratio, so nothing on the screen explains the
+  // size the tab reports. It still sits inside its window, so the containment check passes and only the size proof can
+  // refuse it - which is exactly the branch this test is here to pin down.
+  const harnessed = harness({ content: { rendererScale: 0.95 } });
+  await harnessed.withPage(page => page.click({ ref: 1 }));
+
+  assert.equal(presses(harnessed.sent).length, 1, 'the click is still real');
+  assert.deepEqual(spaces(harnessed.events), ['window'], 'a mismatched surface is never placed');
+  assert.deepEqual(placed(harnessed.events), []);
+  assert.equal(harnessed.events[harnessed.events.length - 1].phase, 'succeeded');
+  assert.equal(witnessReads(harnessed.sent).length, 1, 'the tab was read, and the answer was refused');
+
+  await harnessed.browser.stop();
+});
+
+test('an impossible device pixel ratio voids the whole reading', async () => {
+  for (const dpr of [0, -1, 9, 'x']) {
+    const { reading } = await read({ dpr });
+    assert.equal(reading.ok, false, 'a ratio of ' + String(dpr) + ' cannot be a screen reading');
+    if (reading.ok) continue;
+    assert.ok(reading.reason.length > 0);
+  }
+});
+
+test('the witness hands back the ratio it read and says so in its evidence', async () => {
+  const { reading } = await readWitness({});
+  assert.equal(reading.ok, true);
+  if (!reading.ok) return;
+  assert.equal(reading.viewport.devicePixelRatio, 1);
+  assert.equal(reading.viewport.innerWidthCss, 800);
+  assert.ok(reading.evidence.some(line => line.includes('dpr')), 'the evidence names the ratio it measured against');
+});
+
+test('the witness refuses exactly what the tab viewport refuses', async () => {
+  const direct = await read({ dpr: 0 });
+  const through = await readWitness({ dpr: 0 });
+  assert.equal(through.reading.ok, false);
+  assert.equal(direct.reading.ok, false);
+  if (direct.reading.ok || through.reading.ok) return;
+  assert.equal(through.reading.reason, direct.reading.reason, 'the entry point adds nothing and hides nothing');
 });

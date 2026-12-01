@@ -15,6 +15,7 @@ import {
   MAX_PROFILE_PIDS,
   PHYSICAL_UNITS,
   PINCH_AGREEMENT,
+  RECT_SLACK,
   RENDER_WIDGET_CLASS,
   createGeometryResolver,
   measureScale,
@@ -111,6 +112,10 @@ function viewportOf(over: Partial<WitnessViewport> = {}): WitnessViewport {
     cdpVisualOffsetX: 0,
     cdpVisualOffsetY: 0,
     ...over,
+    // The render widget is 2000x1180 and the CSS viewport is 1280x755.2, so the factor these fixtures describe is
+    // 2000/1280 = 1180/755.2 = 1.5625 device pixels per CSS pixel. A caller that passes the key explicitly - even as
+    // undefined - is describing a different (or a missing) ratio, and gets exactly what it asked for.
+    devicePixelRatio: 'devicePixelRatio' in over ? over.devicePixelRatio as number : 1.5625,
   };
 }
 
@@ -704,4 +709,64 @@ test('provider 对区域外点返回 null，动作因此不带坐标', async () 
   const place = await resolver('tab-1', async () => LAYOUT);
   assert.ok(place);
   assert.equal(place({ x: LAYOUT.cssWidth + 1, y: 0 }), null);
+});
+
+test('CSS 视口与像素尺寸按 devicePixelRatio 相符时给出物理几何，证据写明 dpr', async () => {
+  const s = scene();
+  const resolver = createGeometryResolver(s.deps);
+  const geometry = await resolver.measure('tab-1', async () => LAYOUT);
+  assert.ok(geometry, 'a viewport whose CSS box times the dpr is the pixel box must measure');
+  assert.equal(geometry.width, CONTENT_RECT.width);
+  assert.equal(geometry.height, CONTENT_RECT.height);
+  const line = geometry.evidence.find(text => /dpr|devicePixelRatio/i.test(text));
+  assert.ok(line, 'the evidence must name the devicePixelRatio it trusted');
+  assert.ok(line.includes('1.5625'), 'the dpr line must carry the value that was used');
+});
+
+test('devicePixelRatio 缺失、为零、为负、非有限或过大时量不出几何', async () => {
+  for (const dpr of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, 9]) {
+    const s = scene({ viewport: { devicePixelRatio: dpr as number } });
+    const resolver = createGeometryResolver(s.deps);
+    assert.equal(await resolver.measure('tab-1', async () => LAYOUT), null, 'dpr ' + String(dpr) + ' must not measure');
+  }
+});
+
+test('CSS 视口比像素尺寸小得多时按 dpr 判定拒绝', async () => {
+  // 1290x761 与内容的 2000x1180 比值一致（scale 两轴相同），所以只有 dpr 这一条能挡下：
+  // |2000 - 1290*1.5625| = 15.625 > RECT_SLACK + dpr = 2.5625。
+  const s = scene({ viewport: { innerWidthCss: 1290, innerHeightCss: 761 } });
+  const resolver = createGeometryResolver(s.deps);
+  assert.equal(await resolver.measure('tab-1', async () => LAYOUT), null);
+});
+
+test('devicePixelRatio 大到与像素尺寸不符时拒绝，即使 CSS 视口自洽', async () => {
+  // 尺度两轴仍一致（2000/1280 = 1180/755.2），只是 dpr=2 让像素尺寸翻倍：
+  // |2000 - 1280*2| = 560、|1180 - 755.2*2| = 330.4，都超过 RECT_SLACK + 2。
+  const s = scene({ viewport: { devicePixelRatio: 2 } });
+  const resolver = createGeometryResolver(s.deps);
+  assert.equal(await resolver.measure('tab-1', async () => LAYOUT), null);
+});
+
+test('像素尺寸差恰好等于 RECT_SLACK + dpr 的边界时仍然测量成功', async () => {
+  // dpr=1 把容差变成整数 2：宽度 |2000-1998| = 2 恰不超，高度 1.18 < 2；
+  // 1998:1178.82 与 2000:1180 同比，两轴尺度一致仍过 AXIS_AGREEMENT。
+  const s = scene({ viewport: {
+    innerWidthCss: 1998,
+    rootClientWidthCss: LAYOUT.cssWidth,
+    cdpLayoutWidthCss: LAYOUT.cssWidth,
+    cdpVisualWidthCss: LAYOUT.cssWidth,
+    innerHeightCss: 1178.82,
+    rootClientHeightCss: LAYOUT.cssHeight,
+    cdpLayoutHeightCss: LAYOUT.cssHeight,
+    cdpVisualHeightCss: LAYOUT.cssHeight,
+    devicePixelRatio: 1,
+  } });
+  const resolver = createGeometryResolver(s.deps);
+  const geometry = await resolver.measure('tab-1', async () => LAYOUT);
+  assert.ok(geometry, 'exactly at the tolerance is still inside it');
+});
+
+// RECT_SLACK 是可读的常量，边界用例引用了它，避免以后被悄悄改动。
+test('RECT_SLACK 仍是 1，边界用例的前提成立', () => {
+  assert.equal(RECT_SLACK, 1);
 });
