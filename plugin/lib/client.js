@@ -966,6 +966,7 @@ window.__ModuleLoader__.load({
     function SliderField(props) {
       const value = Number(props.value == null ? props.min : props.value);
       const step = props.step == null ? 1 : props.step;
+      const disabled = props.disabled === true;
       const readout = typeof props.format === 'function'
         ? props.format(value)
         : String(Math.round(value * 100) / 100) + (props.suffix || '');
@@ -980,10 +981,14 @@ window.__ModuleLoader__.load({
           step: step,
           value: value,
           'aria-label': props.label,
+          disabled: disabled ? true : undefined,
           onChange: (event) => {
-            if (props.onChange) props.onChange(Number(event.target.value));
+            if (!disabled && props.onChange) props.onChange(Number(event.target.value));
           },
-          style: { flex: '1 1 80px', minWidth: '80px', accentColor: 'var(--dsw-alias-brand-primary, #5b8def)' },
+          style: Object.assign(
+            { flex: '1 1 80px', minWidth: '80px', accentColor: 'var(--dsw-alias-brand-primary, #5b8def)' },
+            disabled ? { opacity: 0.45, cursor: 'default' } : null
+          ),
         }),
         h('span', { style: { fontSize: '10px', opacity: 0.72, minWidth: '48px', textAlign: 'right' } }, readout)
       );
@@ -1806,10 +1811,56 @@ window.__ModuleLoader__.load({
     }
 
 
+    // --- 多鼠标页：指针速度 -------------------------------------------------
+    // 指针速度：多鼠标页可调，存进 appearance.pointer.speed（0.5–2.0，步长 0.1）。
+    // 后端按基准 1200ms 换算真实补间时长，默认 1.1 ≈ 1091ms（比 1200ms 快 10%，契约见 Q8）。
+    // 外观还没读回来（appearance 为 null）时按默认显示并禁用，避免渲染崩溃。
+    const POINTER_SPEED = { min: 0.5, max: 2.0, step: 0.1, fallback: 1.1, baseMs: 1200 };
+
+    function pointerSpeedOf(appearance) {
+      const raw = appearance && appearance.pointer ? Number(appearance.pointer.speed) : NaN;
+      if (!isFinite(raw)) return POINTER_SPEED.fallback;
+      if (raw < POINTER_SPEED.min) return POINTER_SPEED.min;
+      if (raw > POINTER_SPEED.max) return POINTER_SPEED.max;
+      return Math.round(raw * 10) / 10;
+    }
+
+    function pointerMotionText(speed) {
+      return '约 ' + Math.round(POINTER_SPEED.baseMs / speed) + 'ms';
+    }
+
+    function PointerSpeedField(props) {
+      const speed = pointerSpeedOf(props && props.speed != null ? { pointer: { speed: props.speed } } : null);
+      const disabled = props && props.disabled === true;
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+        h(SliderField, {
+          label: '指针速度',
+          value: speed,
+          min: POINTER_SPEED.min,
+          max: POINTER_SPEED.max,
+          step: POINTER_SPEED.step,
+          disabled: disabled,
+          format: (value) => value.toFixed(1) + '×',
+          onChange: (value) => {
+            if (disabled || !props || !props.onChange) return;
+            props.onChange(Math.round(value * 10) / 10);
+          },
+        }),
+        h('div', { style: hintStyle }, disabled
+          ? '正在读取外观设置…读回来就能调。'
+          : '默认 1.1（' + pointerMotionText(POINTER_SPEED.fallback) + '），越大越快；当前 ' + speed.toFixed(1) + '（' + pointerMotionText(speed) + '）。')
+      );
+    }
+
     // --- 多鼠标任务模式 -----------------------------------------------------
     // “本任务”开关：只对当前可信活跃 root 生效。拿不到活任务就明确提示“需先选择活任务”，
     // 绝不偷偷开启所有 root（契约见 docs/design/cyble-multi-mouse-implementation-plan.md）。
-    function MultiMousePanel() {
+    function MultiMouseBody(props) {
+      const options = props || {};
+      // 可选渲染槽：由多鼠标页把「指针速度」传进来，只在 runtime 可用（含还需选任务）时出现。
+      const header = options.header || null;
       const [state, setState] = react.useState(null);
       const [error, setError] = react.useState('');
       const [busy, setBusy] = react.useState(false);
@@ -1924,6 +1975,7 @@ window.__ModuleLoader__.load({
       if (state.needsSelection) {
         const roots0 = Array.isArray(state.roots) ? state.roots : [];
         return h('div', null,
+          header,
           h('div', { style: hint }, roots0.length > 1
             ? '检测到多个任务，请选择要让“本任务”指哪个 root（不会自动选最近活动的那个）：'
             : '需先选择活任务：让 Agent 在这台电脑上操作一次（产生活跃 root）后再回到这里。'),
@@ -1941,6 +1993,7 @@ window.__ModuleLoader__.load({
       const enabled = mode.enabled === true;
       const roots = Array.isArray(state.roots) ? state.roots : [];
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        header,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
           h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } },
             h('input', {
@@ -1975,6 +2028,23 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: refresh }, '刷新'),
           h('span', { style: hint }, 'root：' + String(state.rootId || '').slice(0, 12) + '　epoch：' + String(mode.epoch == null ? '—' : mode.epoch) + '　已知 root 数：' + roots.length)),
         error ? h(ErrorLine, { text: error }) : null);
+    }
+
+    // 多鼠标页 = 指针速度（外观设置的一部分）+ 本任务开关（runtime 状态）。
+    // 两块各自独立取数：外观还没读回来时速度控件禁用并显示默认，runtime 状态照旧。
+    function MultiMousePanel(props) {
+      const options = props || {};
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+        h(MultiMouseBody, {
+          header: h(PointerSpeedField, {
+            speed: options.speed,
+            disabled: options.disabled === true,
+            onChange: options.onSpeed,
+          }),
+        })
+      );
     }
 
     function AppearanceSettings(props) {
@@ -2175,7 +2245,12 @@ window.__ModuleLoader__.load({
       if (tab === 'mode') {
         body = props && props.modeSection ? props.modeSection : null;
       } else if (tab === 'multimouse') {
-        body = h(MultiMousePanel, null);
+        // appearance 可能还没读回来（null）：控件自己按默认 1.1 显示并禁用，绝不在这里取 appearance.pointer。
+        body = h(MultiMousePanel, {
+          speed: pointerSpeedOf(appearance),
+          disabled: !appearance,
+          onSpeed: (speed) => patchSection('pointer', { speed: speed }),
+        });
       } else if (tab === 'apps') {
         body = h(PerAppPanel, null);
       } else if (!appearance) {

@@ -50,12 +50,18 @@ export interface AuditLogAppearance {
   enabled: boolean; screenshots: boolean; retentionDays: number; maxScreenshotsMB: number; maxEntries: number;
 }
 
+/** Multi-pointer speed: 1.1 is the default, 0.5–2.0 is the accepted range. */
+export interface PointerAppearance {
+  speed: number;
+}
+
 export interface Appearance {
   version: number;
   banner: BannerAppearance;
   audit: AuditAppearance;
   thought: ThoughtAppearance;
   auditLog: AuditLogAppearance;
+  pointer: PointerAppearance;
 }
 
 export const DEFAULT_APPEARANCE: Appearance = {
@@ -116,6 +122,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
     },
   },
   auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000 },
+  pointer: { speed: 1.1 },
 };
 
 type Obj = Record<string, unknown>;
@@ -255,6 +262,11 @@ function auditLog(value: unknown): AuditLogAppearance {
   };
 }
 
+function pointer(value: unknown): PointerAppearance {
+  const raw = obj(value), base = DEFAULT_APPEARANCE.pointer;
+  return { speed: num(raw.speed, base.speed, 0.5, 2) };
+}
+
 /** Six digits and letters make a number; used by tests and the plugin. */
 export function parseAppearance(value: unknown): Appearance {
   const raw = obj(value);
@@ -264,6 +276,7 @@ export function parseAppearance(value: unknown): Appearance {
     audit: audit(raw.audit),
     thought: thought(raw.thought),
     auditLog: auditLog(raw.auditLog),
+    pointer: pointer(raw.pointer),
   };
 }
 

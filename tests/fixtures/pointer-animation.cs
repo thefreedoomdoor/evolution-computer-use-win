@@ -46,7 +46,7 @@ namespace DshTakeover {
       SnapshotEchoKeepsRestoredHeading(); cases++;
       EchoDoesNotCutRestoreTail();       cases++;
       NewTargetTurnsDespiteStaleEcho();  cases++;
-      ReleaseFirstFadeStaysVisible();    cases++;
+      ReleaseMergeStaysOpaqueUntilArrival(); cases++;
       MergeEndAsksForFinalFrame();       cases++;
       GhostDoesNotReviveOldRows();       cases++;
       GhostMergedWithoutReleaseStaysRetired(); cases++;
@@ -55,6 +55,7 @@ namespace DshTakeover {
       MergeCursorFailureHidesWithoutPoint(); cases++;
       HardClearRevisionIsReadFromDocument(); cases++;
       LifetimeWatermarkOutlivesTheGhost(); cases++;
+      AuditOverlayWantedFollowsCompanion(); cases++;
       return "POINTER_ANIMATION_OK " + cases.ToString();
     }
 
@@ -742,8 +743,8 @@ namespace DshTakeover {
     // writer ever saved is its release: the last real target with opacity 0.
     // The resolver rebuilds a departure from the fresh cursor; the animator must
     // draw that departure (not an invisible copy of opacity 0), reach the saved
-    // target, and only then merge to a new cursor sample over a visible fade.
-    static void ReleaseFirstFadeStaysVisible() {
+    // target, and then merge back to the real cursor fully visible (Q9).
+    static void ReleaseMergeStaysOpaqueUntilArrival() {
       var resolver = new PointerAnchorResolver();
       int[] resolverSamples = new int[1];
       CursorSampler resolverSampler = delegate (out Native.Point p) { resolverSamples[0]++; p = Pt(900, 500); return true; };
@@ -775,14 +776,23 @@ namespace DshTakeover {
       Near(mx, 120.0, 0.5, "release-first departure lands on the saved x");
       Near(my, 80.0, 0.5, "release-first departure lands on the saved y");
       Require(cursorSamples[0] == 1, "the merge samples the real cursor once its own segment has finished");
-      a.Advance(1800.0);
-      Require(a.TryGet("short\u001f1", out mx, out my), "the merge must be drawn");
-      Near(mx, 270.0, 0.5, "merge x halfway to the fresh cursor sample");
-      Near(my, 215.0, 0.5, "merge y halfway to the fresh cursor sample");
-      float fading;
-      Require(a.TryGetOpacity("short\u001f1", out fading), "merge opacity must be readable");
-      Require(fading > 0.001f && fading < 0.999f, "the merge must fade through visible intermediate opacity, got " + fading);
-      Near(fading, 0.5, 0.05, "the merge fades linearly over its own 1200 ms");
+      // Q9: the merge home stays fully visible on every intermediate tick; only the
+      // arrival frame is hidden, so no 0 < opacity < 1 frame may ever be presented.
+      double[] ticks = new double[] { 1300.0, 1500.0, 1800.0, 2100.0, 2399.0 };
+      double halfX = double.NaN, halfY = double.NaN;
+      for (int i = 0; i < ticks.Length; i++) {
+        a.Advance(ticks[i]);
+        Require(a.TryGet("short\u001f1", out mx, out my), "the merge must be drawn at " + ticks[i]);
+        Require(a.AnyVisible, "the merge must stay visible at " + ticks[i]);
+        float midway;
+        Require(a.TryGetOpacity("short\u001f1", out midway), "merge opacity must be readable at " + ticks[i]);
+        Require(midway >= 0.999f, "Q9: the merge must not fade on the way home, got " + midway + " at " + ticks[i]);
+        Require(midway <= 1.001f, "the merge opacity never exceeds one, got " + midway + " at " + ticks[i]);
+        if (ticks[i] == 1800.0) { halfX = mx; halfY = my; }
+      }
+      // Opacity 1 must not freeze the motion: the halfway tick still reads the tween.
+      Near(halfX, 270.0, 0.5, "merge x halfway to the fresh cursor sample");
+      Near(halfY, 215.0, 0.5, "merge y halfway to the fresh cursor sample");
       a.Advance(2400.0);
       Require(a.TryGet("short\u001f1", out mx, out my), "the merge must land on the fresh cursor");
       Near(mx, 420.0, 0.5, "the merge lands on the cursor sampled after the departure, not the resolver sample");
@@ -790,6 +800,8 @@ namespace DshTakeover {
       float merged;
       Require(a.TryGetOpacity("short\u001f1", out merged), "merged opacity must be readable");
       Require(merged <= 0.001f, "the merge arrives hidden, got " + merged);
+      // Q9: arrival is a single step from fully visible to gone, never a fade.
+      Require(!a.AnyVisible, "the arrived row must be gone immediately");
     }
 
     // The step that finishes the fade must still ask the frame to present the
@@ -1086,6 +1098,39 @@ namespace DshTakeover {
       Require(a.ContainsKey("wm4"), "a genuinely newer lifetime still appears");
       Require(a.AnyVisible, "the newer lifetime is drawn");
       Require(a.Count == 1, "the newer lifetime is the only row");
+    }
+
+    // Q7: while a multi-mouse companion overlay is on screen the ordinary desktop
+    // audit overlay must not compete with it; without a companion the audit overlay
+    // keeps following its own user switch (default on).
+    static void AuditOverlayWantedFollowsCompanion() {
+      Require(Controller.AuditOverlayWanted(null), "no settings at all keeps the audit overlay on");
+      var empty = new Dictionary<string, object>();
+      Require(Controller.AuditOverlayWanted(empty), "an empty settings file keeps the audit overlay on");
+
+      var companionOn = new Dictionary<string, object>();
+      companionOn["companionOverlayEnabled"] = true;
+      companionOn["auditOverlayEnabled"] = true;
+      Require(!Controller.AuditOverlayWanted(companionOn), "a live companion owns the screen, so the audit overlay stays hidden");
+
+      var companionOnAuditOff = new Dictionary<string, object>();
+      companionOnAuditOff["companionOverlayEnabled"] = true;
+      companionOnAuditOff["auditOverlayEnabled"] = false;
+      Require(!Controller.AuditOverlayWanted(companionOnAuditOff), "both switches off must stay hidden");
+
+      var auditOnly = new Dictionary<string, object>();
+      auditOnly["auditOverlayEnabled"] = true;
+      Require(Controller.AuditOverlayWanted(auditOnly), "without a companion flag the audit switch decides");
+
+      var companionOff = new Dictionary<string, object>();
+      companionOff["companionOverlayEnabled"] = false;
+      companionOff["auditOverlayEnabled"] = true;
+      Require(Controller.AuditOverlayWanted(companionOff), "closing the companion restores the audit overlay");
+
+      var auditOff = new Dictionary<string, object>();
+      auditOff["companionOverlayEnabled"] = false;
+      auditOff["auditOverlayEnabled"] = false;
+      Require(!Controller.AuditOverlayWanted(auditOff), "the user switch still hides the audit overlay");
     }
   }
 }

@@ -83,6 +83,7 @@ export const DEFAULT_APPEARANCE = {
     },
   },
   auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000 },
+  pointer: { speed: 1.1 },
 };
 
 const isObj = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -234,6 +235,12 @@ function auditLog(value) {
   };
 }
 
+/** Multi-pointer speed: 1.1 default, clamped to 0.5–2.0 (mirrors src/appearance.ts). */
+function pointer(value) {
+  const raw = obj(value), base = DEFAULT_APPEARANCE.pointer;
+  return { speed: num(raw.speed, base.speed, 0.5, 2) };
+}
+
 /** 缺键、错类型、越界一律回默认并夹到范围内；返回完整、可直接写盘的对象。 */
 export function parseAppearance(value) {
   const raw = obj(value);
@@ -243,6 +250,7 @@ export function parseAppearance(value) {
     audit: audit(raw.audit),
     thought: thought(raw.thought),
     auditLog: auditLog(raw.auditLog),
+    pointer: pointer(raw.pointer),
   };
 }
 

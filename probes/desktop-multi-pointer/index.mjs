@@ -1,7 +1,7 @@
 /** Read-only multi-pointer overlay for DSH subagents. It never injects input. */
 import { spawn } from 'node:child_process'
-import { mkdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -134,13 +134,50 @@ function finitePoint(p) {
   return { x: p.x, y: p.y }
 }
 
-/** Visible tween for every real dispatch, mid-flight retarget and normal merge (Q8: 1200 ms).
- * The producer's own motionMs is deliberately ignored: a shorter native motion must not shrink
- * the demonstration. `mount` passes its configured value explicitly. */
-const DEFAULT_MOTION_MS = 1200
+/** Base motion at speed 1.0 (Q8 measured 1200 ms). Speed divides it: motion = round(1200 / speed). */
+export const POINTER_BASE_MOTION_MS = 1200
+/** Default pointer speed (Q8: 1200 ms ÷ 1.1 ≈ 1091 ms). */
+export const DEFAULT_POINTER_SPEED = 1.1
+
+/** Clamp a user speed to 0.5–2.0; missing/non-finite falls back to 1.1. Accepts either the
+ * appearance object (`{ pointer: { speed } }`) or a bare number. */
+export function pointerSpeedFromAppearance(value) {
+  const raw =
+    typeof value === 'number'
+      ? value
+      : value && typeof value === 'object' && value.pointer && typeof value.pointer === 'object'
+        ? value.pointer.speed
+        : undefined
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(2, Math.max(0.5, raw)) : DEFAULT_POINTER_SPEED
+}
+
+/** Motion length for a speed: clamp first, then round(1200 / speed), at least 1 ms. */
+export function motionMsForSpeed(speed) {
+  const s =
+    typeof speed === 'number' && Number.isFinite(speed) ? Math.min(2, Math.max(0.5, speed)) : DEFAULT_POINTER_SPEED
+  return Math.max(1, Math.round(POINTER_BASE_MOTION_MS / s))
+}
+
+/** appearance.json the plugin writes: EVOCU_APPEARANCE_FILE, else EVOCU_DATA_DIR or ~/.evolution-computer-use. */
+function appearanceFilePath() {
+  return (
+    process.env.EVOCU_APPEARANCE_FILE ||
+    join(process.env.EVOCU_DATA_DIR || join(homedir(), '.evolution-computer-use'), 'appearance.json')
+  )
+}
+
+/** Read the live speed on every call (no process-level cache, so a settings change takes effect).
+ * A missing or broken file falls back to the default speed instead of failing the action. */
+export function readPointerSpeed() {
+  try {
+    return pointerSpeedFromAppearance(JSON.parse(readFileSync(appearanceFilePath(), 'utf8')))
+  } catch {
+    return DEFAULT_POINTER_SPEED
+  }
+}
 
 /** Adapt the runtime bus's flat 'action' payload into a src/tool.ts ActionEvent. */
-function toActionEvent(evt, motionMs = DEFAULT_MOTION_MS) {
+function toActionEvent(evt, motionMs = motionMsForSpeed(DEFAULT_POINTER_SPEED)) {
   if (!evt || typeof evt !== 'object') return null
   if (typeof evt.agentId !== 'string' || evt.agentId.length === 0) return null
   if (typeof evt.rootId !== 'string' || evt.rootId.length === 0) return null
@@ -172,7 +209,8 @@ function toActionEvent(evt, motionMs = DEFAULT_MOTION_MS) {
     const path = evt.path.map(finitePoint).filter(Boolean)
     if (path.length >= 2) event.path = path
   }
-  event.motionMs = Number.isFinite(motionMs) && motionMs > 0 ? motionMs : DEFAULT_MOTION_MS
+  event.motionMs =
+    Number.isFinite(motionMs) && motionMs > 0 ? motionMs : motionMsForSpeed(DEFAULT_POINTER_SPEED)
   if (typeof evt.durationMs === 'number' && Number.isFinite(evt.durationMs)) event.durationMs = evt.durationMs
   if (typeof evt.epoch === 'number') event.epoch = evt.epoch
   if (typeof evt.leaseId === 'string' && evt.leaseId.length > 0) event.leaseId = evt.leaseId
@@ -212,17 +250,21 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
     'v1.0',
     'powershell.exe',
   )
-  // Every real move/drag/release tween uses one visible length; overridable only for probes.
-  const visualMotionMs =
+  // An explicit probe config pins one visible length for every action. Otherwise each action
+  // reads the live pointer.speed from appearance.json and derives motion = round(1200 / speed).
+  const explicitMotionMs =
     typeof config.motionMs === 'number' && config.motionMs > 0
       ? config.motionMs
       : typeof config.defaultMotionMs === 'number' && config.defaultMotionMs > 0
         ? config.defaultMotionMs
-        : DEFAULT_MOTION_MS
-  const releaseMs = typeof config.releaseMs === 'number' ? config.releaseMs : visualMotionMs
-  // Released rows outlive their own fade by two motion lengths, so the renderer can finish the
+        : null
+  const defaultSpeedMotionMs = motionMsForSpeed(DEFAULT_POINTER_SPEED)
+  const visualMotionMs = explicitMotionMs !== null ? explicitMotionMs : defaultSpeedMotionMs
+  const releaseMs = typeof config.releaseMs === 'number' ? config.releaseMs : defaultSpeedMotionMs
+  const actionMotionMs = () => (explicitMotionMs !== null ? explicitMotionMs : motionMsForSpeed(readPointerSpeed()))
+  // Released rows outlive their own merge by two base motions, so the renderer can finish the
   // in-flight segment and then merge towards a freshly sampled cursor without the row vanishing.
-  const releaseSettleMs = 2 * visualMotionMs + 240
+  const releaseSettleMs = 2 * POINTER_BASE_MOTION_MS + 240
 
   // Only the explicitly selected, enabled root may produce pointers. A stale event from a root
   // that is not selected (or whose mode was switched off) is expired before it can draw.
@@ -418,7 +460,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
 
   function handleAction(flat) {
     if (!active || !flat) return
-    const event = toActionEvent(flat, visualMotionMs)
+    const event = toActionEvent(flat, actionMotionMs())
     if (!event) return
     // Only the selected root may draw: a background root must not appear merely because its own
     // mode row says enabled. Without a selected root this fails closed.
@@ -527,7 +569,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
       }
       if (isTrustedSubagent(actor)) safeCall(() => writer.dispose(actor))
     }
-    // The faded row must stay in the file for releaseMs so the renderer can finish its tail
+    // The released row must stay in the file for releaseMs so the renderer can finish its tail
     // animation; the sweep removes it afterwards (the interval is the backstop).
     scheduleSweep()
   }

@@ -394,12 +394,13 @@ test('several real writes before the native poll still leave the spawn anchor in
     assert.equal(writer.release(actor), true)
     const fading = readState(statePath).pointers[0]
     assert.equal(fading.cursorAnchor, 'release')
-    assert.equal(fading.opacity, 0)
+    // Q9: the way home stays fully opaque; nothing fades on the way back.
+    assert.equal(fading.opacity, 1)
     assert.equal(fading.x, 800)
     assert.equal(fading.y, 560)
-    // The release row stays long enough (releaseMs + margin) for a 16ms poll to see the anchor.
-    assert.equal(writer.sweep(1519), false)
-    assert.equal(writer.sweep(1520), true)
+    // The reverse tween keeps the row alive for motionMs + margin (1200 + 16 + 120 = 1336).
+    assert.equal(writer.sweep(1335), false)
+    assert.equal(writer.sweep(1336), true)
     assert.deepEqual(readState(statePath), { revision: 0, pointers: [] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -414,7 +415,8 @@ test('release asks the renderer to merge back to the real cursor and then disapp
   const entry = first(store)
   assert.equal(entry.x, 300)
   assert.equal(entry.y, 200)
-  assert.equal(entry.opacity, 0)
+  // Q9: opaque until the merge lands on the real cursor.
+  assert.equal(entry.opacity, 1)
   assert.equal(entry.cursorAnchor, 'release')
   assert.equal(entry.motionMs, 200)
   assert.equal(entry.seq, 3)
@@ -607,7 +609,7 @@ test('writer.spawn writes an anchor-only row and the next target is ordinary', (
   assert.equal(row.cursorAnchor, 'spawn')
 })
 
-test('writer.release merges, then the sweep removes the faded row', (t) => {
+test('writer.release merges back to the cursor, then the sweep removes the row', (t) => {
   const clock = makeClock(1000)
   const { dir, statePath } = tempStatePath()
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -616,7 +618,7 @@ test('writer.release merges, then the sweep removes the faded row', (t) => {
   assert.equal(writer.ingest(makeEvent({ to: pt(300, 200), sampleMs: 1000 })), true)
   assert.equal(writer.release(actor), true)
   let row = readState(statePath).pointers[0]
-  assert.equal(row.opacity, 0)
+  assert.equal(row.opacity, 1)
   assert.equal(row.cursorAnchor, 'release')
   assert.equal(row.x, 300)
   assert.equal(row.y, 200)
@@ -715,13 +717,14 @@ test('output seq strictly increases and sampleMs never decreases over one action
 // These tests execute the real production probe body. A temporary mirror keeps
 // its relative module layout, but the two static dependency imports the probe
 // owns are redirected to fixtures: spawn (no real helper may start) and tmpdir
-// (the fallback directory stays inside this test's temporary root). Every other
+// (the fallback directory stays inside this test's temporary root). homedir keeps
+// its real implementation, so no home directory is ever fabricated. Every other
 // line of the probe is the production text, read from disk unchanged.
 // ---------------------------------------------------------------------------
 
 const LIFECYCLE_PROBE = fileURLToPath(new URL('../probes/desktop-multi-pointer/index.mjs', import.meta.url))
 const LIFECYCLE_CHILD_IMPORT = "import { spawn } from 'node:child_process'"
-const LIFECYCLE_OS_IMPORT = "import { tmpdir } from 'node:os'"
+const LIFECYCLE_OS_IMPORT = "import { homedir, tmpdir } from 'node:os'"
 const LIFECYCLE_WRITER_SYMBOL = Symbol.for('evolution-computer-use.multi-pointer.writerOwner')
 
 const LIFECYCLE_RUNTIME_SOURCE = String.raw`let runtime = null
@@ -770,11 +773,14 @@ function lifecycleProbeSource() {
   assert.equal(
     production.split(LIFECYCLE_OS_IMPORT).length - 1,
     1,
-    'the production probe must import os.tmpdir exactly once; the harness must keep its fallback directory local',
+    'the production probe must import os.homedir and os.tmpdir on one line exactly once; the harness must keep its fallback directory local and must never fall back to a real dependency',
   )
   return production
     .replace(LIFECYCLE_CHILD_IMPORT, "import { spawn } from '../../fixtures/fake-child-process.mjs'")
-    .replace(LIFECYCLE_OS_IMPORT, "import { tmpdir } from '../../fixtures/fake-os.mjs'")
+    .replace(
+      LIFECYCLE_OS_IMPORT,
+      "import { homedir } from 'node:os'\nimport { tmpdir } from '../../fixtures/fake-os.mjs'",
+    )
 }
 
 const LIFECYCLE_CONTEXT_RESERVED = ['prototype', 'then']
@@ -889,6 +895,14 @@ async function makeLifecycleHarness(t, options = {}) {
   writeFileSync(join(root, 'fixtures', 'fake-os.mjs'), LIFECYCLE_OS_SOURCE)
   const tmpRoot = join(root, 'tmp')
   mkdirSync(tmpRoot, { recursive: true })
+  // The probe re-reads appearance.json before every action. Keep that read inside the harness
+  // root so no real ~/.evolution-computer-use/appearance.json is ever consulted or created.
+  const previousAppearanceFile = process.env.EVOCU_APPEARANCE_FILE
+  process.env.EVOCU_APPEARANCE_FILE = join(root, 'appearance.json')
+  t.after(() => {
+    if (previousAppearanceFile === undefined) delete process.env.EVOCU_APPEARANCE_FILE
+    else process.env.EVOCU_APPEARANCE_FILE = previousAppearanceFile
+  })
 
   const h = {
     root,
@@ -1458,7 +1472,7 @@ test('an older teardown does not clear or delete the resources of a newer owner'
   rmSync(fallback, { recursive: true, force: true })
 })
 
-test('the probe asks the writer for the demonstrated 1200 ms tween, merge and settle budget', async (t) => {
+test('the probe asks the writer for the default 1.1× (1091 ms) tween, merge and settle budget', async (t) => {
   const h = await makeLifecycleHarness(t)
   h.installWriterFactory()
   const runtime = h.makeRuntime()
@@ -1467,8 +1481,9 @@ test('the probe asks the writer for the demonstrated 1200 ms tween, merge and se
   await h.probe.apply(pack.ctx, lifecycleConfig(h.root))
   const writer = h.writers[0]
   const options = writer.record.options
-  assert.equal(options.defaultMotionMs, 1200, 'the writer tweens every real dispatch over 1200 ms')
-  assert.equal(options.releaseMs, 1200, 'the normal merge travels for 1200 ms')
+  // Q8: 1200 ms is the speed-1.0 base; the shipped default 1.1 divides it to 1091 ms.
+  assert.equal(options.defaultMotionMs, 1091, 'the writer tweens every real dispatch over 1091 ms')
+  assert.equal(options.releaseMs, 1091, 'the normal merge travels for 1091 ms')
   assert.equal(options.releaseSettleMs, 2640, 'the released row outlives the bounded segments the renderer still plays')
   assert.equal(options.statePath, lifecycleConfig(h.root).statePath)
   const action = h.subscriptions.find((entry) => entry.type === 'action')
@@ -1492,7 +1507,7 @@ test('the probe asks the writer for the demonstrated 1200 ms tween, merge and se
   })
   assert.equal(writer.record.ingested.length, 1, 'one real action reaches the writer')
   const event = writer.record.ingested[0]
-  assert.equal(event.motionMs, 1200, 'a shorter producer motion never shrinks the demonstration')
+  assert.equal(event.motionMs, 1091, 'a shorter producer motion never shrinks the demonstration')
   assert.equal(event.kind, 'desktop-action')
   assert.equal(event.actor.agentId, 'agent-a')
   assert.equal(event.epoch, 1)
@@ -1504,23 +1519,153 @@ test('the probe asks the writer for the demonstrated 1200 ms tween, merge and se
 
 test('a released row keeps its settle budget before the renderer row can be swept', () => {
   const clock = makeClock(1000)
-  // Production values: the demonstrated tween and the release merge are 1200 ms, and the
-  // row waits 2*1200+240 more for the renderer to finish its own segments before the sweep.
-  const store = storeWith(clock, { releaseMs: 1200, releaseSettleMs: 2640 })
-  assert.equal(store.ingest(makeEvent({ to: pt(300, 200), sampleMs: 1000 })), true)
+  // Production values: the demonstrated tween and the release merge travel at the 1.1× default
+  // (1091 ms), and the row waits 2*1200+240 more for the renderer's own segments before the sweep.
+  const store = storeWith(clock, { releaseMs: 1091, releaseSettleMs: 2640 })
+  // The writer stamps the demonstrated 1.1x motion (1091 ms); the release merge inherits it.
+  assert.equal(store.ingest(makeEvent({ motionMs: 1091, to: pt(300, 200), sampleMs: 1000 })), true)
   clock.set(1200)
   assert.equal(store.release(makeActor()), true)
   const entry = first(store)
   assert.equal(entry.sampleMs, 1200, 'the release stamps the current clock, not the older sample')
   assert.equal(entry.cursorAnchor, 'release')
-  assert.equal(entry.opacity, 0)
-  assert.equal(entry.motionMs, 1200)
-  // releaseAt is internal (sampleMs + 1200 merge + 120 margin + 2640 settle = 5160 from the
-  // 1200 clock), so the boundary below is the observable form of that 3960 ms budget.
-  assert.equal(store.sweep(5159), false)
+  // Q9: the row stays fully opaque all the way back to the real cursor.
+  assert.equal(entry.opacity, 1)
+  assert.equal(entry.motionMs, 1091)
+  // releaseAt is internal (sampleMs + 1091 merge + 120 margin + 2640 settle = 5051 from the
+  // 1200 clock), so the boundary below is the observable form of that 3851 ms budget.
+  assert.equal(store.sweep(5050), false)
   assert.equal(store.size(), 1, 'the settled row waits for the renderer to finish its own segments')
-  assert.equal(store.sweep(5160), true)
+  assert.equal(store.sweep(5051), true)
   assert.equal(store.size(), 0)
+})
+
+test('the pointer speed setting drives every new action at 1200 / speed', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  await h.probe.apply(pack.ctx, lifecycleConfig(h.root))
+  const writer = h.writers[0]
+  const appearance = process.env.EVOCU_APPEARANCE_FILE
+  assert.equal(typeof appearance, 'string', 'the harness pins the appearance file inside its temp root')
+  const action = h.subscriptions.find((entry) => entry.type === 'action')
+  assert.ok(action, 'the probe subscribes to the action bus')
+  // Each action re-reads appearance.json: the setting takes effect on the next dispatch, with no
+  // restart and no process-level cache.
+  let request = 0
+  const push = () => {
+    request += 1
+    action.handler({
+      agentId: 'agent-a',
+      rootId: 'root-1',
+      depth: 1,
+      lifetime: 5,
+      trust: 'trusted',
+      requestId: 'speed-' + request,
+      seq: 1,
+      phase: 'executing',
+      kind: 'click',
+      space: 'physical',
+      epoch: 1,
+      to: { x: 120, y: 80 },
+      sampleMs: 1000 + request,
+      at: 1000 + request,
+      // A producer-supplied motion must never shrink the demonstration.
+      motionMs: 50,
+    })
+    return writer.record.ingested[writer.record.ingested.length - 1].motionMs
+  }
+  const speed = (value) => writeFileSync(appearance, JSON.stringify({ pointer: { speed: value } }))
+  speed(1)
+  assert.equal(push(), 1200, 'speed 1.0 is the measured 1200 ms base')
+  speed(2)
+  assert.equal(push(), 600, 'speed 2.0 halves the tween, re-read from the file')
+  speed(0.5)
+  assert.equal(push(), 2400, 'speed 0.5 doubles the tween')
+  speed(0.25)
+  assert.equal(push(), 2400, 'a speed below the range is clamped to 0.5')
+  speed(9)
+  assert.equal(push(), 600, 'a speed above the range is clamped to 2.0')
+  writeFileSync(appearance, '{ not json')
+  assert.equal(push(), 1091, 'a broken appearance file falls back to the 1.1 default')
+  rmSync(appearance, { force: true })
+  assert.equal(push(), 1091, 'a missing appearance file falls back to the 1.1 default')
+  speed('fast')
+  assert.equal(push(), 1091, 'a non-numeric speed falls back to the 1.1 default')
+  assert.equal(writer.record.ingested.length, 8, 'every action reached the writer')
+  // The mount-time budget stays the shipped default; only each action's motion follows the slider.
+  assert.equal(writer.record.options.defaultMotionMs, 1091)
+  assert.equal(writer.record.options.releaseMs, 1091)
+  pack.teardown()
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(pack)
+})
+
+test('an explicit motionMs overrides the pointer speed setting and never reads the file', async (t) => {
+  const h = await makeLifecycleHarness(t)
+  h.installWriterFactory()
+  const runtime = h.makeRuntime()
+  h.setRuntime(runtime)
+  const pack = lifecycleContext()
+  await h.probe.apply(pack.ctx, { ...lifecycleConfig(h.root), motionMs: 700 })
+  const writer = h.writers[0]
+  const options = writer.record.options
+  assert.equal(options.defaultMotionMs, 700, 'the explicit motion is the demonstration length')
+  assert.equal(options.releaseMs, 1091, 'the merge keeps the shipped default budget')
+  const action = h.subscriptions.find((entry) => entry.type === 'action')
+  assert.ok(action, 'the probe subscribes to the action bus')
+  const appearance = process.env.EVOCU_APPEARANCE_FILE
+  writeFileSync(appearance, JSON.stringify({ pointer: { speed: 2 } }))
+  action.handler({
+    agentId: 'agent-a',
+    rootId: 'root-1',
+    depth: 1,
+    lifetime: 5,
+    trust: 'trusted',
+    requestId: 'explicit-1',
+    seq: 1,
+    phase: 'executing',
+    kind: 'click',
+    space: 'physical',
+    epoch: 1,
+    to: { x: 120, y: 80 },
+    sampleMs: 1001,
+    at: 1001,
+  })
+  assert.equal(writer.record.ingested.length, 1)
+  assert.equal(writer.record.ingested[0].motionMs, 700, 'the configured motion wins over the slider')
+  pack.teardown()
+  assertLifecycleOwnerCleared(h, runtime)
+  assertLifecycleContextClean(pack)
+})
+
+// Static source assertion: the settings page renders the slider and saves it through the same
+// appearance patch route the host reads (appearance.pointer.speed, 1.1 default, 0.5–2.0).
+test('the multi-mouse settings page wires the pointer speed to appearance.pointer.speed', () => {
+  const source = readFileSync(new URL('../plugin/lib/client.js', import.meta.url), 'utf8')
+  assert.match(
+    source,
+    /const POINTER_SPEED = \{ min: 0\.5, max: 2\.0, step: 0\.1, fallback: 1\.1, baseMs: 1200 \};/,
+    'the slider bounds, step and default are declared once',
+  )
+  assert.match(source, /label: '指针速度'/, 'the control is labelled 指针速度')
+  assert.match(
+    source,
+    /min: POINTER_SPEED\.min,\s*\n\s*max: POINTER_SPEED\.max,\s*\n\s*step: POINTER_SPEED\.step,/,
+    'the slider uses those bounds',
+  )
+  assert.match(
+    source,
+    /h\(PointerSpeedField, \{\s*\n\s*speed: options\.speed,\s*\n\s*disabled: options\.disabled === true,\s*\n\s*onChange: options\.onSpeed,/,
+    'the field is part of the multi-mouse page',
+  )
+  assert.match(
+    source,
+    /speed: pointerSpeedOf\(appearance\),\s*\n\s*disabled: !appearance,\s*\n\s*onSpeed: \(speed\) => patchSection\('pointer', \{ speed: speed \}\),/,
+    'the page saves the speed through the appearance patch used by the host',
+  )
 })
 
 test('a swept high lifetime leaves a watermark that rejects first-seen lower lifetimes', () => {

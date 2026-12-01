@@ -25,7 +25,7 @@ namespace DshTakeover {
       OldSeqDropped();                       cases++;
       LegacyNeedsXY();                       cases++;
       SharedSampleSpawnAndRelease();         cases++;
-      ReleaseFadesAndExpires();              cases++;
+      ReleaseStaysOpaqueThenExpires();       cases++;
       ReleaseExpiryKeepsOtherPointers();     cases++;
       ReleaseAimsAtSampledCursor();          cases++;
       ReleaseDropsStaleWriterHeading();      cases++;
@@ -285,19 +285,22 @@ namespace DshTakeover {
       if (res.Count != 2) throw new Exception("both pointers must resolve");
     }
 
-    // 15: a real release row travels to the cursor sampled once its own segment
-    // finished, fades out, stays as a tombstone while its row is still written,
-    // and only the genuinely empty state read removes it.
-    static void ReleaseFadesAndExpires() {
+    // 15: a real release row travels back to the cursor sampled once its own segment
+    // finished and stays fully visible for the whole merge (Q9: no fade on the way home).
+    // The renderer hides it on the arrival tick, and the tombstone only goes away with
+    // the genuinely empty state read.
+    static void ReleaseStaysOpaqueThenExpires() {
       var animator = new MultiPointerAnimator();
       int[] samples = new int[1];
       animator.Cursor = delegate (out Native.Point p) { samples[0]++; p = Pt(60, 80); return true; };
       var spawn = T("a", 0, 0, 1, "spawn", null, true);
       animator.Sync(new List<MultiPointerAnimator.PointerTarget> { spawn }, 0.0);
       var release = T("a", 0, 0, 2, "release", null, true);
-      release.RemoveWhenHidden = true; release.Opacity = 0f;
+      release.RemoveWhenHidden = true;
+      // Q9: the writer now keeps a released row opaque; the renderer hides it on arrival.
+      release.Opacity = 1f;
       animator.Sync(new List<MultiPointerAnimator.PointerTarget> { release }, 20.0);
-      if (animator.Count != 1) throw new Exception("release must exist while fading");
+      if (animator.Count != 1) throw new Exception("release must exist while merging");
       if (!animator.AnyVisible) throw new Exception("a pending release row is visible");
       double x, y;
       animator.Advance(140.0);
@@ -308,11 +311,14 @@ namespace DshTakeover {
       Near(y, 40.0, "the merge runs from the rendered point toward the fresh cursor");
       float opacity;
       if (!animator.TryGetOpacity(release.Key, out opacity)) throw new Exception("opacity must be readable");
-      if (opacity <= 0.001f || opacity >= 0.999f) throw new Exception("the merge must be halfway visible, got " + opacity);
+      if (opacity < 0.999f) throw new Exception("Q9: the merge must stay fully visible until it lands, got " + opacity);
       animator.Advance(340.0);
       if (!animator.TryGet(release.Key, out x, out y)) throw new Exception("the merge must land");
       Near(x, 60.0, "the merge lands on the fresh cursor");
       Near(y, 80.0, "the merge lands on the fresh cursor");
+      // Q9: the arrival tick hides the pointer at once - no fade frames follow it.
+      if (animator.AnyVisible) throw new Exception("Q9: the pointer must disappear on the arrival tick");
+      if (animator.TryGetOpacity(release.Key, out opacity) && opacity > 0.001f) throw new Exception("Q9: the arrived row must be transparent, got " + opacity);
       animator.Advance(360.0);
       if (animator.Count != 1) throw new Exception("a settled row stays as a tombstone until its row really goes, got " + animator.Count);
       if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("a settled pointer is neither visible nor animating");
@@ -356,10 +362,13 @@ namespace DshTakeover {
       Near(y, 100.0, "the merge lands on the fresh cursor");
       if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must survive landing");
       Near(heading, 225.0, "the landed tip points at the fresh cursor");
+      // Q9: the arrival tick hides the pointer and no heading tail runs any more, so the
+      // landed rotation is the final one: it stays put instead of easing back to canonical.
+      if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("Q9: the pointer must be hidden on the arrival tick, with no tail after it");
       animator.Advance(540.0);
-      if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must be readable after the tail");
-      Near(heading, 0.0, "the merged pointer returns to the canonical tip");
-      if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("the merged pointer is hidden once the tail ends");
+      if (!animator.TryGetHeading(release.Key, out heading)) throw new Exception("merge heading must stay readable on the tombstone");
+      Near(heading, 225.0, "Q9: no tail runs, so the landed heading stays where the merge ended");
+      if (animator.AnyVisible || animator.AnyAnimating) throw new Exception("Q9: no tail may revive the merged pointer");
       if (animator.Count != 1) throw new Exception("the merged row stays as a tombstone while its row exists");
       if (calls[0] != 1 || fresh[0] != 1) throw new Exception("each side samples the cursor exactly once");
     }

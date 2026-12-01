@@ -130,3 +130,52 @@ test('a policy file is read from the fixed path with its own cache', () => {
   forgetPolicies();
   assert.ok(original.endsWith('app-policies.json'));
 });
+
+test('the pointer speed defaults to 1.1 and is clamped to 0.5–2.0', () => {
+  assert.equal(DEFAULT_APPEARANCE.pointer.speed, 1.1);
+  assert.equal(parseAppearance(undefined).pointer.speed, 1.1);
+  assert.equal(parseAppearance({}).pointer.speed, 1.1);
+  assert.equal(parseAppearance({ pointer: null }).pointer.speed, 1.1);
+  assert.equal(parseAppearance({ pointer: {} }).pointer.speed, 1.1);
+  assert.equal(parseAppearance({ pointer: { speed: 'fast' } }).pointer.speed, 1.1);
+  assert.equal(parseAppearance({ pointer: { speed: Number.NaN } }).pointer.speed, 1.1);
+  assert.equal(parseAppearance({ pointer: { speed: 0.1 } }).pointer.speed, 0.5);
+  assert.equal(parseAppearance({ pointer: { speed: 0.5 } }).pointer.speed, 0.5);
+  assert.equal(parseAppearance({ pointer: { speed: 5 } }).pointer.speed, 2);
+  // The value itself is kept: the renderer rounds the millisecond budget, not the speed.
+  assert.equal(parseAppearance({ pointer: { speed: 1.45 } }).pointer.speed, 1.45);
+});
+
+test('the settings page parses the pointer speed exactly like the host does', async () => {
+  // Loaded through a variable so this file stays type-checkable without shipping types for the
+  // plain JavaScript plugin module; the same inputs must produce the same pointer section.
+  const settingsPath = '../plugin/lib/settings.js';
+  const settings = await import(settingsPath);
+  const samples: unknown[] = [
+    undefined, {}, 'nonsense', { pointer: null }, { pointer: {} },
+    { pointer: { speed: 0.25 } }, { pointer: { speed: 0.5 } }, { pointer: { speed: 1.1 } },
+    { pointer: { speed: 1.45 } }, { pointer: { speed: 9 } },
+    { pointer: { speed: 'fast' } }, { pointer: { speed: 1.1, extra: true } },
+    { banner: { width: 900 }, pointer: { speed: 1.7 } },
+  ];
+  for (const sample of samples) {
+    assert.deepEqual(
+      settings.parseAppearance(sample).pointer,
+      parseAppearance(sample).pointer,
+      'the host and the settings page must agree on ' + JSON.stringify(sample),
+    );
+  }
+});
+
+test('a pointer speed patch only touches the pointer section', async () => {
+  const settingsPath = '../plugin/lib/settings.js';
+  const settings = await import(settingsPath);
+  const current = parseAppearance({ banner: { width: 300 }, thought: { opacity: 42 } });
+  const merged = settings.mergeAppearance(current, { pointer: { speed: 2 } });
+  assert.equal(merged.pointer.speed, 2);
+  assert.equal(merged.banner.width, 300);
+  assert.equal(merged.thought.opacity, 42);
+  assert.deepEqual(merged.pointer, parseAppearance({ pointer: { speed: 2 } }).pointer);
+  // Out of range patches are still normalised by the same parser.
+  assert.equal(settings.mergeAppearance(current, { pointer: { speed: 0.01 } }).pointer.speed, 0.5);
+});

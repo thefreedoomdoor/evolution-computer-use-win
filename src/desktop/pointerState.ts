@@ -17,13 +17,14 @@
  *    poll, so the document it finally reads must still tell it to sample the CURRENT cursor and
  *    depart from there. Repeating the anchor is idempotent natively (one sample per key, an
  *    existing tween is never reset). A release row carries cursorAnchor:'release' so the
- *    renderer samples the cursor again and fades there.
+ *    renderer samples the cursor again and tweens there.
  *  - Every move/drag is retargeted from the latest REAL progress point; no path is emitted (the
  *    native side would follow a polyline from its first point, i.e. the previous target, and jump)
  *    and nothing is replayed after an action ends (drag events carry a single real 'to').
- *  - Release fades opacity to 0 over releaseMs and keeps the row in the file until
- *    sweep() removes it after releaseMs + RELEASE_SWEEP_MARGIN_MS (removing early would
- *    make the native side drop it before it ever sampled the release anchor).
+ *  - Release keeps the pointer fully visible (opacity 1) and tweens to the freshly sampled
+ *    real cursor over the action's own motion (Q9: no opacity fade); the row stays in the file
+ *    until sweep() removes it after motion + RELEASE_SWEEP_MARGIN_MS + releaseSettleMs
+ *    (removing early would make the native side drop it before it ever merged).
  *  - Unknown / legacy / root identity fails closed: no pointer is drawn.
  *
  * This module does not spawn processes, drive the mouse, or write multi-mouse-mode.json /
@@ -115,9 +116,9 @@ export interface PointerStoreOptions {
   palette?: readonly string[]
   /** Default tween duration for a retarget, ms (native default 200). */
   defaultMotionMs?: number
-  /** Fade-out duration on release, ms. */
+  /** Fallback merge duration on release when no recent action motion is known, ms. */
   releaseMs?: number
-  /** Extra ms a released row stays in the file after its own fade, so the native renderer
+  /** Extra ms a released row stays in the file after its merge motion, so the native renderer
    * can finish the deferred merge before the sweep removes the row (default 0 = legacy). */
   releaseSettleMs?: number
   /** Opacity written at spawn (1 = visible immediately; 0 = seed invisible then reveal on first target). */
@@ -192,9 +193,9 @@ export interface PointerStore {
   spawn(actor: ActionActor, meta?: PointerMeta): boolean
   ingest(event: IncomingActionEvent): boolean
   /**
-   * Mark a pointer for merge: it keeps its last target, opacity fades to 0 over releaseMs and
-   * the row carries cursorAnchor:'release'. The native renderer samples the real cursor and
-   * tweens there; the writer removes the row after releaseMs via sweep().
+   * Mark a pointer for merge: it keeps its last target, stays visible (opacity 1) and carries
+   * cursorAnchor:'release'. The native renderer samples the real cursor and tweens there over
+   * the action's own motion; the writer removes the row after that motion via sweep().
    */
   release(actor: ActionActor): boolean
   sweep(now?: number): boolean
@@ -444,18 +445,25 @@ export function createPointerStore(options: PointerStoreOptions): PointerStore {
     }
     const now = clock()
     // The renderer samples the real cursor itself when it sees cursorAnchor:'release'; the
-    // writer only requests the merge and keeps the last target for the fade bookkeeping.
+    // writer only requests the merge and keeps the last target for the merge bookkeeping.
+    // Q9: stay fully visible while merging to the real cursor — no opacity fade. Reuse the
+    // action's own motion (the last real tween) so the merge travels at the same speed; fall
+    // back to releaseMs only when no finite positive motion is known.
+    const mergeMotionMs =
+      typeof live.motionMs === 'number' && Number.isFinite(live.motionMs) && live.motionMs > 0
+        ? live.motionMs
+        : releaseMs
     live.seq += 1
     live.path = undefined
     live.headingDeg = undefined
     live.headingRestore = true
-    live.opacity = 0
-    live.motionMs = releaseMs
+    live.opacity = 1
+    live.motionMs = mergeMotionMs
     live.cursorAnchor = 'release'
     live.sampleMs = Math.max(now, live.lastSampleMs)
     live.lastSampleMs = live.sampleMs
     live.releasing = true
-    live.releaseAt = live.sampleMs + releaseMs + RELEASE_SWEEP_MARGIN_MS + releaseSettleMs
+    live.releaseAt = live.sampleMs + mergeMotionMs + RELEASE_SWEEP_MARGIN_MS + releaseSettleMs
     return true
   }
 

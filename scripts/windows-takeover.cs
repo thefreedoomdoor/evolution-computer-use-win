@@ -781,8 +781,16 @@ namespace DshTakeover {
       if(audit!=null){audit.Dispose();audit=null;}
       SyncTimer();
     }
+    // Q7: while the multi-pointer audit (companionOverlayEnabled) owns the conversation
+    // surface, the main thought window takes over the audit role, so this audit frame is
+    // not wanted. A null settings block keeps the legacy audit behaviour.
+    internal static bool AuditOverlayWanted(Dictionary<string,object> settings) {
+      if (settings == null) return true;
+      if (Get(settings, "companionOverlayEnabled", false)) return false;
+      return Get(settings, "auditOverlayEnabled", true);
+    }
     void SyncAudit(Dictionary<string,object> settings) {
-      bool enabled=settings==null||Get(settings,"auditOverlayEnabled",true);
+      bool enabled=AuditOverlayWanted(settings);
       if(!enabled){CloseAudit();return;}
       if(audit==null)audit=new AuditFrame();
       audit.Configure(settings);
@@ -3477,9 +3485,12 @@ namespace DshTakeover {
             motion.ToX = cursor.x; motion.ToY = cursor.y;
             motion.StartMs = nowMs; motion.DurationMs = ms;
             motion.Animating = ms > 0.0;
-            motion.OpacityFrom = motion.Opacity; motion.OpacityTo = 0f;
-            motion.OpacityStartMs = nowMs; motion.OpacityDurationMs = ms;
-            motion.OpacityActive = true;
+            // Q9: the merge back to the real mouse stays fully visible for the whole
+            // travel. There is no fade here: the pointer is hidden in one step on the
+            // arrival tick below, which is also what keeps the tip visible while moving.
+            motion.Opacity = 1f;
+            motion.OpacityFrom = 1f; motion.OpacityTo = 1f;
+            motion.OpacityActive = false;
             // The merge keeps whatever restore request the row carried: a released writer
             // asks for the canonical tip, while a bare fade-only row stays as it is.
             float mergeHeading = HeadingFromPoint(motion.X, motion.Y, cursor);
@@ -3491,6 +3502,21 @@ namespace DshTakeover {
               motion.HeadingActive = ms > 0.0; motion.HeadingTail = false;
             }
           }
+        }
+        // Q9: the merge travel is visible for its whole duration; on the arrival tick the
+        // pointer disappears at once. No fade and no heading tail delay that removal. The
+        // row itself (and the identity watermarks) still follow the writer through
+        // RowPresent/sweep below, so a late row cannot revive a hidden pointer.
+        if (motion.ReleaseStarted && !motion.Animating && motion.Opacity > 0.001f) {
+          motion.Opacity = 0f;
+          motion.OpacityActive = false;
+          // The tip must point at the real cursor on the arrival frame itself: finish the
+          // in-flight merge heading before this release stops being animated, never mid-turn.
+          if (motion.HeadingActive) { motion.Heading = motion.HeadingTo; motion.HeadingActive = false; }
+          motion.HeadingActive = false;
+          motion.HeadingTail = false;
+          motion.Settled = true;
+          transition = true;
         }
         if (motion.HeadingActive) {
           double ht = motion.HeadingDurationMs <= 0.0 ? 1.0 : (nowMs - motion.HeadingStartMs) / motion.HeadingDurationMs;
@@ -3510,9 +3536,9 @@ namespace DshTakeover {
           if (ot >= 1.0) { motion.Opacity = motion.OpacityTo; motion.OpacityActive = false; transition = true; }
           else { if (ot < 0.0) ot = 0.0; motion.Opacity = (float)(motion.OpacityFrom + (motion.OpacityTo - motion.OpacityFrom) * ot); }
         }
-        // Settled exactly when both travel and fade finished on real time. Checked after the
-        // fade update so the step that reaches final opacity is the one that settles; the
-        // arrival signal above already asked for that frame, so the next tick is a no-op.
+        // A release that ever carried a fade (none does now) settles only once travel and
+        // fade are both done; the arrival step above already settled a normal merge on the
+        // tick it reached the real cursor.
         if (motion.ReleaseStarted && !motion.Animating && !motion.OpacityActive && motion.Opacity <= 0.001f)
           motion.Settled = true;
         // A settled pointer disappears only after the writer drops its row: until then the
