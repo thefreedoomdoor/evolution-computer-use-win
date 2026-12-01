@@ -613,4 +613,5 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
 - 回归（task-203，只改 tests/desktopArbiterBroker.test.ts 与 tests/fixtures/arbiter-broker-client.mjs）：反转“死持有者留下的 marker 永不授予”为“pid 已死且超过 STALE_MS 后隔离为 *.stale-* 并授予”；新增未满宽限期只等待不报错、损坏/异管道/活 pid 三类仍 fail-closed 且 marker 字节不变、假宿主退出后 broker 自退、宿主持租被 kill 后新 broker 接管等用例。夹具补 reason 透传（server 报文才带得回客户端）。
 - 测试卫生缺陷与修正：原用例对“开发机默认 pipe 的真实 marker”做 before/after 快照断言，但活宿主会正常创建并释放租约（实测 r2 absent→present、r3 present→absent，方向相反），该断言不可判定且会误报。改为文件级结构性隔离：测试文件在定义用例前 mkdtemp 一个 home，并设 USERPROFILE/HOME 指向它（broker 继承进程环境按 home 派生 marker），测试结束 after 清理；watchMarkerHygiene 只保留本 bench 自己 pipe 的 *.stale-* 清理断言；新增守卫用例断言 homedir()===isolatedHome 且 markerFor(uniquePipe()) 落在隔离 home 下。生产与其它断言未改。
 - 最终门禁（串行 job pwsh-91f703dccbfd4219）：TYPECHECK=0、TARGETED=0、BUILD=0、FULL=0；仲裁专项 56/56 通过（9,329.009ms）；全量 875 项 873 通过、0 失败、0 取消、2 个既有实屏 live（Edge/微信）跳过（53,467.0071ms）。日志 D:/evolution-computer-use/artifacts/cyble-validation-20261201/stale-202-203-r4-{typecheck.log,targeted.tap,build.log,full.tap,summary.log}。
-- 尚未做：提交/推 fork、用户重开后的真实接管复测、Q7/Q8/Q9 实屏目视、A8 同应用并发复测、A7/A11–A13/A16 与 Q3–Q5。
+- 提交 `ef1be8acc1756dbd3ca7e4c5988ec1ca05b4be8e`（fix(desktop): take over stale arbiter leases after holder death，4 文件 402+/13-）已推 fork cyble，本地/远端 HEAD 一致。
+- 尚未做：用户重开后的真实接管复测、Q7/Q8/Q9 实屏目视、A8 同应用并发复测、A7/A11–A13/A16 与 Q3–Q5。
