@@ -555,12 +555,47 @@ public static class Desk {
     return GetGUIThreadInfo(thread, ref info) && info.hwndFocus != IntPtr.Zero ? info.hwndFocus : top;
   }
 
+  /**
+   * Whether this window is one that takes characters: an Edit, or any RichEdit (RichEditD2DPT, RICHEDIT50W).
+   * Matched on the class name alone, never on what the window says about itself.
+   */
+  static bool IsTextControl(IntPtr h) {
+    var name = ClassName(h.ToInt64());
+    if (name.Equals("Edit", StringComparison.OrdinalIgnoreCase)) return true;
+    return name.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) >= 0;
+  }
+
+  /**
+   * Where a character posted to this window should land. The thread's own focus wins, because it is what the window
+   * itself would send the character to; with no focus (a window that was never activated) the window or its first
+   * visible text control takes it, and when there is none the caller is told nothing can receive it. Nothing here
+   * activates the window, moves the focus or touches the user's foreground: the character is only posted.
+   */
+  static IntPtr TypingTarget(IntPtr top) {
+    uint pid;
+    var thread = GetWindowThreadProcessId(top, out pid);
+    var info = new GUITHREADINFO();
+    info.cbSize = Marshal.SizeOf(info);
+    if (GetGUIThreadInfo(thread, ref info) && info.hwndFocus != IntPtr.Zero) return info.hwndFocus;
+    if (IsTextControl(top)) return top;
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(top, (c, l) => {
+      if (!IsWindowVisible(c)) return true;
+      if (!IsTextControl(c)) return true;
+      found = c;
+      return false;
+    }, IntPtr.Zero);
+    if (found == IntPtr.Zero) throw new InvalidOperationException("\u7A97\u53E3\u5728\u540E\u53F0\u6CA1\u6709\u53EF\u63A5\u6536\u5B57\u7B26\u7684\u63A7\u4EF6\uFF0C\u8FD9\u4E00\u6B65\u6CA1\u6709\u8F93\u5165\u3002");
+    return found;
+  }
+
   public static void Type(long hwnd, string text) { Type(hwnd, text, 45); }
   /** delay > 0 streams the characters one at a time; 0 posts them all at once. */
   public static void Type(long hwnd, string text, int delay) {
     if (Stopped()) return;
-    uint thread;
-    var to = Focused(Live(hwnd), out thread);
+    // The target is chosen once, before the first character: the window's focus, else its own text control, else its
+    // first visible one. A window with none of them is refused here rather than quietly sending keys nowhere.
+    var to = TypingTarget(Live(hwnd));
     foreach (char c in text) { if (Stopped()) break; PostMessage(to, 0x102, new IntPtr(c), new IntPtr(1)); if (delay > 0) Rest(delay); }
     // Characters are posted, not typed; let the control take them before a click reads its text.
     Rest(60);
