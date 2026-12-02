@@ -626,4 +626,16 @@ task-63 的 completed 仅表示首版源码交付，不表示第20节证明链�
   - [geometry.ts](<../../src/browser/geometry.ts>) 的 measure 在 viewportCss 之后、measureScale 之前插入判定：|renderer.clientRect.width − viewport.width × dpr| ≤ RECT_SLACK + dpr 才继续，高度同理，不成立返回 null；evidence 增加一行记录 renderer 物理尺寸、viewport CSS 尺寸、dpr、期望物理尺寸与容差。
   - 不改 viewportCss / measureScale / toPhysical / pickCandidate 的语义与任何既有拒绝分支；尺寸判定只能放在 geometry.ts，因为 [computer.ts](<../../src/computer.ts>) 的 witness 适配只传 {targetId,pid,layout}，拿不到 content 矩形。
 - 分工：task-226 input-architect 写生产（src/browser/cdp.ts、src/browser/geometry.ts），task-227 gateway-architect 写回归（tests/browserGeometry.test.ts、tests/browserGeometryIntegration.test.ts）；两作者不运行任何命令，写域不重叠，lead 负责统一门禁与真机复测。
-- 尚未做：typecheck/build/专项/全量门禁、提交与推 fork、真实子 Agent 网页 page_click 驱动虚拟指针与子审计的复测。
+- 实现落点（已逐行复核）：[cdp.ts](<../../src/browser/cdp.ts>) 的 WITNESS_EXPRESSION 把 devicePixelRatio 纳入 realmIntact 的原生 getter 与 hasOwn 否定检查，readWitnessValue 对它与其余四数一起 finite 校验并额外拒绝 ≤0 或 >MAX_DEVICE_PIXEL_RATIO(8)；CssViewportReading 增字段、viewport 组装与 evidence 带出该值；readViewportWitness 占位拒绝删除，函数体只剩 return readTabViewport(...)，注释改为尺寸推定的边界说明。[geometry.ts](<../../src/browser/geometry.ts>) 的 WitnessViewport 增同名字段，measure 在 viewportCss 之后、measureScale 之前按 |renderer.clientRect − viewport × dpr| ≤ RECT_SLACK + dpr 判定，双轴任一不符即 null，evidence 增一行记录 renderer 物理尺寸 / CSS viewport / dpr / 期望 / 容差。viewportCss、measureScale、toPhysical、pickCandidate 与全部既有拒绝分支一字未动。
+- 回归：单测新增 dpr 缺失/0/负/NaN/Infinity/9 全 null、宽度超容差拒绝、dpr 与像素尺寸不符拒绝、差恰等于 RECT_SLACK+dpr 仍成功、RECT_SLACK===1 守卫；集成新增尺寸不符退回无位置（spaces 只 ['window']、placed []、点击仍真实）、非法 dpr 整次作废、witness 交出 dpr 并写进 evidence、witness 与 tab viewport 拒绝理由逐字相同，并把三条旧用例按语义变化改写为 ['window','physical'] 且断言 to 深等 {x:142,y:164}。
+- 中间失败与根因（教训）：首轮 typecheck exit 2 是单测夹具 viewportOf 缺 dpr 默认值（TS2322 number|undefined 不可赋给 number）；首轮专项 9 败是集成假 CDP 的隔离世界读数没返回 devicePixelRatio，导致 readWitnessValue 恒 null；补 dpr 后剩 3 败是语义变化（尺寸证明生效后本就有物理坐标）。三处都不是生产缺陷，均以原文诊断发给测试作者修正。
+- 最终门禁：typecheck exit 0；专项 98/98 通过；npm run build exit 0；全量 886 项 884 通过、0 失败、0 取消、2 个既有实屏 live 跳过（62,759.457ms）。日志 D:/evolution-computer-use/artifacts/cyble-validation-20261201/a16/{typecheck-a16c.log,geometry-special5.tap,build-a16.log,full-a16b.tap}。
+- 提交 `856d01ed4490e13dc79d37133d6f7cbffc81b5c7`（feat(browser): prove the tab viewport is the surface the widget shows，5 文件 241+/21−）已推 fork cyble，本地与远端 HEAD 一致。
+- 尚未做：真实子 Agent 网页 page_click 驱动虚拟指针与子审计的真机复测（宿主加载 lib/，必须先构建再由用户完整重开 DSH）；dpr≠1、跨屏、真机 pinch 与跨屏 DPI 场景未验证。
+
+## 62. 交接（2026-12-02）：DSH 自动开关与 A16 复测待办
+
+- 交接文档 [HANDOFF-cyble-2026-12-02.md](<../HANDOFF-cyble-2026-12-02.md>)：记录 DSH 进程结构（launcher 无参 → host `--expose-internals` → arbiter broker / subagent / Electron 子进程）、GUI 端口判别式（`GET /p/http://example.com` 返回 200 的是预览代理，另一个端口是 GUI）、启动/关闭 PowerShell 片段、"构建后必须完整退出 DSH 再重开"的规则、A16 真机复测步骤与三条通过判据，以及 Q3 需要的 `DSH_MULTI_POINTER_CAPTURE` / `DSH_MULTI_POINTER_FRAME_TRACE` 透传缺口。
+- 环境实测（2026-12-02 13:23）：launcher PID 6140（13:16:49）、host PID 5192（13:16:50）、arbiter broker PID 15188（13:17:22）；宿主监听 127.0.0.1:6426（GUI，`GET /` → 401）与 127.0.0.1:47477（预览代理，`/p/http://example.com` → 200 text/html）。
+- 门禁复跑：TYPECHECK=0、FULL=0；全量 886 tests / 884 pass / 0 fail / 0 cancelled / 2 skipped / 52,878.1487ms（artifacts/cyble-validation-20261201/a16/handoff-typecheck.log、handoff-full.tap）。
+- 尚未做：A16 真机复测（宿主启动晚于 lib 构建，已加载 856d01e 的 size-proof，可直接测）、Q3/Q4/Q5。未清 marker、未 reset、未杀 broker。
