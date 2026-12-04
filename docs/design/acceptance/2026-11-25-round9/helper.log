@@ -1,0 +1,11 @@
+2026-11-25T21:13:35.8737802+08:00 pid=18000 multi-pointer overlay starting state=C:\Users\FREEZI~1\AppData\Local\Temp\dsh-multi-pointer-10800\state.json
+2026-11-25T21:13:35.9579950+08:00 pid=18000 multi-pointer overlay message loop starting
+2026-11-25T21:42:53.7469246+08:00 pid=16348 multi-pointer overlay starting state=C:\Users\FREEZI~1\AppData\Local\Temp\dsh-multi-pointer-10800\state.json
+2026-11-25T21:42:53.9349540+08:00 overlay shown
+2026-11-25T21:42:53.9456654+08:00 refresh items=3 visuals=3 allowCapture=False
+2026-11-25T21:42:54.0074725+08:00 presented 3 visuals visible=True
+2026-11-25T21:45:31.6235789+08:00 refresh items=2 visuals=2 allowCapture=False
+2026-11-25T21:45:31.6453812+08:00 presented 2 visuals visible=True
+2026-11-25T21:45:42.4845866+08:00 refresh items=1 visuals=1 allowCapture=False
+2026-11-25T21:45:42.5036222+08:00 presented 1 visuals visible=True
+2026-11-25T21:45:42.7965085+08:00 refresh items=0 visuals=0 allowCapture=False

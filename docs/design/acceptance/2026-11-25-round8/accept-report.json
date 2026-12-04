@@ -1,0 +1,280 @@
+{
+  "version": 1,
+  "status": "pass",
+  "startedAt": "2026-11-25T12:30:21.995Z",
+  "root": {
+    "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+    "header": {
+      "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+      "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+      "parentSession": null,
+      "isSeeded": false,
+      "origin": null,
+      "delegationDepth": 0
+    },
+    "live": true
+  },
+  "children": [
+    {
+      "name": "agent-alpha",
+      "childId": "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+      "activationName": "agent-alpha",
+      "started": true,
+      "stopReason": "completed",
+      "output": "{\"probe\":\"ecu_pointer_identity_probe\",\"schemaVersion\":2,\"verdict\":\"verified\",\"reason\":\"ok\",\"callerOrdinal\":3,\"rootOrdinal\":1,\"rootIsCaller\":false,\"callerCreatedObserved\":true,\"rootCreatedObserved\":true,\"recentDisposedOrdinals\":[]}",
+      "diagnostic": null
+    },
+    {
+      "name": "agent-beta",
+      "childId": "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+      "activationName": "agent-beta",
+      "started": true,
+      "stopReason": "completed",
+      "output": "{\"probe\":\"ecu_pointer_identity_probe\",\"schemaVersion\":2,\"verdict\":\"verified\",\"reason\":\"ok\",\"callerOrdinal\":2,\"rootOrdinal\":1,\"rootIsCaller\":false,\"callerCreatedObserved\":true,\"rootCreatedObserved\":true,\"recentDisposedOrdinals\":[]}",
+      "diagnostic": null
+    },
+    {
+      "name": "agent-gamma",
+      "childId": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+      "activationName": "agent-gamma",
+      "started": true,
+      "stopReason": "completed",
+      "output": "DONE\n\n**Result — all three steps completed exactly as specified.**\n\n**Step 1 — my own probe (agent-gamma, one call, empty object):**\n```json\n{\"probe\":\"ecu_pointer_identity_probe\",\"schemaVersion\":2,\"verdict\":\"verified\",\"reason\":\"ok\",\"callerOrdinal\":4,\"rootOrdinal\":1,\"rootIsCaller\":false,\"callerCreatedObserved\":true,\"rootCreatedObserved\":true,\"recentDisposedOrdinals\":[]}\n```\n\n**Step 2 — child created (one subagent call):** name `agent-delta`, prompt exactly: *Call the tool \"ecu_pointer_identity_probe\" exactly once with an empty object {}, then reply DONE. Do not use any other tool.*\n\n**Step 3 — child finished and replied `DONE`.** Its closing message included its probe evidence:\n```json\n{\"probe\":\"ecu_pointer_identity_probe\",\"schemaVersion\":2,\"verdict\":\"verified\",\"reason\":\"ok\",\"callerOrdinal\":5,\"rootOrdinal\":1,\"rootIsCaller\":false,\"callerCreatedObserved\":true,\"rootCreatedObserved\":true,\"recentDisposedOrdinals\":[3,2]}\n```\n\n**Evidence summary:** both probes returned `verdict: \"verified\"` with `reason: \"ok\"`. My call registered as `callerOrdinal: 4`, the child's as `callerOrdinal: 5`, both under `rootOrdinal: 1` with `rootIsCaller: false` — confirming the child is a distinct caller in the same root tree, and that it was observed as created (`callerCreatedObserved: true`). No other tools were used beyond the one probe, one subagent creation, and waiting for the child.",
+      "diagnostic": null
+    }
+  ],
+  "evidencePath": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\evidence\\identity.jsonl",
+  "checks": [
+    {
+      "id": "root-is-top-level",
+      "ok": true,
+      "detail": {
+        "origin": null,
+        "delegationDepth": 0,
+        "parentSession": null
+      }
+    },
+    {
+      "id": "two-direct-children",
+      "ok": true,
+      "detail": {
+        "count": 3,
+        "ids": [
+          "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+          "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+          "7751c4c1-93ce-42f4-b53c-4c3424a87d5f"
+        ]
+      }
+    },
+    {
+      "id": "direct-children-verified",
+      "ok": true,
+      "detail": [
+        {
+          "callerId": "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+          "verdict": "verified",
+          "reason": "ok",
+          "rootIsCaller": false,
+          "origin": "subagent",
+          "depth": 1,
+          "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+        },
+        {
+          "callerId": "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+          "verdict": "verified",
+          "reason": "ok",
+          "rootIsCaller": false,
+          "origin": "subagent",
+          "depth": 1,
+          "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+        },
+        {
+          "callerId": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+          "verdict": "verified",
+          "reason": "ok",
+          "rootIsCaller": false,
+          "origin": "subagent",
+          "depth": 1,
+          "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+        }
+      ]
+    },
+    {
+      "id": "nested-grandchild-verified",
+      "ok": true,
+      "detail": [
+        {
+          "callerId": "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+          "verdict": "verified",
+          "reason": "ok",
+          "rootIsCaller": false,
+          "depth": 2,
+          "parentSession": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f"
+        }
+      ]
+    },
+    {
+      "id": "all-calls-share-root",
+      "ok": true,
+      "detail": {
+        "events": 4,
+        "rootId": "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+      }
+    }
+  ],
+  "errors": [],
+  "evidence": [
+    {
+      "time": "2026-11-25T12:30:24.043Z",
+      "pid": 22636,
+      "probe": "ecu_pointer_identity_probe",
+      "schemaVersion": 2,
+      "verdict": "verified",
+      "reason": "ok",
+      "callerId": "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+      "rootId": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+      "rootIsCaller": false,
+      "callerOrdinal": 2,
+      "rootOrdinal": 1,
+      "callerCreatedObserved": true,
+      "rootCreatedObserved": true,
+      "callerHeader": {
+        "id": "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "isSeeded": false,
+        "origin": "subagent",
+        "delegationDepth": 1
+      },
+      "rootHeader": {
+        "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": null,
+        "isSeeded": false,
+        "origin": null,
+        "delegationDepth": 0
+      }
+    },
+    {
+      "time": "2026-11-25T12:30:24.275Z",
+      "pid": 22636,
+      "probe": "ecu_pointer_identity_probe",
+      "schemaVersion": 2,
+      "verdict": "verified",
+      "reason": "ok",
+      "callerId": "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+      "rootId": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+      "rootIsCaller": false,
+      "callerOrdinal": 3,
+      "rootOrdinal": 1,
+      "callerCreatedObserved": true,
+      "rootCreatedObserved": true,
+      "callerHeader": {
+        "id": "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "isSeeded": false,
+        "origin": "subagent",
+        "delegationDepth": 1
+      },
+      "rootHeader": {
+        "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": null,
+        "isSeeded": false,
+        "origin": null,
+        "delegationDepth": 0
+      }
+    },
+    {
+      "time": "2026-11-25T12:30:24.520Z",
+      "pid": 22636,
+      "probe": "ecu_pointer_identity_probe",
+      "schemaVersion": 2,
+      "verdict": "verified",
+      "reason": "ok",
+      "callerId": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+      "rootId": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+      "rootIsCaller": false,
+      "callerOrdinal": 4,
+      "rootOrdinal": 1,
+      "callerCreatedObserved": true,
+      "rootCreatedObserved": true,
+      "callerHeader": {
+        "id": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "isSeeded": false,
+        "origin": "subagent",
+        "delegationDepth": 1
+      },
+      "rootHeader": {
+        "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": null,
+        "isSeeded": false,
+        "origin": null,
+        "delegationDepth": 0
+      }
+    },
+    {
+      "time": "2026-11-25T12:30:27.046Z",
+      "pid": 22636,
+      "probe": "ecu_pointer_identity_probe",
+      "schemaVersion": 2,
+      "verdict": "verified",
+      "reason": "ok",
+      "callerId": "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+      "rootId": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+      "rootIsCaller": false,
+      "callerOrdinal": 5,
+      "rootOrdinal": 1,
+      "callerCreatedObserved": true,
+      "rootCreatedObserved": true,
+      "callerHeader": {
+        "id": "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+        "isSeeded": false,
+        "origin": "subagent",
+        "delegationDepth": 2
+      },
+      "rootHeader": {
+        "id": "f9c0468e-f4ea-4dc4-a967-5b630076b63a",
+        "cwd": "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home\\profiles\\desktop",
+        "parentSession": null,
+        "isSeeded": false,
+        "origin": null,
+        "delegationDepth": 0
+      }
+    }
+  ],
+  "summary": {
+    "events": 4,
+    "directChildren": 3,
+    "grandchildren": 1,
+    "verdicts": [
+      {
+        "callerId": "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+        "verdict": "verified",
+        "depth": 1
+      },
+      {
+        "callerId": "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+        "verdict": "verified",
+        "depth": 1
+      },
+      {
+        "callerId": "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+        "verdict": "verified",
+        "depth": 1
+      },
+      {
+        "callerId": "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+        "verdict": "verified",
+        "depth": 2
+      }
+    ]
+  },
+  "finishedAt": "2026-11-25T12:30:30.979Z"
+}

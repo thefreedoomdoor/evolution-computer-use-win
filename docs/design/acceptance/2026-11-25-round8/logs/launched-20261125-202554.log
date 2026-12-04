@@ -1,0 +1,7 @@
+﻿
+Checking for update
+Generated new staging user ID: ae6ae9e9-b1dc-59a7-8873-16073f22a156
+Update for version 0.2.2-rc.5 is not available (latest version: 0.2.2-rc.5, downgrade is disallowed).
+[ecu-native-probe] registered tool=ecu_pointer_identity_probe schemaVersion=2 pid=34744
+dsh web: http://127.0.0.1:4224/?token=<redacted>
+

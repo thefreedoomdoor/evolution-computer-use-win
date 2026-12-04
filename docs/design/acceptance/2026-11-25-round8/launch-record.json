@@ -1,0 +1,125 @@
+﻿{
+    "schema":  2,
+    "kit":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018",
+    "startedAtUtc":  "2026-11-25T12:30:18.1453738Z",
+    "exe":  "D:/harness-desktop/DeepSeek Harness.exe",
+    "home":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\home",
+    "userData":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\userdata",
+    "log":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\logs\\launched-20261125-203018.log",
+    "errLog":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\logs\\launched-20261125-203018.err.log",
+    "evidencePath":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\evidence\\identity.jsonl",
+    "reportPath":  "D:\\evolution-computer-use\\.tmp-isolated-accept-2026-11-25T2018\\evidence\\accept-report.json",
+    "status":  "stopped",
+    "previousStatus":  "accepted",
+    "childPid":  7556,
+    "backendPid":  22636,
+    "receipt":  "[ecu-native-probe] registered tool=ecu_pointer_identity_probe schemaVersion=2 pid=22636",
+    "acceptanceReportStatus":  "pass",
+    "acceptanceChecks":  [
+                             {
+                                 "id":  "root-is-top-level",
+                                 "ok":  true,
+                                 "detail":  {
+                                                "origin":  null,
+                                                "delegationDepth":  0,
+                                                "parentSession":  null
+                                            }
+                             },
+                             {
+                                 "id":  "two-direct-children",
+                                 "ok":  true,
+                                 "detail":  {
+                                                "count":  3,
+                                                "ids":  [
+                                                            "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+                                                            "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+                                                            "7751c4c1-93ce-42f4-b53c-4c3424a87d5f"
+                                                        ]
+                                            }
+                             },
+                             {
+                                 "id":  "direct-children-verified",
+                                 "ok":  true,
+                                 "detail":  [
+                                                {
+                                                    "callerId":  "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+                                                    "verdict":  "verified",
+                                                    "reason":  "ok",
+                                                    "rootIsCaller":  false,
+                                                    "origin":  "subagent",
+                                                    "depth":  1,
+                                                    "parentSession":  "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+                                                },
+                                                {
+                                                    "callerId":  "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+                                                    "verdict":  "verified",
+                                                    "reason":  "ok",
+                                                    "rootIsCaller":  false,
+                                                    "origin":  "subagent",
+                                                    "depth":  1,
+                                                    "parentSession":  "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+                                                },
+                                                {
+                                                    "callerId":  "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+                                                    "verdict":  "verified",
+                                                    "reason":  "ok",
+                                                    "rootIsCaller":  false,
+                                                    "origin":  "subagent",
+                                                    "depth":  1,
+                                                    "parentSession":  "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+                                                }
+                                            ]
+                             },
+                             {
+                                 "id":  "nested-grandchild-verified",
+                                 "ok":  true,
+                                 "detail":  [
+                                                {
+                                                    "callerId":  "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+                                                    "verdict":  "verified",
+                                                    "reason":  "ok",
+                                                    "rootIsCaller":  false,
+                                                    "depth":  2,
+                                                    "parentSession":  "7751c4c1-93ce-42f4-b53c-4c3424a87d5f"
+                                                }
+                                            ]
+                             },
+                             {
+                                 "id":  "all-calls-share-root",
+                                 "ok":  true,
+                                 "detail":  {
+                                                "events":  4,
+                                                "rootId":  "f9c0468e-f4ea-4dc4-a967-5b630076b63a"
+                                            }
+                             }
+                         ],
+    "acceptanceSummary":  {
+                              "events":  4,
+                              "directChildren":  3,
+                              "grandchildren":  1,
+                              "verdicts":  [
+                                               {
+                                                   "callerId":  "d789885b-e15f-4ec0-8918-d1e2dca42aaa",
+                                                   "verdict":  "verified",
+                                                   "depth":  1
+                                               },
+                                               {
+                                                   "callerId":  "d8a9f5c0-233b-49a7-a2b5-7a69c94b9458",
+                                                   "verdict":  "verified",
+                                                   "depth":  1
+                                               },
+                                               {
+                                                   "callerId":  "7751c4c1-93ce-42f4-b53c-4c3424a87d5f",
+                                                   "verdict":  "verified",
+                                                   "depth":  1
+                                               },
+                                               {
+                                                   "callerId":  "70e70db8-2bd0-4610-8e4c-7fb39cb4632c",
+                                                   "verdict":  "verified",
+                                                   "depth":  2
+                                               }
+                                           ]
+                          },
+    "acceptanceFinishedAt":  "2026-11-25T12:30:30.979Z",
+    "stoppedAtUtc":  "2026-11-25T12:35:33.4413797Z"
+}

@@ -1,0 +1,6 @@
+﻿
+Checking for update
+Update for version 0.2.2-rc.5 is not available (latest version: 0.2.2-rc.5, downgrade is disallowed).
+[ecu-native-probe] registered tool=ecu_pointer_identity_probe schemaVersion=2 pid=22636
+dsh web: http://127.0.0.1:4837/?token=<redacted>
+
