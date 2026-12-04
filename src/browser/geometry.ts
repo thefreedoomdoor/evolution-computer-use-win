@@ -58,6 +58,8 @@ export const CSS_AGREEMENT = 1;
 export const PINCH_AGREEMENT = 0.001;
 /** Rectangles are integers taken from two Win32 calls, so containment is checked with this much slack. */
 export const RECT_SLACK = 1;
+/** OS-injected text/UAC input-indicator overlay classes attached to GUI processes; never a browser window. */
+const OS_INDICATOR_CLASSES = new Set(['UAC_InputIndicatorOverlayWnd', 'UAC Input Indicator']);
 
 /** A rectangle in physical screen pixels. Negative coordinates are ordinary: a monitor left of the primary one. */
 export interface PhysicalRect {
@@ -226,11 +228,16 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A usable rectangle: all four numbers present and finite, and a positive size. */
-export function isRect(value: unknown): value is PhysicalRect {
+/** A finite rectangle whose width and height are non-negative (0-sized hidden/utility OS windows are valid raw readings). */
+function isRawRect(value: unknown): value is PhysicalRect {
   if (!isObject(value)) return false;
   const { x, y, width, height } = value;
-  return finite(x) && finite(y) && finite(width) && finite(height) && width > 0 && height > 0;
+  return finite(x) && finite(y) && finite(width) && finite(height) && width >= 0 && height >= 0;
+}
+
+/** A usable rectangle: all four numbers present and finite, and a positive size. */
+export function isRect(value: unknown): value is PhysicalRect {
+  return isRawRect(value) && value.width > 0 && value.height > 0;
 }
 
 /** Whether \`inner\` fits inside \`outer\`. A content area that is not inside its window is another window's surface. */
@@ -241,8 +248,8 @@ export function rectWithin(inner: PhysicalRect, outer: PhysicalRect): boolean {
     && inner.y + inner.height <= outer.y + outer.height + RECT_SLACK;
 }
 
-function readRect(value: unknown): PhysicalRect | null {
-  return isRect(value) ? { x: value.x, y: value.y, width: value.width, height: value.height } : null;
+function readRawRect(value: unknown): PhysicalRect | null {
+  return isRawRect(value) ? { x: value.x, y: value.y, width: value.width, height: value.height } : null;
 }
 
 function readWindow(value: unknown): ContentWindow | null {
@@ -251,18 +258,25 @@ function readWindow(value: unknown): ContentWindow | null {
   const pid = value.pid;
   const className = value.className;
   const title = value.title;
-  const windowRect = readRect(value.windowRect);
-  const clientRect = readRect(value.clientRect);
   if (!finite(hwnd) || !Number.isInteger(hwnd) || hwnd <= 0) return null;
   if (!finite(pid) || !Number.isInteger(pid) || pid <= 0) return null;
   if (typeof className !== 'string' || typeof title !== 'string') return null;
-  if (!windowRect || !clientRect) return null;
   const { visible, minimized, cloaked } = value;
   // These three decide whether a window may be treated as the one the tab is in, so "unknown" must stay unknown: a missing
   // or non-boolean flag is not false, and defaulting it to false would let an unmeasured window pass as a visible one.
   if (typeof visible !== 'boolean' || typeof minimized !== 'boolean' || typeof cloaked !== 'boolean') return null;
+  const eligible = visible && !minimized && !cloaked;
+  const windowRect = readRawRect(value.windowRect);
+  const clientRect = readRawRect(value.clientRect);
+  if (!windowRect || !clientRect) return null;
+  // Hidden/minimized/cloaked utility windows (IME, tooltips, WorkerW) legitimately have zero-sized rects;
+  // a visible drawable candidate window must still have positive area.
+  if (eligible && (!isRect(windowRect) || !isRect(clientRect))) return null;
   const dpi = value.dpi;
-  const frameRect = value.frameRect === null || value.frameRect === undefined ? null : readRect(value.frameRect);
+  const hasFrame = value.frameRect !== null && value.frameRect !== undefined;
+  const frameRect = hasFrame ? readRawRect(value.frameRect) : null;
+  if (hasFrame && !frameRect) return null;
+  if (eligible && frameRect !== null && !isRect(frameRect)) return null;
   return {
     hwnd,
     pid,
@@ -284,15 +298,17 @@ function readRenderer(value: unknown): ContentRenderer | null {
   const parent = value.parent;
   const pid = value.pid;
   const className = value.className;
-  const clientRect = readRect(value.clientRect);
   if (!finite(hwnd) || !Number.isInteger(hwnd) || hwnd <= 0) return null;
   if (!finite(parent) || !Number.isInteger(parent) || parent <= 0) return null;
   if (!finite(pid) || !Number.isInteger(pid) || pid <= 0) return null;
-  if (typeof className !== 'string' || !clientRect) return null;
+  if (typeof className !== 'string') return null;
   // Whether this surface is the visible one decides which content area the pointer may use, so an unmeasured flag is
   // unusable rather than false.
   const visible = value.visible;
   if (typeof visible !== 'boolean') return null;
+  const clientRect = readRawRect(value.clientRect);
+  if (!clientRect) return null;
+  if (visible && !isRect(clientRect)) return null;
   return { hwnd, parent, className, pid, visible, clientRect };
 }
 
@@ -346,6 +362,7 @@ export function pickCandidate(
     if (dpiAwareness === null) dpiAwareness = answer.dpiAwareness;
     for (const window of answer.windows) {
       if (!own.has(window.pid) || !window.visible || window.minimized || window.cloaked) continue;
+      if (OS_INDICATOR_CLASSES.has(window.className)) continue;
       if (!rectWithin(window.clientRect, window.windowRect)) continue;
       if (seenWindows.has(window.hwnd)) continue;
       seenWindows.add(window.hwnd);

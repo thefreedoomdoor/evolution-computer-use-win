@@ -179,21 +179,23 @@ export type ViewportWitnessReading = { ok: true; viewport: CssViewportReading; e
  * reading useless rather than merely stale. Anything the protocol does not support fails the measurement.
  */
 export const WITNESS_WORLD = 'evolution-cu-viewport';
-const WITNESS_EXPRESSION = `(() => {
+export const WITNESS_EXPRESSION = `(() => {
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
-  const native = fn => typeof fn === 'function' && /\{\s*\[native code\]\s*\}/.test(Function.prototype.toString.call(fn));
-  const getter = (prototype, key) => {
-    const descriptor = prototype ? Object.getOwnPropertyDescriptor(prototype, key) : undefined;
+  const native = fn => typeof fn === 'function' && /\\{\\s*\\[native code\\]\\s*\\}/.test(Function.prototype.toString.call(fn));
+  const getter = (target, key) => {
+    const descriptor = target ? Object.getOwnPropertyDescriptor(target, key) : undefined;
     return !!descriptor && 'get' in descriptor && native(descriptor.get);
   };
+  // In Blink/Chromium WebIDL bindings, Window attributes (innerWidth, innerHeight, devicePixelRatio) live as
+  // own native accessor properties on window itself rather than on Window.prototype. Accept a native getter on
+  // window directly, or an unshadowed native getter on Window.prototype; any data property or non-native getter fails.
+  const windowGetter = key => getter(window, key) || (!hasOwn(window, key) && getter(Window.prototype, key));
   const root = document.documentElement;
-  const intact = getter(Window.prototype, 'innerWidth')
-    && getter(Window.prototype, 'innerHeight')
-    && getter(Window.prototype, 'devicePixelRatio')
+  const intact = windowGetter('innerWidth')
+    && windowGetter('innerHeight')
+    && windowGetter('devicePixelRatio')
     && getter(Element.prototype, 'clientWidth')
     && getter(Element.prototype, 'clientHeight')
-    && !hasOwn(window, 'innerWidth') && !hasOwn(window, 'innerHeight')
-    && !hasOwn(window, 'devicePixelRatio')
     && !hasOwn(root, 'clientWidth') && !hasOwn(root, 'clientHeight')
     && document.defaultView === window;
   return {

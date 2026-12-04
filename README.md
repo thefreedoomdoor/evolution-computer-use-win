@@ -194,10 +194,10 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | --- | --- |
 | `name`、`category` | 文件位置：`<procedures>/<category>/<name>.json`。 |
 | `description` | 一行说明，告诉 Agent 什么时候该用它。 |
-| `params` | 可选参数：参数名到 `type`（`string`、`number`、`boolean`）、`required`、`description` 的映射。`onAlarm` 操作不能声明必填参数。 |
+| `params` | 可选参数：参数名到 `type`（`string`、`number`、`boolean`）、`required`、`description` 的映射。`onAlarm` 操作不能声明必填参数或包含页面脚本。 |
 | `where` | 要操作用户电脑的操作写 `"desktop"`（后台模式）或 `"screen"`（前台模式）；这类操作不能设 `onAlarm`、`summary`、`messages`。只在网页上做的操作不写。 |
 | `steps` | 按顺序执行的步骤，最多 40 步。 |
-| `onAlarm` | 标记为定时操作，供 `procedure_routines` 与定时任务使用。 |
+| `onAlarm` | 标记为定时操作，供 `procedure_routines` 与定时任务使用；不允许包含 `script` 步骤。 |
 | `summary` | 可选模板，用于定时报告，例如 `私信 {{count}} 条`。 |
 | `messages` | 可选映射，把抽取到的消息写进 `messages.jsonl`。 |
 
@@ -360,7 +360,7 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 - **账号的权限就是操作的权限。** 账号能发消息、能评论，操作就能。把这类限制写进 Agent 的提示，并把会外发的步骤标成 `outward`。
 - **桌面控制看得见屏幕。** 开启期间，Agent 能读它打开的任意窗口，也能用这台电脑上已登录的账号。关掉并重启即可收回。
 - **浏览器配置就是凭据库。** 本机任何能读到 `<data>/browser/DevToolsActivePort` 的程序都能驱动已登录的浏览器。不要以同一个 Windows 用户运行不可信的程序。
-- **操作文件与代码相邻。** `script` 步骤在页面源下、以 Agent 的会话执行。跑别人分享的操作之前，先读一遍。
+- **操作文件与代码相邻。** `script` 步骤在页面源下、以 Agent 的会话执行；`onAlarm` 例行操作不接受 `script` 步骤。跑别人分享的操作之前，先读一遍。
 - **审计记录会留下痕迹。** `audit/` 记下 Agent 动了哪个程序、点了哪里、输入了什么，默认保留 7 天。不想留截图就在设置里关掉；服务器停着的时候可以直接删掉整个目录。
 
 ## 多个 Agent
@@ -379,7 +379,7 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 221 个用例（219 通过、2 跳过），覆盖 MCP 协议、操作格式与操作库、外观与策略解析、审计记录，以及用假 shell 测的桌面驱动。`npm run prepack` 会在发布前跑类型检查与构建。
+测试共 894 个用例（892 通过、2 跳过），覆盖 MCP 协议、操作格式与操作库、外观与策略解析、审计记录，以及用假 shell 测的桌面驱动。`npm run prepack` 会在发布前跑类型检查与构建。
 
 ## 设计说明
 

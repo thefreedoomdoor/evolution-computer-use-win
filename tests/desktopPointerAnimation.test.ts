@@ -22,7 +22,7 @@ test('multi-pointer overlay tweens on monotonic time at a 60 Hz target', {
     "if ($null -eq $method) { throw 'PointerAnimationTests.Run missing' }",
     "if ([System.Windows.Forms.Application]::OpenForms.Count -ne 0) { throw 'unexpected WinForms window before animation tests' }",
     "$result = $method.Invoke($null, @())",
-    "if ($result -ne 'POINTER_ANIMATION_OK 41') { throw \"Expected all 41 animation checks, got: $result\" }",
+    "if ($result -ne 'POINTER_ANIMATION_OK 42') { throw \"Expected all 42 animation checks, got: $result\" }",
     "if ([System.Windows.Forms.Application]::OpenForms.Count -ne 0) { throw 'animation tests opened a WinForms window' }",
     'Write-Output $result',
   ].join('\n');

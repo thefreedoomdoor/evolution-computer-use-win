@@ -27,6 +27,7 @@ namespace DshTakeover {
       ClearAndNullAreSafe();             cases++;
       NoOvershootAcrossScreens();        cases++;
       TraceLineHasContract();            cases++;
+      TraceLineIncludesHeadingAndOpacity(); cases++;
       SurfacePaintMatchesDrawVisuals();  cases++;
       SurfaceReuseClearsStalePixels();   cases++;
       PacerMeets60HzDeadline();          cases++;
@@ -374,6 +375,20 @@ namespace DshTakeover {
       Require(line.Contains(@"""x"":10"), "first x: " + line);
       Require(line.Contains(@"""y"":20"), "first y: " + line);
       Require(line.Contains(@"""x"":-5"), "negative x preserved: " + line);
+    }
+
+    static void TraceLineIncludesHeadingAndOpacity() {
+      var screen = new Rectangle(0, 0, 400, 400);
+      var visuals = new List<PointerVisual> {
+        new PointerVisual("a", "A", Color.Red, new Native.Point(10, 20), screen, 1f, 45.25f, 0.75f),
+        new PointerVisual("b", "B", Color.Blue, new Native.Point(30, 40), screen, 1f, float.NaN, 1f)
+      };
+      var line = MultiPointerFrame.TraceLine(9, 33.3, 1700000000456L, visuals);
+      Require(line.Contains(@"""headingDeg"":45.25"), "finite headingDeg included: " + line);
+      Require(line.Contains(@"""opacity"":0.75"), "fractional opacity included: " + line);
+      Require(line.Contains(@"""opacity"":1"), "full opacity included: " + line);
+      int secondStart = line.IndexOf(@"""id"":""b""");
+      Require(secondStart > 0 && !line.Substring(secondStart).Contains(@"""headingDeg"""), "NaN heading omits headingDeg: " + line);
     }
 
     // New drawing path must be pixel-identical to the legacy one so the

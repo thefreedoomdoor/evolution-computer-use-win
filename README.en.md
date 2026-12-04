@@ -194,10 +194,10 @@ A procedure is one JSON file. The agent learns by exploring (`computer_use` → 
 | --- | --- |
 | `name`, `category` | File location: `<procedures>/<category>/<name>.json`. |
 | `description` | One line telling the agent when to use it. |
-| `params` | Optional parameters: a map from each parameter's name to `type` (`string`, `number` or `boolean`), `required` and `description`. An `onAlarm` procedure cannot declare required parameters. |
+| `params` | Optional parameters: a map from each parameter's name to `type` (`string`, `number` or `boolean`), `required` and `description`. An `onAlarm` procedure cannot declare required parameters or contain page scripts. |
 | `where` | `"desktop"` or `"screen"` for a procedure that works the user's computer — background mode or foreground mode. Such a procedure cannot set `onAlarm`, `summary` or `messages`. A web procedure omits it. |
 | `steps` | The operations, executed in order; at most 40. |
-| `onAlarm` | Marks a routine for `procedure_routines` and scheduled runs. |
+| `onAlarm` | Marks a routine for `procedure_routines` and scheduled runs; `script` steps are not allowed. |
 | `summary` | Optional template used in routine reports, e.g. `私信 {{count}} 条`. |
 | `messages` | Optional mapping that writes extracted messages to `messages.jsonl`. |
 
@@ -361,7 +361,7 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 - **Desktop control sees what is on screen.** While it is on, the agent can read any window it opens and use accounts already signed in on this PC. Turning it off and restarting withdraws that.
 - **The audit log records what the agent did and typed.** `~/.evolution-computer-use/audit/` keeps JSONL entries and screenshots for up to 7 days by default. Screenshots can be turned off in the settings, and the whole folder can be deleted while the server is stopped.
 - **The browser profile is a credential store.** Any local program that can read `<data>/browser/DevToolsActivePort` can drive the signed-in browser. Do not run untrusted programs as the same Windows user.
-- **A procedure is code-adjacent.** `script` steps run in the page's origin with the agent's session. Read a shared procedure before running it.
+- **A procedure is code-adjacent.** `script` steps run in the page's origin with the agent's session; `onAlarm` routines cannot contain them. Read a shared procedure before running it.
 
 ## Multiple agents
 
@@ -379,7 +379,7 @@ npm test             # node --test
 npm run build        # emit lib/
 ```
 
-The test suite has 221 cases (219 pass, 2 skipped) and covers the MCP protocol, the procedure format and library, appearance and policy parsing, the audit log, and the desktop driver against a fake shell. `npm run prepack` runs typecheck and build before publishing.
+The test suite has 894 cases (892 pass, 2 skipped) and covers the MCP protocol, the procedure format and library, appearance and policy parsing, the audit log, and the desktop driver against a fake shell. `npm run prepack` runs typecheck and build before publishing.
 
 ## Design notes
 

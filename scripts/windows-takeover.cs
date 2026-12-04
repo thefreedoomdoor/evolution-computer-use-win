@@ -4054,7 +4054,12 @@ namespace DshTakeover {
         // Extra diagnostic field only on the live trace (the pure TraceLine schema
         // the offline test pins is unchanged): a stalled upstream target set.
         line = "{\"stateVersion\":" + stateVersion + "," + line.Substring(1);
-        if (!traceStarted) { File.WriteAllText(tracePath, line, traceEncoding); traceStarted = true; }
+        if (!traceStarted) {
+          var dir = Path.GetDirectoryName(tracePath);
+          if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+          File.WriteAllText(tracePath, line, traceEncoding);
+          traceStarted = true;
+        }
         else { File.AppendAllText(tracePath, line, traceEncoding); }
         frameSeq++;
       } catch { }
@@ -4079,6 +4084,10 @@ namespace DshTakeover {
           builder.Append('{').Append('"').Append("id").Append('"').Append(':').Append('"').Append(id).Append('"');
           builder.Append(',').Append('"').Append("x").Append('"').Append(':').Append(visual.Point.x);
           builder.Append(',').Append('"').Append("y").Append('"').Append(':').Append(visual.Point.y);
+          if (!float.IsNaN(visual.HeadingDeg) && !float.IsInfinity(visual.HeadingDeg)) {
+            builder.Append(',').Append('"').Append("headingDeg").Append('"').Append(':').Append(visual.HeadingDeg.ToString("0.###", ci));
+          }
+          builder.Append(',').Append('"').Append("opacity").Append('"').Append(':').Append(visual.Opacity.ToString("0.###", ci));
           builder.Append('}');
         }
         builder.Append(']');

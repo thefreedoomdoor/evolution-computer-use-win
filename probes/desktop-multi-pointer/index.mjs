@@ -47,6 +47,29 @@ export function pointerLabel(agent, ordinal) {
 }
 
 /**
+ * Build the environment passed to the overlay helper: preserves
+ * DSH_MULTI_POINTER_CAPTURE and DSH_MULTI_POINTER_FRAME_TRACE from baseEnv
+ * and lets explicit probe config (`capture` / `frameTrace`) override them.
+ */
+export function helperEnvironment(config = {}, baseEnv = process.env) {
+  const env = baseEnv && typeof baseEnv === 'object' ? { ...baseEnv } : {}
+  const cfg = config && typeof config === 'object' ? config : {}
+  if (cfg.capture === true || cfg.capture === '1' || cfg.capture === 1) {
+    env.DSH_MULTI_POINTER_CAPTURE = '1'
+  } else if (cfg.capture === false || cfg.capture === '0' || cfg.capture === 0 || cfg.capture === null) {
+    delete env.DSH_MULTI_POINTER_CAPTURE
+  }
+  if (typeof cfg.frameTrace === 'string') {
+    const trimmed = cfg.frameTrace.trim()
+    if (trimmed.length > 0) env.DSH_MULTI_POINTER_FRAME_TRACE = trimmed
+    else delete env.DSH_MULTI_POINTER_FRAME_TRACE
+  } else if (cfg.frameTrace === false || cfg.frameTrace === null) {
+    delete env.DSH_MULTI_POINTER_FRAME_TRACE
+  }
+  return env
+}
+
+/**
  * The probe is the ONE creator of the pointer state writer (task-39) plus the original single
  * render helper (scripts/multi-pointer.ps1, which only READS state.json). It starts no cursor
  * subprocess and depends on no sampling API: the existing C# renderer samples GetCursorPos
@@ -400,7 +423,7 @@ function mount(ctx, config, runtime, createPointerStateWriter, cleanups) {
           '-LogPath',
           logPath,
         ],
-        { windowsHide: true, stdio: 'ignore' },
+        { env: helperEnvironment(config), windowsHide: true, stdio: 'ignore' },
       )
     } catch {
       helper = null

@@ -4,14 +4,13 @@ import test from 'node:test';
 import { parseProcedure, procedurePath, ProcedureError, substitute } from '../src/procedures/format.ts';
 
 const unread = {
-  name: 'bili_unread', description: '看谁找我', params: {}, onAlarm: true, summary: '私信 {{dm}}；回复我 {{count}}',
+  name: 'bili_unread', description: '看谁找我', params: {}, onAlarm: true, summary: '私信 {{count}}；回复我 {{count}}',
   steps: [
     { open: 'https://message.bilibili.com/' },
     { wait: { text: '我的消息', seconds: 8 } },
     { click: { role: 'link', name: '回复我的' } },
     { check: { text: '回复我的' } },
     { extract: { list: { css: '.reply-item' }, fields: { uid: { css: 'a.name', attr: 'data-uid' }, who: { css: 'a.name' }, text: { css: '.text' }, id: { css: '.item', attr: 'data-id' } } } },
-    { script: 'return document.querySelectorAll(".unread").length', as: 'dm' },
   ],
   messages: { channel: 'bilibili', accountId: 'me', conversationType: 'group', conversationId: '{{id}}', messageId: '{{id}}', speakerId: '{{uid}}', speakerName: '{{who}}', content: '{{text}}' },
 };
@@ -19,7 +18,7 @@ const unread = {
 test('a whole tool parses and keeps what it declared', () => {
   const procedure = parseProcedure(unread);
   assert.equal(procedure.name, 'bili_unread');
-  assert.equal(procedure.steps.length, 6);
+  assert.equal(procedure.steps.length, 5);
   assert.equal(procedure.onAlarm, true);
   assert.equal(procedure.messages?.channel, 'bilibili');
 });
@@ -81,6 +80,16 @@ test('substitute only reads own values and turns null into empty', () => {
 test('a tool that runs before the alarm cannot send anything out', () => {
   assert.throws(() => parseProcedure({ name: 'bili_ping', description: 'x', params: {}, onAlarm: true, steps: [{ click: { role: 'button' }, outward: true }] }),
     (error: Error) => error instanceof ProcedureError && /^onAlarm：例行自动跑的操作不能有向外发出的步骤$/.test(error.message));
+});
+
+test('an automatic routine cannot execute a page script without an outward marker', () => {
+  assert.throws(() => parseProcedure({ name: 'bili_probe', description: 'x', params: {}, onAlarm: true, steps: [{ script: 'fetch("/send")' }] }),
+    (error: Error) => error instanceof ProcedureError && /^onAlarm：例行自动跑的操作不能有页面脚本$/.test(error.message));
+});
+
+test('a user-triggered procedure may still use a page script', () => {
+  const procedure = parseProcedure({ ...unread, onAlarm: undefined, summary: undefined, messages: undefined, steps: [{ script: 'return 1', as: 'answer' }] });
+  assert.deepEqual(procedure.steps, [{ script: 'return 1', as: 'answer' }]);
 });
 
 test('an open step takes only web addresses, or a parameter that is checked when it runs', () => {

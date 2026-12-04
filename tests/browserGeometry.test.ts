@@ -770,3 +770,35 @@ test('像素尺寸差恰好等于 RECT_SLACK + dpr 的边界时仍然测量成�
 test('RECT_SLACK 仍是 1，边界用例的前提成立', () => {
   assert.equal(RECT_SLACK, 1);
 });
+
+test('readContentAnswer 允许隐藏/最小化/被遮蔽的 0 面积辅助窗口与隐藏 renderer 并存，可见零面积仍拒绝', () => {
+  const zero = { x: 0, y: 0, width: 0, height: 0 };
+  const hiddenWin = rawWindow({ hwnd: 0x334455, className: 'IME', visible: false, windowRect: zero, clientRect: zero });
+  const minimizedWin = rawWindow({ hwnd: 0x334456, className: 'Chrome_WidgetWin_0', visible: true, minimized: true, windowRect: zero, clientRect: { x: 8, y: 31, width: 120, height: 0 } });
+  const hiddenRend = rawRenderer({ hwnd: 0x667788, parent: 0x334455, className: 'DirectUIHWND', visible: false, clientRect: zero });
+  const answer = readContentAnswer(rawAnswer({
+    windows: [hiddenWin, minimizedWin, rawWindow()],
+    renderer: [hiddenRend, rawRenderer()],
+  }));
+  assert.ok(answer);
+  const picked = pickCandidate([answer], [PID]);
+  assert.ok(picked);
+  assert.equal(picked.window.hwnd, HOST);
+  assert.equal(picked.renderer.hwnd, RENDER);
+
+  // 可见非最小化非遮蔽的候选窗口/renderer 仍要求正面积。
+  assert.equal(readContentAnswer(rawAnswer({ windows: [rawWindow({ clientRect: zero })] })), null);
+  assert.equal(readContentAnswer(rawAnswer({ windows: [rawWindow({ frameRect: zero })] })), null);
+  assert.equal(readContentAnswer(rawAnswer({ renderer: [rawRenderer({ clientRect: zero })] })), null);
+});
+
+test('pickCandidate 跳过系统输入指示器浮窗，但仍拒绝两个真实浏览器窗口', () => {
+  const indicator1 = rawWindow({ hwnd: 0x40001, className: 'UAC_InputIndicatorOverlayWnd', title: '', windowRect: { x: 2462, y: 1342, width: 50, height: 50 }, clientRect: { x: 2462, y: 1342, width: 50, height: 50 } });
+  const indicator2 = rawWindow({ hwnd: 0x40002, className: 'UAC Input Indicator', title: '', windowRect: { x: 2462, y: 1342, width: 50, height: 50 }, clientRect: { x: 2462, y: 1342, width: 50, height: 50 } });
+  const picked = pickCandidate([answerOf({ windows: [indicator1, indicator2, rawWindow()] })], [PID]);
+  assert.ok(picked);
+  assert.equal(picked.window.hwnd, HOST);
+
+  const twoBrowsers = answerOf({ windows: [indicator1, rawWindow(), rawWindow({ hwnd: 0x2b3c4d })] });
+  assert.equal(pickCandidate([twoBrowsers], [PID]), null);
+});

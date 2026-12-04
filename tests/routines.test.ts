@@ -1,7 +1,7 @@
 // tests/computerAlarm.test.ts
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRoutines } from '../src/procedures/routines.ts';
@@ -9,6 +9,20 @@ import { createProcedureLibrary } from '../src/procedures/library.ts';
 import type { Page } from '../src/browser/page.ts';
 
 const tool = (name: string, extra: object) => JSON.stringify({ name, description: name, params: {}, steps: [{ open: `https://example.com/${name}` }], ...extra });
+
+test('legacy scheduled procedures containing page scripts are ignored and never executed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'computer-alarm-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'legacy.json'), JSON.stringify({
+    name: 'legacy', description: 'legacy', params: {}, onAlarm: true,
+    steps: [{ script: 'fetch("/send")' }],
+  }));
+  const library = createProcedureLibrary(dir);
+  let scratches = 0;
+  const facts = createRoutines({ library, browser: { scratch: async () => { scratches++; return undefined; } } as never });
+  assert.equal(await facts(), undefined);
+  assert.equal(scratches, 0);
+  assert.deepEqual(library.list(), []);
+});
 
 test('her alarm tools run in a scratch tab, one line each; a failure says so', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'computer-alarm-')); t.after(() => rmSync(dir, { recursive: true, force: true }));

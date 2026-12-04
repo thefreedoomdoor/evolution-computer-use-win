@@ -295,6 +295,7 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken));
   const onAlarm = flag(input.onAlarm, 'onAlarm');
   if (onAlarm && Object.values(declared).some(param => param.required)) fail('onAlarm', '例行自动跑的操作不能有必填参数');
+  if (onAlarm && steps.some(item => 'script' in item)) fail('onAlarm', '例行自动跑的操作不能有页面脚本');
   if (onAlarm && steps.some(item => 'outward' in item && item.outward)) fail('onAlarm', '例行自动跑的操作不能有向外发出的步骤');
   const fields = new Set([...known, ...steps.flatMap(item => 'extract' in item ? Object.keys(item.extract.fields) : [])]);
   const values = new Set([...known, 'count', ...steps.flatMap(item => 'script' in item && item.as ? [item.as] : [])]);

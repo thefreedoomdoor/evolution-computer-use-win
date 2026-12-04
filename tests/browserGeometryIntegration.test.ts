@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createBrowser } from '../src/browser/browser.ts';
-import { WITNESS_WORLD, readTabViewport, readViewportWitness, type Cdp, type Target } from '../src/browser/cdp.ts';
+import { WITNESS_EXPRESSION, WITNESS_WORLD, readTabViewport, readViewportWitness, type Cdp, type Target } from '../src/browser/cdp.ts';
 import type { Page } from '../src/browser/page.ts';
 import { browserGeometry } from '../src/computer.ts';
 import { createArbiter, withCall } from '../src/desktop/arbiter.ts';
@@ -826,4 +827,71 @@ test('the witness refuses exactly what the tab viewport refuses', async () => {
   assert.equal(direct.reading.ok, false);
   if (direct.reading.ok || through.reading.ok) return;
   assert.equal(through.reading.reason, direct.reading.reason, 'the entry point adds nothing and hides nothing');
+});
+
+test('WITNESS_EXPRESSION accepts native getters on window (Chromium WebIDL) and Window.prototype, and rejects tampered getters', () => {
+  const runRealm = (mode: 'chromium' | 'prototype' | 'tampered-value' | 'tampered-getter') => {
+    const context = vm.createContext({});
+    // Mark simulated WebIDL getters inside this isolated vm realm so Function.prototype.toString.call(fn)
+    // returns "[native code]" for them while leaving ordinary JS functions un-marked.
+    vm.runInContext(`
+      const nativeBrand = Symbol('native');
+      const origToString = Function.prototype.toString;
+      Function.prototype.toString = function () {
+        return this && this[nativeBrand] ? 'function get () { [native code] }' : origToString.call(this);
+      };
+      const markNative = fn => { fn[nativeBrand] = true; return fn; };
+      function Window() {}
+      function Element() {}
+      Object.defineProperties(Element.prototype, {
+        clientWidth: { get: markNative(() => 1241), configurable: true },
+        clientHeight: { get: markNative(() => 1280), configurable: true },
+      });
+      const root = Object.create(Element.prototype);
+      Object.setPrototypeOf(globalThis, Window.prototype);
+      globalThis.Window = Window;
+      globalThis.Element = Element;
+      globalThis.window = globalThis;
+      globalThis.document = { visibilityState: 'visible', defaultView: globalThis, documentElement: root };
+      const mode = ${JSON.stringify(mode)};
+      if (mode === 'chromium') {
+        Object.defineProperties(globalThis, {
+          innerWidth: { get: markNative(() => 1241), configurable: true },
+          innerHeight: { get: markNative(() => 1280), configurable: true },
+          devicePixelRatio: { get: markNative(() => 1), configurable: true },
+        });
+      } else if (mode === 'prototype') {
+        Object.defineProperties(Window.prototype, {
+          innerWidth: { get: markNative(() => 1241), configurable: true },
+          innerHeight: { get: markNative(() => 1280), configurable: true },
+          devicePixelRatio: { get: markNative(() => 1), configurable: true },
+        });
+      } else if (mode === 'tampered-value') {
+        Object.defineProperties(Window.prototype, {
+          innerWidth: { get: markNative(() => 1241), configurable: true },
+          innerHeight: { get: markNative(() => 1280), configurable: true },
+          devicePixelRatio: { get: markNative(() => 1), configurable: true },
+        });
+        Object.defineProperty(globalThis, 'innerWidth', { value: 999, configurable: true });
+      } else {
+        Object.defineProperties(globalThis, {
+          innerWidth: { get: () => 999, configurable: true },
+          innerHeight: { get: markNative(() => 1280), configurable: true },
+          devicePixelRatio: { get: markNative(() => 1), configurable: true },
+        });
+      }
+    `, context);
+    return vm.runInContext(WITNESS_EXPRESSION, context) as { realmIntact: boolean; innerWidth: number; devicePixelRatio: number };
+  };
+
+  const chrome = runRealm('chromium');
+  assert.equal(chrome.realmIntact, true);
+  assert.equal(chrome.innerWidth, 1241);
+  assert.equal(chrome.devicePixelRatio, 1);
+
+  const proto = runRealm('prototype');
+  assert.equal(proto.realmIntact, true);
+
+  assert.equal(runRealm('tampered-value').realmIntact, false);
+  assert.equal(runRealm('tampered-getter').realmIntact, false);
 });

@@ -4,7 +4,7 @@ import { readFileSync, readdirSync, mkdtempSync, rmSync, existsSync, writeFileSy
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pointerLabel, shouldTrackAgent } from '../probes/desktop-multi-pointer/index.mjs'
+import { helperEnvironment, pointerLabel, shouldTrackAgent } from '../probes/desktop-multi-pointer/index.mjs'
 import {
   createPointerStore,
   createPointerStateWriter,
@@ -912,6 +912,7 @@ async function makeLifecycleHarness(t, options = {}) {
     writerPath: join(root, 'lib', 'desktop', 'pointerState.js'),
     writers: [],
     spawned: [],
+    spawnCalls: [],
     kills: 0,
     warnings: [],
     subscriptions: [],
@@ -922,7 +923,10 @@ async function makeLifecycleHarness(t, options = {}) {
   h.childModule = await import(pathToFileURL(join(root, 'fixtures', 'fake-child-process.mjs')).href)
   h.tmpModule = await import(pathToFileURL(join(root, 'fixtures', 'fake-os.mjs')).href)
   h.tmpModule.setTmpdir(tmpRoot)
-  h.childModule.setSpawn(() => lifecycleChild(h))
+  h.childModule.setSpawn((command, args, options) => {
+    h.spawnCalls.push({ command, args, options })
+    return lifecycleChild(h)
+  })
   if (!options.noRuntimeModule) h.runtimeModule = await import(pathToFileURL(h.runtimePath).href)
   if (!options.noWriterModule) h.writerModule = await import(pathToFileURL(h.writerPath).href)
   h.setSpawn = (fn) => h.childModule.setSpawn(fn)
@@ -1711,4 +1715,75 @@ test('a swept high lifetime leaves a watermark that rejects first-seen lower lif
     true,
   )
   assert.equal(first(store).x, 140)
+})
+
+test('helperEnvironment preserves capture/trace env vars and applies config overrides', () => {
+  const base = {
+    PATH: 'C:\\Windows\\System32',
+    DSH_MULTI_POINTER_CAPTURE: '1',
+    DSH_MULTI_POINTER_FRAME_TRACE: 'D:\\trace\\run.jsonl',
+  }
+  const passthrough = helperEnvironment({}, base)
+  assert.equal(passthrough.PATH, base.PATH)
+  assert.equal(passthrough.DSH_MULTI_POINTER_CAPTURE, '1')
+  assert.equal(passthrough.DSH_MULTI_POINTER_FRAME_TRACE, 'D:\\trace\\run.jsonl')
+
+  const overridden = helperEnvironment({ capture: false, frameTrace: '  D:\\trace\\override.jsonl  ' }, base)
+  assert.equal('DSH_MULTI_POINTER_CAPTURE' in overridden, false)
+  assert.equal(overridden.DSH_MULTI_POINTER_FRAME_TRACE, 'D:\\trace\\override.jsonl')
+
+  const cleared = helperEnvironment({ capture: 1, frameTrace: false }, { PATH: 'X' })
+  assert.equal(cleared.DSH_MULTI_POINTER_CAPTURE, '1')
+  assert.equal('DSH_MULTI_POINTER_FRAME_TRACE' in cleared, false)
+})
+
+test('startHelper passes capture/frameTrace from process.env and config to the helper spawn', async (t) => {
+  const prevCapture = process.env.DSH_MULTI_POINTER_CAPTURE
+  const prevTrace = process.env.DSH_MULTI_POINTER_FRAME_TRACE
+  t.after(() => {
+    if (prevCapture === undefined) delete process.env.DSH_MULTI_POINTER_CAPTURE
+    else process.env.DSH_MULTI_POINTER_CAPTURE = prevCapture
+    if (prevTrace === undefined) delete process.env.DSH_MULTI_POINTER_FRAME_TRACE
+    else process.env.DSH_MULTI_POINTER_FRAME_TRACE = prevTrace
+  })
+
+  // 1) Env passthrough when config omits capture/frameTrace.
+  process.env.DSH_MULTI_POINTER_CAPTURE = '1'
+  process.env.DSH_MULTI_POINTER_FRAME_TRACE = 'D:\\tmp\\q3-env-trace.jsonl'
+  const h1 = await makeLifecycleHarness(t)
+  h1.installWriterFactory()
+  h1.setRuntime(h1.makeRuntime())
+  const p1 = lifecycleContext()
+  await h1.probe.apply(p1.ctx, lifecycleConfig(h1.root))
+  assert.equal(h1.spawnCalls.length, 1)
+  assert.equal(h1.spawnCalls[0].options?.env?.DSH_MULTI_POINTER_CAPTURE, '1')
+  assert.equal(h1.spawnCalls[0].options?.env?.DSH_MULTI_POINTER_FRAME_TRACE, 'D:\\tmp\\q3-env-trace.jsonl')
+  p1.teardown()
+  assertLifecycleContextClean(p1)
+
+  // 2) Config injection when env vars are unset (and explicit false disables env).
+  delete process.env.DSH_MULTI_POINTER_CAPTURE
+  delete process.env.DSH_MULTI_POINTER_FRAME_TRACE
+  const h2 = await makeLifecycleHarness(t)
+  h2.installWriterFactory()
+  h2.setRuntime(h2.makeRuntime())
+  const p2 = lifecycleContext()
+  await h2.probe.apply(p2.ctx, lifecycleConfig(h2.root, { capture: true, frameTrace: 'D:\\tmp\\q3-cfg-trace.jsonl' }))
+  assert.equal(h2.spawnCalls.length, 1)
+  assert.equal(h2.spawnCalls[0].options?.env?.DSH_MULTI_POINTER_CAPTURE, '1')
+  assert.equal(h2.spawnCalls[0].options?.env?.DSH_MULTI_POINTER_FRAME_TRACE, 'D:\\tmp\\q3-cfg-trace.jsonl')
+  p2.teardown()
+  assertLifecycleContextClean(p2)
+
+  // 3) Neither env nor config leaves WDA_EXCLUDEFROMCAPTURE default intact.
+  const h3 = await makeLifecycleHarness(t)
+  h3.installWriterFactory()
+  h3.setRuntime(h3.makeRuntime())
+  const p3 = lifecycleContext()
+  await h3.probe.apply(p3.ctx, lifecycleConfig(h3.root))
+  assert.equal(h3.spawnCalls.length, 1)
+  assert.equal('DSH_MULTI_POINTER_CAPTURE' in (h3.spawnCalls[0].options?.env ?? {}), false)
+  assert.equal('DSH_MULTI_POINTER_FRAME_TRACE' in (h3.spawnCalls[0].options?.env ?? {}), false)
+  p3.teardown()
+  assertLifecycleContextClean(p3)
 })

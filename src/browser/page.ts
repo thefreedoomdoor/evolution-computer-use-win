@@ -257,14 +257,14 @@ export function createPage(cdp: Cdp, deps: PageDeps = {}): Page {
    * position, and the audit says only that the page was operated. It is called inside the action's own turn, while the
    * lease is held, after the page has settled — finding a point can scroll the element into view, so a measurement taken
    * earlier would describe a content area the input no longer uses — and only then does any input go out. The
-   * measurement is a helper read in that same lease and takes none of its own; three seconds without it means no
-   * position for this action.
+   * measurement is a helper read in that same lease and takes none of its own; fifteen seconds without it (allowing for
+   * PowerShell helper cold-start) means no position for this action.
    */
   async function place(layout: PageLayoutReader): Promise<PagePhysical | null> {
     const targetId = deps.targetId;
     if (!deps.geometry || !targetId) return null;
     try {
-      const measured = await bounded(deps.geometry(targetId, layout), 3_000);
+      const measured = await bounded(deps.geometry(targetId, layout), 15_000);
       if (measured === 'timeout' || !measured) return null;
       // A mapping only names a position when this tab's own layout could be read: without it there is no telling which
       // content area those numbers describe, so the action names no place at all rather than a guessed one.
