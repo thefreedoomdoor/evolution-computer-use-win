@@ -124,3 +124,13 @@ invoke 让窗口关掉之后，工具在取截图阶段报错并整体判为失�
 4. `uia list` 没有自己的窗口消失容忍：helper 的「窗口已经不在了」仍包装成「没做成：…」。
 
 门禁（lead 独立执行）：typecheck 0；专项 `tests/desktopUiaInput.test.ts` + `tests/desktopUia.test.ts` = **19 tests / 19 pass / 0 fail**（9,841.8 ms）；`npm run build` 0；全量 `npm test` = **241 tests / 239 pass / 0 fail / 2 skipped**（10,848.7 ms）。
+### 7.1 真机确认（用户重开 DSH 后，GUI 6833）
+
+后台模式新开空白「无标题 - Notepad」，\`uia list\` 取到标签页关闭按钮 \`1/0/0/0/0/1 Button "关闭标签页" [Invoke]\`，随后：
+
+\`\`\`
+desktop({action:"uia", op:"invoke", ref:"1/0/0/0/0/1"})
+→ 已对「关闭标签页」（Button）执行 invoke。（操作后这个窗口关掉了，窗口绑定已解除。）
+\`\`\`
+
+结果里 **图片数量 0**，没有出现「窗口不见了」错误；紧接着 \`desktop open\`（不带 app）的窗口列表已无该记事本（只剩 Edge、DSH、magpie、QQ）。修复在真机成立。

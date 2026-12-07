@@ -1,14 +1,15 @@
-<!-- deep-ptc:project-cards v1 next=R1,F6,Q1 -->
+<!-- deep-ptc:project-cards v1 next=R1,F7,Q1 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## Implemented features / 已实现功能
-<!-- card id=features kind=features rev=3 updated=2026-12-07T09:03:54.380Z -->
+<!-- card id=features kind=features rev=4 updated=2026-12-07T09:08:11.160Z -->
 
 - **F1** F1 桌面工具已支持 UI Automation：helper op=uia（list 精简元素树 + invoke/setValue/select/toggle/expand/collapse/scrollIntoView，10 秒超时、失效 ref 明确报错），desktop action=uia 接入工具说明/横幅/审计，REAL_INPUT_ONLY 文案改为先试 uia；typecheck/build 0，专项 15/15，全量 237/235/0/2。
 - **F2** F2 UIA 错误出口归一化：MethodInvocationException 逐层下钻，模型不再看到 PowerShell 参数包装文案；专项 check 14 覆盖。
 - **F3** F3 A23 真机验收（真实子 Agent，后台模式）：记事本 uia list 得 Document "文本编辑器" 0/0，uia setValue 写入 27 字符（标题变 *、状态栏 27 个字符、编辑区零 click/type）；失效 ref 报「找不到编号为 999/999 的控件」；Edge(Chromium) uia list 120 个截断、max:5 生效、无 Document；uia invoke 成功关闭记事本关闭按钮+不保存对话框与 Edge 窗口。
 - **F4** F4 已知缺陷（未修）：invoke 让窗口关闭后，工具在取截图阶段报「窗口不见了（关掉了…）：先 desktop open 它」并把这次操作判为失败，实际已成功；建议按「控件消失仍算成功」处理，返回成功并注明窗口已关闭。
 - **F5** F5 F4 已修：desktop.ts 新增 WindowGone（visible() 改抛它，文案不变），仅 uia 非 list 分支捕获它并返回「已对「…」执行 …（操作后这个窗口关掉了，窗口绑定已解除。）」不带截图；click/type/shot 等仍在窗口消失时报错。回归 4 例（关窗算成功、click 仍失败、setValue 仍截图、uia list 无容忍）。门禁 typecheck 0、专项 19/19、build 0、全量 241/239/0/2。
+- **F6** F6 F5 真机确认（用户重开 DSH、GUI 6833 后）：后台新开空白记事本 → uia list 取 1/0/0/0/0/1 Button "关闭标签页" [Invoke] → invoke 返回「已对「关闭标签页」（Button）执行 invoke。（操作后这个窗口关掉了，窗口绑定已解除。）」，图片数 0、无报错；随后 desktop open 窗口列表已无该记事本。
