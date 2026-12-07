@@ -14,6 +14,17 @@ export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 
 export type Desktop = ReturnType<typeof createDesktop>;
 
+/**
+ * A window that went away between steps (closed, minimized, into the tray): still named by the tools, but there is
+ * nothing left to picture. Only the uia path treats it as a finished action; every other action still reports it.
+ */
+export class WindowGone extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WindowGone';
+  }
+}
+
 /** The screenshot's long edge; the agent's coordinates are in this image's pixels and are mapped back to the window's. */
 export const IMAGE_EDGE = 1280;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
@@ -64,6 +75,29 @@ export function holdMs(hold: number | undefined): number {
 /** What the agent is told after a drag: where it went, and how long it was held first. */
 export const dragged = (hold: number | undefined) => hold === undefined ? '已拖过去。' : `已按住 ${hold} 秒再拖过去。`;
 export const pressed = (what: string, hold: number | undefined) => hold === undefined ? `已${what}。` : `已${what === '点击' ? '长按' : what}，按住 ${hold} 秒。`;
+
+/** The uia operations this build drives; anything else is refused with this list instead of guessed. */
+export const UIA_OPS = ['list', 'invoke', 'setValue', 'select', 'toggle', 'expand', 'collapse', 'scrollIntoView'] as const;
+
+/**
+ * What uia list is shown as: one line per control, and the exact shape uia list returns. Every field is read
+ * defensively because the helper's answer is only text; a missing field becomes an empty one, never a wrong claim.
+ */
+export function uiaListText(raw: unknown, fallbackTitle: string): string {
+  const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const elements = Array.isArray(data.elements) ? data.elements as Record<string, unknown>[] : [];
+  if (!elements.length) return '这个窗口没有可列出的界面元素；可以试 desktop shot 或换用坐标点击。';
+  const title = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : fallbackTitle;
+  const count = typeof data.count === 'number' ? data.count : elements.length;
+  const head = `窗口「${title}」的界面元素 ${count} 个（${data.truncated === true ? `只列了前 ${count} 个` : '全部'}）`;
+  const line = (el: Record<string, unknown>) => {
+    const text = (key: string) => typeof el[key] === 'string' ? el[key] as string : '';
+    const number = (key: string) => typeof el[key] === 'number' && Number.isFinite(el[key]) ? el[key] as number : 0;
+    const patterns = Array.isArray(el.patterns) && el.patterns.length ? `[${el.patterns.join(' ')}]` : '[]';
+    return `${text('ref')} ${text('role')} "${text('name')}" id=${text('automationId')} ${patterns} @${number('x')},${number('y')} ${number('width')}x${number('height')}`;
+  };
+  return [head, ...elements.map(line)].join('\n');
+}
 
 /** The program's windows, by the agent's name for it: an exact title, the executable, then a title that starts with it. */
 export function windowsNamed(windows: Listed[], name: string): Listed[] {
@@ -129,7 +163,7 @@ export function createDesktop(deps: {
     const here = windows.find(entry => entry.hwnd === open.hwnd && !entry.minimized);
     if (here) { open.exe = here.exe; open.title = here.title; return { open, windows }; }
     window = undefined; view = undefined;
-    throw new Error(`${open.app} 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它`);
+    throw new WindowGone(`${open.app} 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它`);
   }
   /** A picture holds one window only, so a dialog or panel the program opened beside it is named, or the agent would never know. */
   function others({ open, windows }: { open: Window; windows: Listed[] }): string {
@@ -376,7 +410,7 @@ export function createDesktop(deps: {
     const { className } = await call('class', { hwnd });
     const hit = REAL_INPUT_ONLY.find(([pattern]) => pattern.test(String(className ?? '')));
     if (hit) {
-      throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式动不了它。不要改用命令行，也不要自行切到前台；如果要操作它，请先征得用户同意，再把该应用策略设为“只能前台”或切到前台模式。`);
+      throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，再请用户同意切到前台模式，或把该应用策略设为“只能前台”。`);
     }
   }
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
@@ -402,6 +436,39 @@ export function createDesktop(deps: {
       await refuseRealInputOnly(current().hwnd, '移动鼠标');
       await call('move', { hwnd: current().hwnd, ...at });
       return after('已把鼠标移过去，没有点击。', at);
+    },
+    // UI Automation: the other road for programs that drop posted input. It only walks the open window's own subtree,
+    // never activates it, never moves the real pointer, and never falls back to anything on its own.
+    uia: async input => {
+      const open = current();
+      const op = typeof input.op === 'string' ? input.op.trim() : '';
+      if (!op) throw new Error('uia 要给 op：list、invoke、setValue、select、toggle、expand、collapse、scrollIntoView');
+      if (!(UIA_OPS as readonly string[]).includes(op)) throw new Error(`不认识的 uia op：${op}；可用：list、invoke、setValue、select、toggle、expand、collapse、scrollIntoView`);
+      if (op === 'list') {
+        const args: Record<string, unknown> = { hwnd: open.hwnd, op: 'list' };
+        if (typeof input.max === 'number' && Number.isFinite(input.max)) args.max = Math.floor(input.max);
+        const data = await call('uia', args);
+        return { text: uiaListText(data.uia, open.title ?? open.app) };
+      }
+      const ref = typeof input.ref === 'string' ? input.ref.trim() : '';
+      if (!ref) throw new Error('uia 操作要给 ref：先用 desktop action=uia op=list 看界面元素的编号');
+      if (op === 'setValue' && typeof input.value !== 'string') throw new Error('uia setValue 要给 value（字符串，可以是空的）');
+      const args: Record<string, unknown> = { hwnd: open.hwnd, op, ref };
+      if (op === 'setValue') args.value = input.value;
+      const data = await call('uia', args);
+      const done = (data.uia && typeof data.uia === 'object' ? data.uia : {}) as Record<string, unknown>;
+      const name = typeof done.name === 'string' && done.name ? done.name : ref;
+      const role = typeof done.role === 'string' && done.role ? done.role : '控件';
+      const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
+      const text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
+      try {
+        return await after(text);
+      } catch (error) {
+        // The action itself has landed — the control went away because its window closed — and only the picture is
+        // missing. Nothing else is tolerated here: every other failure still travels out as it did.
+        if (!(error instanceof WindowGone)) throw error;
+        return { text: `${text}（操作后这个窗口关掉了，窗口绑定已解除。）` };
+      }
     },
     close: () => closeWindow(),
     type: async input => {
@@ -464,6 +531,14 @@ export interface DesktopInput {
   hold?: number;
   /** For `record`: how long, and how far apart the frames are. For `review`: a stretch of the recording, or one moment of it. */
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
+  /** For `uia`: list the window's own controls, or one of invoke/setValue/select/toggle/expand/collapse/scrollIntoView. */
+  op?: string;
+  /** For `uia` actions: the ref uia list handed back, like 3/0/2. */
+  ref?: string;
+  /** For `uia setValue`: what to write into the control (a string, possibly empty). */
+  value?: string;
+  /** For `uia list`: how many controls to list (default 120, at most 300). */
+  max?: number;
   /** 为什么做这一步：原样写进审计，用户看得见 agent 每一步的打算。 */
   reason?: string;
 }
