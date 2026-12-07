@@ -17,10 +17,10 @@
 
 | 门禁 | 结果 | 日志 |
 | --- | --- | --- |
-| typecheck | exit 0 | `artifacts/uia-tc-1796630266962.log` |
-| build | exit 0 | `artifacts/uia-build-1796630266962.log` |
-| 专项 `tests/desktopUia.test.ts tests/desktopUiaInput.test.ts` | 15/15 pass，0 fail，8188.4ms（真实窗口用例 8073.97ms，17 条检查） | `artifacts/uia-tests9-1796630236068.tap` |
-| 全量 `npm test` | 237 tests / 235 pass / 0 fail / 2 skipped / 8785.0ms | `artifacts/uia-full-1796630287637.tap` |
+| typecheck | exit 0 | `docs/design/acceptance/evidence/2026-12-07-uia/uia-tc-1796630266962.log` |
+| build | exit 0 | `docs/design/acceptance/evidence/2026-12-07-uia/uia-build-1796630266962.log` |
+| 专项 `tests/desktopUia.test.ts tests/desktopUiaInput.test.ts` | 15/15 pass，0 fail，8188.4ms（真实窗口用例 8073.97ms，17 条检查） | `docs/design/acceptance/evidence/2026-12-07-uia/uia-tests9-1796630236068.tap` |
+| 全量 `npm test` | 237 tests / 235 pass / 0 fail / 2 skipped / 8785.0ms | `docs/design/acceptance/evidence/2026-12-07-uia/uia-full-1796630287637.tap` |
 
 专项前八轮失败与修复均在夹具内：`AddArgument($sync)` 缺失导致窗口 ready 永假（180s ETIMEDOUT）、PS 5.1 无 `StandardInputEncoding`、未拆 `{id,data}` 回复、stdin 非 UTF-8 导致中文乱码、select 观测方式错（WinForms 的 SelectionItemPattern.Select 不触发托管 SelectedIndexChanged）、`Write-Output` 的 NOTE 污染失败原因、夹具内 `exit` 关键字被宿主改写（`exit 42` → 2）。最后一类改用 `[Console]::Out.Flush(); [Environment]::Exit(n)`。
 
@@ -35,10 +35,10 @@
 - UIA 只覆盖实现了 UI Automation provider 的控件；自绘界面、Chromium 网页内容、Java/Qt 等可能只有外壳。
 - 操作 10 秒超时时不报成功（结果不确定，提示先 desktop shot 看一眼）。
 - 需要窗口已打开并用 `desktop open` 绑定；`uia` 不抢前台、不改用户焦点。
-- A23（真机：记事本与 Edge 上由真实子 Agent 完成 uia list + 调用，留前后证据）在本文档写成时尚未执行，需要宿主加载本轮构建（当前宿主 13:13:28 启动，早于 15:57:51 的 build）。
+- A23（真机：记事本与 Edge 上由真实子 Agent 完成 uia list + 调用，留前后证据）在本文档 §1–§4 写成时尚未执行；宿主 15:57:51 构建完成后用户完整重开（GUI 3722），A23 已执行完毕，证据见 §5。
 ## 5. A23 真机验收（真实子 Agent，2026-12-07 16:3x）
 
-宿主 DSH 重启后（GUI 3722）用 **两个真实子 Agent** 在后台模式跑真实窗口；报告在 `artifacts/uia-a23/`（`agent-notepad.md`、`_raw.json`、`agent-cleanup.md`，截图 `notepad-step4.png`）。
+宿主 DSH 重启后（GUI 3722）用 **两个真实子 Agent** 在后台模式跑真实窗口；报告在 `docs/design/acceptance/evidence/2026-12-07-uia/`（`agent-notepad.md`、`_raw.json`、`agent-cleanup.md`，截图 `notepad-step4.png`）。
 
 ### 5.1 记事本：uia list + setValue + 失效 ref
 

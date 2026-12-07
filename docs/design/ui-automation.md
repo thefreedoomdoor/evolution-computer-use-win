@@ -120,13 +120,13 @@ typecheck、上述专项、npm run build、npm test 全量。
 1. 记事本：uia list 找到 Edit，setValue 写入一段文字，截图与标题确认。
 2. 计算器或资源管理器：uia list 找到按钮/列表项，invoke 后界面状态改变（WinUI/UWP 控件）。
 3. Edge：实测只暴露浏览器外壳（标签、地址栏按钮），网页内容不进入 UIA 树；网页操作继续用 page_*，不作为 UIA 验收项。
-4. 记录 hwnd、ref、操作前后截图/文本；写进 artifacts/ 的验收报告。
+4. 记录 hwnd、ref、操作前后截图/文本；写进 `docs/design/acceptance/` 的验收报告（证据文件放在其 `evidence/` 子目录并纳入 git，`artifacts/` 是本地临时目录、不入库）。
 
 ## 6. 交付
 
 - 文档：本文件 + docs/design/cyble-multi-mouse-implementation-plan.md 不需要改（那是 cyble）。
 - 项目卡：features 增加一条（实现 + 门禁 + 真机证据）。
-- 提交并推 fork 的 feat/ui-automation；main 不动。
+- 提交并推 fork 的 feat/ui-automation，验收通过后合并回 main（实际：merge a19911b，之后 fork/main 已更新）；cyble 相关设计文档不动。
 
 ## 7. 已知风险
 

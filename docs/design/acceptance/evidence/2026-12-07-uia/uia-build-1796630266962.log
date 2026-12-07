@@ -1,0 +1,4 @@
+
+> evolution-computer-use-win@0.4.3 build
+> node -e "require('fs').rmSync('lib',{recursive:true,force:true})" && tsc -p tsconfig.build.json
+

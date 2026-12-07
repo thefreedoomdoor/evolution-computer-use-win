@@ -1,0 +1,23 @@
+✔ UI Automation drives a real window through the real helper (8073.9685ms)
+✔ uia will not run before a window is open (4.1452ms)
+✔ uia refuses to guess which operation to run (3.3149ms)
+✔ uia list shows one line per control, in the order the helper walked them (1.9265ms)
+✔ uia list falls back to the window the agent opened when the helper names none (1.5602ms)
+✔ uia list says so when the window has nothing to list (1.4765ms)
+✔ uia list passes max through and says how much it left out (1.4558ms)
+✔ a uia operation needs a control ref (1.3672ms)
+✔ uia setValue needs a string value, and an empty string is a value (6.3583ms)
+✔ a uia operation names the control it acted on and the arguments it sent (4.1404ms)
+✔ a uia operation says when the control it just acted on is gone, and still succeeds (2.1315ms)
+✔ a uia operation answers with a fresh picture, like every other desktop action (1.9524ms)
+✔ uia reaches a Chromium window that posted input cannot reach (1.1515ms)
+✔ a helper failure is reported as 没做成 with the helper's own reason (0.7598ms)
+✔ the desktop tool tells the model that uia exists, with its arguments (0.7618ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8188.4304

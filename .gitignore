@@ -2,8 +2,8 @@ node_modules/
 /lib/
 *.tgz
 
-# local-only: upstream reference clone, recorded demos, scratch scripts
+# local-only: upstream reference clone, recorded demos, run logs, scratch files
 repos/
 demo/
-tools/
+artifacts/
 .tmp-*
