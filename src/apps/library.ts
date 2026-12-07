@@ -53,6 +53,29 @@ export function normalizeName(name: string): string {
   return name.toLowerCase().replace(/[\s\-_]+/g, '');
 }
 
+/** 口语里常带的动词前缀：「打开微信」「帮我开一下微信」「启动微信」「launch spotify」→ 只留程序名。 */
+export function stripVerb(name: string): string {
+  let text = name.trim();
+  // 中文：可选的礼貌/助词 + 动词 + 可选的「一下/下/个」
+  text = text.replace(/^(?:请|帮我|帮忙|麻烦|给我)?\s*(?:打开|开启|启动|运行|开一下|开|用)\s*(?:一下|下|个)?\s*/u, '');
+  // 英文：open/launch/start/run [the] [app] 名字
+  text = text.replace(/^(?:please\s+)?(?:open|launch|start|run)\s+(?:the\s+)?(?:app\s+)?/i, '');
+  return text.trim() || name.trim();
+}
+
+/** 两个名字有多像：一方包含另一方就按短的一方算，否则按共享的相邻字对（Dice 系数）算。 */
+function nameCloseness(a: string, b: string): number {
+  if (!a || !b) return 0;
+  const shorter = Math.min([...a].length, [...b].length);
+  if (a.includes(b) || b.includes(a)) return shorter;
+  const pairs = (word: string) => { const chars = [...word]; return new Set(chars.slice(1).map((ch, i) => chars[i]! + ch)); };
+  const x = pairs(a), y = pairs(b);
+  const shared = [...x].filter(pair => y.has(pair)).length;
+  const dice = (2 * shared) / (x.size + y.size || 1);
+  // 至少一半的相邻字对相同，且短名有 2 个字以上，才算像；避免一个巧合的字拉进无关程序。
+  return dice >= 0.5 && shorter >= 2 ? dice * shorter : 0;
+}
+
 /** 稳定 id：exe 小写路径 sha1 前 16 位；否则 appId；否则 来源+名称。 */
 export function candidateId(candidate: Candidate): string {
   const basis = candidate.exe
@@ -203,6 +226,19 @@ function appIdTokens(appId: string): string[] {
  * 同一命中集合里优先返回 exists 的条目。
  */
 export function resolveApp(name: string, index: AppIndex): AppEntry | undefined {
+  // 先按原样解析；解析不到再剥掉口语动词前缀（「打开微信」→「微信」）试一次。
+  const direct = resolveExact(name, index);
+  if (direct) return direct;
+  const stripped = stripVerb(name);
+  if (normalizeName(stripped) !== normalizeName(name)) {
+    const viaVerb = resolveExact(stripped, index);
+    if (viaVerb) return viaVerb;
+  }
+  // 最后按相似度兜底：拼写错误、少字多字仍能找到最像的那一个（差异太大就不猜）。
+  return resolveFuzzy(stripped, index);
+}
+
+function resolveExact(name: string, index: AppIndex): AppEntry | undefined {
   const q = normalizeName(name);
   if (!q) return undefined;
   const apps = index.apps ?? [];
@@ -227,4 +263,19 @@ export function resolveApp(name: string, index: AppIndex): AppEntry | undefined 
         (entry.aliases ?? []).some((alias) => normalizeName(alias).includes(q)),
     )
   );
+}
+
+/** 相似度兜底：在 name / exe 名 / 别名里找最像的一个；不够像（阈值）就不返回，绝不乱猜。 */
+function resolveFuzzy(name: string, index: AppIndex): AppEntry | undefined {
+  const q = normalizeName(name);
+  if ([...q].length < 2) return undefined;
+  let best: AppEntry | undefined, bestScore = 0;
+  for (const entry of index.apps ?? []) {
+    const names = [normalizeName(entry.name), entry.exe ? normalizeName(basenameNoExt(entry.exe)) : '', ...(entry.aliases ?? []).map(normalizeName)].filter(Boolean);
+    for (const candidate of names) {
+      const score = nameCloseness(q, candidate);
+      if (score > bestScore) { bestScore = score; best = entry; }
+    }
+  }
+  return best;
 }

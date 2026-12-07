@@ -314,6 +314,28 @@ export function createAudit(options: AuditOptions = {}): Audit {
     }
   }
 
+  /**
+   * maxLogMB：日文件（audit-YYYY-MM-DD.jsonl）的总大小超了就删最旧的几天，直到回到上限内。retentionDays 管“多旧”，
+   * 这一条管“总共多大”：日志写得多的日子，光靠天数也可能堆出很多。今天这个文件不动（正在写）。
+   */
+  function pruneTotal(megabytes: number): void {
+    if (!(megabytes > 0)) return;
+    const today = dayFile(new Date());
+    const days = list(root).filter(name => DAY_NAME.test(name) && name !== today).map(name => {
+      const file = join(root, name);
+      let size = 0;
+      try { size = statSync(file).size; } catch { /* 刚被删掉 */ }
+      return { file, name, size };
+    }).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    let total = days.reduce((sum, day) => sum + day.size, 0);
+    const limit = megabytes * 1024 * 1024;
+    while (total > limit && days.length) {
+      const oldest = days.shift()!;
+      drop(oldest.file);
+      total -= oldest.size;
+    }
+  }
+
   /** 保留策略：启动一次，之后最多每分钟一次。 */
   function clean(): void {
     try {
@@ -322,6 +344,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
       pruneDays(settings.retentionDays);
       pruneShots(settings.maxScreenshotsMB);
       pruneEntries(settings.maxEntries);
+      pruneTotal(settings.maxLogMB);
     } catch (error) { log(`审计清理没做完：${errorText(error)}`); }
   }
 

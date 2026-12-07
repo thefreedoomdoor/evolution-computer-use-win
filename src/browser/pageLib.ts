@@ -5,13 +5,22 @@
  * from dsh-inner-browser-use's read.js (MIT, see NOTICE.md).
  */
 export const PAGE_LIB = String.raw`(() => {
-  const VERSION = 1;
+  const VERSION = 2;
   if (window.__evolutionCU && window.__evolutionCU.version === VERSION) return;
   const SELECTOR = 'a[href],button,input:not([type="hidden"]),select,textarea,summary,label[for],[contenteditable="true"],[tabindex]:not([tabindex="-1"]),[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="menuitem"],[role="option"],[role="textbox"],[role="searchbox"]';
   const refs = new Map(); const ids = new WeakMap(); let seq = Number(window.__evolutionCUBase) || 0;
   const clean = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   const id = el => { const known = ids.get(el); if (known !== undefined && refs.get(known) === el) return known; seq += 1; ids.set(el, seq); refs.set(seq, el); return seq; };
-  const roots = () => { const out = [document]; for (let i = 0; i < out.length; i++) for (const el of out[i].querySelectorAll('*')) if (el.shadowRoot) out.push(el.shadowRoot); return out; };
+  // Same-origin iframes are walked like shadow roots: their documents join the roots list so controls inside them are
+  // reachable. Cross-origin frames throw on access and are skipped; their contents are a separate execution context.
+  const roots = () => {
+    const out = [document];
+    for (let i = 0; i < out.length; i++) {
+      for (const el of out[i].querySelectorAll('*')) if (el.shadowRoot) out.push(el.shadowRoot);
+      for (const frame of out[i].querySelectorAll('iframe,frame')) { try { const doc = frame.contentDocument; if (doc) out.push(doc); } catch (e) { /* cross-origin */ } }
+    }
+    return out;
+  };
   // Walking the shadow roots is the costly part, so each exported call does it once and passes the list down.
   const all = (selector, scope, rs) => scope ? Array.from(scope.querySelectorAll(selector)) : rs.flatMap(root => Array.from(root.querySelectorAll(selector)));
   const role = el => {
@@ -29,7 +38,31 @@ export const PAGE_LIB = String.raw`(() => {
     return clean(labelled || el.getAttribute('aria-label') || label || el.getAttribute('title') || el.getAttribute('placeholder') || el.innerText || value || el.getAttribute('alt') || '').slice(0, 140);
   };
   const shown = el => { const b = el.getBoundingClientRect(); if (b.width < 2 || b.height < 2) return false; const s = getComputedStyle(el); return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05; };
-  const inView = el => { const b = el.getBoundingClientRect(); return b.bottom > 0 && b.right > 0 && b.top < innerHeight && b.left < innerWidth; };
+  // An element inside a same-origin iframe measures in that frame's viewport; add each hosting frame's offset to reach
+  // the top viewport the agent's screenshot and the CDP mouse use. Cross-origin frames throw and stop the walk.
+  const viewportOffset = el => {
+    let x = 0, y = 0;
+    try {
+      for (let w = el.ownerDocument.defaultView; w && w.frameElement; w = w.frameElement.ownerDocument.defaultView) {
+        const r = w.frameElement.getBoundingClientRect(); x += r.left; y += r.top;
+      }
+    } catch (e) { /* cross-origin above this point */ }
+    return { x, y };
+  };
+  const inView = el => { const b = el.getBoundingClientRect(); const o = viewportOffset(el); const top = b.top + o.y, left = b.left + o.x; return b.bottom + o.y > 0 && b.right + o.x > 0 && top < innerHeight && left < innerWidth; };
+  // Top-viewport point to the innermost element under it, descending into same-origin frames the way a real click would.
+  const hitTest = (x, y) => {
+    let doc = document, hx = x, hy = y;
+    for (;;) {
+      const hit = doc.elementFromPoint(hx, hy);
+      if (!hit) return null;
+      const tag = hit.tagName.toLowerCase();
+      if (tag !== 'iframe' && tag !== 'frame') return hit;
+      let inner = null; try { inner = hit.contentDocument; } catch (e) { return hit; }
+      if (!inner) return hit;
+      const r = hit.getBoundingClientRect(); hx -= r.left; hy -= r.top; doc = inner;
+    }
+  };
   const matches = (el, a) => (!a.role || role(el) === a.role) && (!a.name || name(el).includes(a.name)) && (!a.text || (clean(el.textContent).includes(a.text) && clean(el.innerText).includes(a.text)));
   const visibleMatches = (a, scope, rs) => all(a.css || '*', scope, rs).filter(el => matches(el, a) && shown(el));
   // The innermost of nested matches: a page wraps the same words in several boxes.
@@ -37,7 +70,18 @@ export const PAGE_LIB = String.raw`(() => {
   const locate = (a, scope, rs) => innermost(visibleMatches(a, scope, rs))[a.nth || 0] || null;
   const find = ref => { const el = refs.get(ref); if (!el || !el.isConnected) { refs.delete(ref); return null; } return el; };
   const target = (t, rs) => t.ref !== undefined ? find(t.ref) : locate(t.anchor, null, rs);
-  const reaches = (el, hit) => { for (let n = el; n; n = n.getRootNode().host) if (n === hit || n.contains(hit)) return true; return false; };
+  // True when the hit is the element, a descendant of it, or (for an element inside a same-origin frame) the hosting
+  // iframe itself or anything above it. A cross-origin boundary ends the walk.
+  const reaches = (el, hit) => {
+    for (let n = el; n; n = n.getRootNode().host) if (n === hit || n.contains(hit)) return true;
+    try {
+      for (let w = el.ownerDocument.defaultView; w && w.frameElement; w = w.frameElement.ownerDocument.defaultView) {
+        const frame = w.frameElement;
+        if (frame === hit || frame.contains(hit)) return true;
+      }
+    } catch (e) { /* cross-origin */ }
+    return false;
+  };
   const controls = (scope, rs) => {
     const out = [];
     for (const el of all(SELECTOR, scope, rs)) {
@@ -50,11 +94,17 @@ export const PAGE_LIB = String.raw`(() => {
   };
   const visibleText = (scope, budget) => {
     const parts = []; let used = 0;
-    const walker = document.createTreeWalker(scope || document.querySelector('main, article, [role="main"]') || document.body, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node && used < budget; node = walker.nextNode()) {
-      const words = clean(node.nodeValue); const parent = node.parentElement;
-      if (!words || !parent || !shown(parent) || !inView(parent)) continue;
-      parts.push(words); used += words.length + 1;
+    // A scoped read stays inside one element; a page read walks the main document and every same-origin frame.
+    const bases = scope ? [scope] : [document.querySelector('main, article, [role="main"]') || document.body,
+      ...roots().filter(root => root !== document).map(root => root.body).filter(Boolean)];
+    for (const base of bases) {
+      if (!base || used >= budget) continue;
+      const walker = document.createTreeWalker(base, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node && used < budget; node = walker.nextNode()) {
+        const words = clean(node.nodeValue); const parent = node.parentElement;
+        if (!words || !parent || !shown(parent) || !inView(parent)) continue;
+        parts.push(words); used += words.length + 1;
+      }
     }
     return parts.join('\n');
   };
@@ -69,24 +119,27 @@ export const PAGE_LIB = String.raw`(() => {
       const el = target(t, roots()); if (!el) return null;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       const b = el.getClientRects()[0] || el.getBoundingClientRect();
-      const x = b.left + b.width / 2, y = b.top + b.height / 2;
-      const hit = document.elementFromPoint(x, y);
+      const o = viewportOffset(el);
+      const x = b.left + b.width / 2 + o.x, y = b.top + b.height / 2 + o.y;
+      const hit = hitTest(x, y);
       if (!(hit && reaches(el, hit))) return { covered: true, by: hit ? hit.tagName.toLowerCase() + ' ' + name(hit).slice(0, 30) : '页面之外' };
       return { x, y };
     },
     focus(t) {
       const el = target(t, roots()); if (!el) return 'missing';
       el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus();
-      if (!(document.activeElement === el || el.contains(document.activeElement))) return 'unfocusable';
+      // An element inside a frame is the active element of that frame's document, not the top one.
+      const active = el.ownerDocument.activeElement;
+      if (!(active === el || el.contains(active))) return 'unfocusable';
       // Typing replaces what is there, as a person would after selecting it.
       try {
         if (el.select) el.select();
-        else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
+        else if (el.isContentEditable) { const doc = el.ownerDocument; const range = doc.createRange(); range.selectNodeContents(el); const sel = doc.defaultView.getSelection(); sel.removeAllRanges(); sel.addRange(range); }
       } catch (e) { /* an input type that cannot select: typing then adds */ }
       return 'ok';
     },
     has(c) {
-      return (!c.text || (!!document.body && clean(document.body.innerText).includes(c.text))) && (!c.url || location.href.includes(c.url)) && (!c.anchor || !!locate(c.anchor, null, roots()));
+      return (!c.text || (!!document.body && clean(document.body.innerText).includes(c.text)) || roots().some(root => root !== document && root.body && clean(root.body.innerText).includes(c.text))) && (!c.url || location.href.includes(c.url)) && (!c.anchor || !!locate(c.anchor, null, roots()));
     },
     extract(spec) {
       const rs = roots();

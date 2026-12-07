@@ -33,9 +33,10 @@ const LISTED = {
 /** The Windows helper as it answers on a working desktop: pictures come back as a real file. */
 function fake(windows: (typeof WECHAT)[], overrides: Record<string, (args: Args) => unknown> = {}) {
   const calls: [string, Args][] = [];
+  let picture = 0;
   const answers: Record<string, (args: Args) => unknown> = {
     windows: () => ({ windows, foreground: TERMINAL.hwnd }),
-    shot: args => { writeFileSync(String(args.file), 'png'); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280 }; },
+    shot: args => { writeFileSync(String(args.file), `png${++picture}`); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280 }; },
     cursor: () => ({ cursor: [10, 20] }),
     class: () => ({ className: 'Notepad' }),
     uia: () => LISTED,
@@ -150,7 +151,7 @@ test('a uia operation answers with a fresh picture, like every other desktop act
   const done = await s.desktop.act({ action: 'uia', op: 'toggle', ref: '4' });
   assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'exactly one new picture after the action');
   assert.match(done.text, /的截图附在结果里（1280×1024）/);
-  assert.deepEqual(done.image, { data: Buffer.from('png'), mediaType: 'image/png' });
+  assert.match(String(done.image!.data), /^png\d+$/);
 });
 
 test('uia reaches a Chromium window that posted input cannot reach', async () => {
@@ -220,7 +221,7 @@ test('uia setValue on a window that stays open still shows the result in a new p
   const typed = await s.desktop.act({ action: 'uia', op: 'setValue', ref: '2/0', value: '新文本' });
   assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'one fresh picture after the value went in');
   assert.match(typed.text, /^已对「输入」（Edit）执行 setValue。微信 的截图附在结果里（1280×1024）。/);
-  assert.deepEqual(typed.image, { data: Buffer.from('png'), mediaType: 'image/png' });
+  assert.match(String(typed.image!.data), /^png\d+$/);
 });
 
 test('uia list keeps no window-gone tolerance of its own', async () => {
@@ -236,4 +237,68 @@ test('uia list keeps no window-gone tolerance of its own', async () => {
   alive = false;
   await assert.rejects(s.desktop.act({ action: 'uia', op: 'list' }), /^Error: 没做成：窗口已经不在了：先 desktop open 它$/, "the helper's refusal is surfaced, never turned into a success");
   assert.equal(s.ops().filter(op => op === 'shot').length, before, 'neither listing attempt took a picture');
+});
+
+// --- getText: reading a control's current text/value back ---
+
+test('uia getText returns the value the helper read, with its length', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'getText', ref: '2/0', name: '输入', role: 'Edit', text: '你好世界', how: 'value', has: true } }),
+  }));
+  const read = await s.desktop.act({ action: 'uia', op: 'getText', ref: '2/0' });
+  assert.deepEqual(s.calls.find(([op]) => op === 'uia')![1], { hwnd: WECHAT.hwnd, op: 'getText', ref: '2/0' });
+  assert.equal(read.text, '「输入」现在的值（4 个字符）：\n你好世界');
+  assert.equal(read.image, undefined, 'reading text takes no picture');
+});
+
+test('uia getText says plainly when a control has no readable text', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'getText', ref: '3', name: '项目一', role: 'ListItem', text: null, how: null, has: false } }),
+  }));
+  const read = await s.desktop.act({ action: 'uia', op: 'getText', ref: '3' });
+  assert.equal(read.text, '「项目一」没有可读取的文字（既没有值也没有文本）；可以 desktop shot 看一眼。');
+});
+
+test('uia getText falls back to the ref when the helper names no control', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'getText', ref: '5/1', text: 'x', how: 'text', has: true } }),
+  }));
+  const read = await s.desktop.act({ action: 'uia', op: 'getText', ref: '5/1' });
+  assert.equal(read.text, '「5/1」现在的文本（1 个字符）：\nx');
+});
+
+// --- wait: waiting for a control to appear or disappear ---
+
+test('uia wait reports a control that appeared', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'wait', ref: '2/0', want: 'present', reached: true, waited: 5000 } }),
+  }));
+  const waited = await s.desktop.act({ action: 'uia', op: 'wait', ref: '2/0' });
+  assert.deepEqual(s.calls.find(([op]) => op === 'uia')![1], { hwnd: WECHAT.hwnd, op: 'wait', ref: '2/0', max: 5000 }, 'the default wait is 5 seconds');
+  assert.equal(waited.text, '「2/0」已经出现了。');
+});
+
+test('uia wait for gone, and a timeout says what is still there', async () => {
+  const appeared = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'wait', ref: '2/0', want: 'gone', reached: true, waited: 3000 } }),
+  }));
+  assert.equal((await appeared.desktop.act({ action: 'uia', op: 'wait', ref: '2/0', value: 'gone', max: 3 })).text, '「2/0」已经消失了。');
+  const timedOut = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'wait', ref: '9/9', want: 'present', reached: false, waited: 4000 } }),
+  }));
+  assert.equal((await timedOut.desktop.act({ action: 'uia', op: 'wait', ref: '9/9', max: 4 })).text, '等了 4 秒，「9/9」还没出现；可以 desktop shot 看一眼再决定。');
+});
+
+test('uia wait clamps the timeout to 1..10 seconds', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], { uia: () => ({ uia: { op: 'wait', ref: '2', want: 'present', reached: true, waited: 1000 } }) }));
+  await s.desktop.act({ action: 'uia', op: 'wait', ref: '2', max: 99 });
+  assert.deepEqual(s.calls.filter(([op]) => op === 'uia').pop()![1], { hwnd: WECHAT.hwnd, op: 'wait', ref: '2', max: 10000 }, '99 seconds is capped at 10');
+  await s.desktop.act({ action: 'uia', op: 'wait', ref: '2', max: 0 });
+  assert.equal(s.calls.filter(([op]) => op === 'uia').pop()![1].max, 1000, '0 is lifted to the 1-second floor');
+});
+
+test('getText and wait still need a ref', async () => {
+  const s = await opened(setup());
+  await assert.rejects(s.desktop.act({ action: 'uia', op: 'getText' }), /uia 操作要给 ref/);
+  await assert.rejects(s.desktop.act({ action: 'uia', op: 'wait' }), /uia 操作要给 ref/);
 });

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bannerText, readAppearance } from '../appearance.ts';
@@ -77,7 +78,7 @@ export const dragged = (hold: number | undefined) => hold === undefined ? '已�
 export const pressed = (what: string, hold: number | undefined) => hold === undefined ? `已${what}。` : `已${what === '点击' ? '长按' : what}，按住 ${hold} 秒。`;
 
 /** The uia operations this build drives; anything else is refused with this list instead of guessed. */
-export const UIA_OPS = ['list', 'invoke', 'setValue', 'select', 'toggle', 'expand', 'collapse', 'scrollIntoView'] as const;
+export const UIA_OPS = ['list', 'invoke', 'setValue', 'select', 'toggle', 'expand', 'collapse', 'scrollIntoView', 'getText', 'wait'] as const;
 
 /**
  * What uia list is shown as: one line per control, and the exact shape uia list returns. Every field is read
@@ -128,6 +129,8 @@ export function createDesktop(deps: {
 }) {
   const running = deps.running ?? isRunning, settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
   let window: Window | undefined, view: View | undefined, shots = 0;
+  /** The last picture's hash and whether an action (not just a look) preceded it, so an unchanged screen can be flagged. */
+  let lastHash: string | undefined, expectChange = false;
   /** The agent browser's window, remembered so later pages keep being captured from the same background window. */
   let browseWindow: number | undefined;
   /** The program's windows as last seen, and the agent's last input: what changed after it, and how soon, is told to the agent. */
@@ -137,6 +140,7 @@ export function createDesktop(deps: {
     const why = error instanceof Error ? error.message : String(error);
     // Windows keeps an ordinary program away from an administrator's windows; background mode has no way round that.
     if (/ELEVATED/.test(why)) throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请用户切到前台模式。`);
+    if (/CLIPBOARD_BUSY/.test(why)) throw new Error('剪贴板被别的程序占着，这次没写进去；等一下再试。');
     throw new Error(`没做成：${why}`);
   });
   const recording = createRecording({ call, ...(deps.secondMs === undefined ? {} : { secondMs: deps.secondMs }) });
@@ -197,11 +201,19 @@ export function createDesktop(deps: {
     const taken = await picture(undefined, mark);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
-    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    // Picture-diff: when the previous picture was taken after an action and this one is byte-identical, the action left
+    // the window looking the same. That is a hint, not a failure — a click on a no-op or a slow repaint also does this —
+    // so it is added to what the agent reads, and the agent still looks for itself.
+    const hash = createHash('sha1').update(taken.data).digest('hex');
+    const unchanged = expectChange && lastHash !== undefined && hash === lastHash;
+    lastHash = hash; expectChange = false;
+    const same = unchanged ? '（这张和上一步操作前的一模一样：可能没生效、点偏了，或者界面还没刷新；先确认再做下一步。）' : '';
+    return { text: `${said}${same}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /** After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. */
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
     await pause(settleMs);
+    expectChange = true;
     return shot(done, clicked);
   }
 
@@ -442,8 +454,9 @@ export function createDesktop(deps: {
     uia: async input => {
       const open = current();
       const op = typeof input.op === 'string' ? input.op.trim() : '';
-      if (!op) throw new Error('uia 要给 op：list、invoke、setValue、select、toggle、expand、collapse、scrollIntoView');
-      if (!(UIA_OPS as readonly string[]).includes(op)) throw new Error(`不认识的 uia op：${op}；可用：list、invoke、setValue、select、toggle、expand、collapse、scrollIntoView`);
+      const OPS = 'list、invoke、setValue、select、toggle、expand、collapse、scrollIntoView、getText、wait';
+      if (!op) throw new Error(`uia 要给 op：${OPS}`);
+      if (!(UIA_OPS as readonly string[]).includes(op)) throw new Error(`不认识的 uia op：${op}；可用：${OPS}`);
       if (op === 'list') {
         const args: Record<string, unknown> = { hwnd: open.hwnd, op: 'list' };
         if (typeof input.max === 'number' && Number.isFinite(input.max)) args.max = Math.floor(input.max);
@@ -455,8 +468,26 @@ export function createDesktop(deps: {
       if (op === 'setValue' && typeof input.value !== 'string') throw new Error('uia setValue 要给 value（字符串，可以是空的）');
       const args: Record<string, unknown> = { hwnd: open.hwnd, op, ref };
       if (op === 'setValue') args.value = input.value;
+      // wait: value "gone" waits for the control to disappear; max is the timeout in seconds (default 5, at most 10).
+      if (op === 'wait') {
+        if (typeof input.value === 'string' && input.value.trim()) args.value = input.value.trim() === 'gone' ? 'gone' : 'present';
+        const seconds = typeof input.max === 'number' && Number.isFinite(input.max) ? input.max : 5;
+        args.max = Math.min(10, Math.max(1, Math.round(seconds))) * 1000;
+      }
       const data = await call('uia', args);
       const done = (data.uia && typeof data.uia === 'object' ? data.uia : {}) as Record<string, unknown>;
+      if (op === 'getText') {
+        const name = typeof done.name === 'string' && done.name ? done.name : ref;
+        if (done.has !== true) return { text: `「${name}」没有可读取的文字（既没有值也没有文本）；可以 desktop shot 看一眼。` };
+        const text = typeof done.text === 'string' ? done.text : '';
+        const how = done.how === 'value' ? '值' : done.how === 'name' ? '名称' : '文本';
+        return { text: `「${name}」现在的${how}（${text.length} 个字符）：\n${text}` };
+      }
+      if (op === 'wait') {
+        const name = ref;
+        if (done.reached === true) return { text: `「${name}」${done.want === 'gone' ? '已经消失了' : '已经出现了'}。` };
+        return { text: `等了 ${Number(done.waited ?? 0) / 1000} 秒，「${name}」${done.want === 'gone' ? '还在' : '还没出现'}；可以 desktop shot 看一眼再决定。` };
+      }
       const name = typeof done.name === 'string' && done.name ? done.name : ref;
       const role = typeof done.role === 'string' && done.role ? done.role : '控件';
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
@@ -479,6 +510,30 @@ export function createDesktop(deps: {
       await call('type', { hwnd: current().hwnd, text: input.text, delay: input.stream === true ? 45 : 0 });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
       return after(input.submit ? '已输入并回车。' : '已输入。', at);
+    },
+    // The user's shared text buffer: get is passive; set replaces what they copied; paste drops it into the window's
+    // focused control. None of these moves the real pointer or takes the foreground.
+    clipboard: async input => {
+      const op = typeof input.op === 'string' ? input.op.trim() : '';
+      if (op === 'get') {
+        const data = await call('clipget');
+        if (data.present !== true) return { text: '剪贴板里现在没有文字（可能是图片、文件或空的）。' };
+        const text = typeof data.text === 'string' ? data.text : '';
+        return { text: text ? `剪贴板里的文字（${text.length} 个字符）：\n${text}` : '剪贴板里是空的文字。' };
+      }
+      if (op === 'set') {
+        if (typeof input.text !== 'string') throw new Error('clipboard op=set 要给 text（要放进剪贴板的文字，可以是空的）');
+        await call('clipset', { text: input.text });
+        return { text: `已把 ${input.text.length} 个字符放进剪贴板（这会替换掉用户原来复制的内容）。` };
+      }
+      throw new Error('clipboard 要给 op：get 读取、set 写入（配合 text）');
+    },
+    paste: async input => {
+      await refuseRealInputOnly(current().hwnd, '粘贴');
+      if (input.x !== undefined || input.y !== undefined) await call('click', { hwnd: current().hwnd, ...onWindow(input.x, input.y), right: false, count: 1 });
+      await call('paste', { hwnd: current().hwnd });
+      if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
+      return after(input.submit ? '已粘贴并回车。' : '已粘贴剪贴板的内容。');
     },
     press: async input => {
       await refuseRealInputOnly(current().hwnd, '按键');
@@ -514,7 +569,7 @@ export function createDesktop(deps: {
     /** Every window on the desktop, as the user's policies may name one by its executable. */
     windows: async () => (await list()).windows,
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
-    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; recording.clear(); turns.reset(); },
+    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; recording.clear(); turns.reset(); },
   };
 }
 export interface DesktopInput {
@@ -531,7 +586,7 @@ export interface DesktopInput {
   hold?: number;
   /** For `record`: how long, and how far apart the frames are. For `review`: a stretch of the recording, or one moment of it. */
   seconds?: number; every?: number; from?: number; to?: number; at?: number; pause?: boolean;
-  /** For `uia`: list the window's own controls, or one of invoke/setValue/select/toggle/expand/collapse/scrollIntoView. */
+  /** For `uia`: list the window's own controls, or one of invoke/setValue/select/toggle/expand/collapse/scrollIntoView. For `clipboard`: get or set. */
   op?: string;
   /** For `uia` actions: the ref uia list handed back, like 3/0/2. */
   ref?: string;

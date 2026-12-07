@@ -66,6 +66,16 @@ public static class Desk {
   [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // Clipboard: the user's shared text buffer. Reading is passive; writing changes state they share, so the tool says so.
+  [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr h);
+  [DllImport("user32.dll")] static extern bool CloseClipboard();
+  [DllImport("user32.dll")] static extern bool EmptyClipboard();
+  [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+  [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint format, IntPtr data);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
+  [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr h);
   [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
@@ -334,6 +344,52 @@ public static class Desk {
 
   static int Left(int modifier) { return modifier == 0x11 ? 0xA2 : modifier == 0x10 ? 0xA0 : 0xA4; }
   static bool Extended(int vk) { return (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E; }
+
+  // --- Clipboard: the user's shared text buffer. get reads it (passive); set and paste change what the user shares. ---
+  const uint CF_UNICODETEXT = 13;
+  const uint GMEM_MOVEABLE = 0x0002;
+  /** Opens the clipboard, retrying briefly: another program may hold it for a few milliseconds at a time. */
+  static bool ClipOpen() {
+    for (int attempt = 0; attempt < 10; attempt++) { if (OpenClipboard(IntPtr.Zero)) return true; Thread.Sleep(20); }
+    return false;
+  }
+  /** The clipboard's text, or null when it holds no text (a picture, files) or cannot be read right now. */
+  public static string ClipGet() {
+    if (!ClipOpen()) return null;
+    try {
+      IntPtr handle = GetClipboardData(CF_UNICODETEXT);
+      if (handle == IntPtr.Zero) return null;
+      IntPtr pointer = GlobalLock(handle);
+      if (pointer == IntPtr.Zero) return null;
+      try { return Marshal.PtrToStringUni(pointer); }
+      finally { GlobalUnlock(handle); }
+    } finally { CloseClipboard(); }
+  }
+  /** Replaces the clipboard's text. Returns false when the clipboard is held by another program. */
+  public static bool ClipSet(string text) {
+    if (text == null) text = "";
+    if (!ClipOpen()) return false;
+    try {
+      if (!EmptyClipboard()) return false;
+      int bytes = (text.Length + 1) * 2;
+      IntPtr buffer = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes);
+      if (buffer == IntPtr.Zero) return false;
+      IntPtr pointer = GlobalLock(buffer);
+      if (pointer == IntPtr.Zero) { GlobalFree(buffer); return false; }
+      try { Marshal.Copy(text.ToCharArray(), 0, pointer, text.Length); Marshal.WriteInt16(pointer, text.Length * 2, 0); }
+      finally { GlobalUnlock(buffer); }
+      // Ownership of the block passes to the clipboard on success; only free it if SetClipboardData refused it.
+      if (SetClipboardData(CF_UNICODETEXT, buffer) == IntPtr.Zero) { GlobalFree(buffer); return false; }
+      return true;
+    } finally { CloseClipboard(); }
+  }
+  /** Pastes into the window's focused control: WM_PASTE is posted to the control, so the clipboard's contents land there. */
+  public static void Paste(long hwnd) {
+    uint thread;
+    var to = Focused(Live(hwnd), out thread);
+    PostMessage(to, 0x302, IntPtr.Zero, IntPtr.Zero);
+    Thread.Sleep(60);
+  }
   static IntPtr KeyBits(int vk, bool up) {
     long bits = 1 | ((long)MapVirtualKey((uint)vk, 0) << 16);
     if (Extended(vk)) bits |= 1L << 24;
@@ -576,6 +632,37 @@ public static class Desk {
     return child;
   }
 
+  /** What a ref pointed at when it was last listed: enough to find the same control again after the tree shifted. */
+  public class UiaIdent { public string automationId; public string name; public string role; }
+  /** ref → identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
+  static readonly Dictionary<long, Dictionary<string, UiaIdent>> uiaIdentities = new Dictionary<long, Dictionary<string, UiaIdent>>();
+
+  static void UiaRemember(long hwnd, string refPath, string automationId, string name, string role) {
+    Dictionary<string, UiaIdent> map;
+    if (!uiaIdentities.TryGetValue(hwnd, out map)) { map = new Dictionary<string, UiaIdent>(); uiaIdentities[hwnd] = map; }
+    map[refPath] = new UiaIdent { automationId = automationId, name = name, role = role };
+  }
+
+  /** Depth-first search for a control matching the remembered identity (automationId first, else role+name). */
+  static AutomationElement UiaFindByIdentity(AutomationElement parent, UiaIdent want, int depth) {
+    if (depth >= UiaDepthLimit) return null;
+    AutomationElement child = null;
+    for (int index = 0; ; index++) {
+      try { child = index == 0 ? TreeWalker.RawViewWalker.GetFirstChild(parent) : TreeWalker.RawViewWalker.GetNextSibling(child); }
+      catch (ElementNotAvailableException) { return null; }
+      if (child == null) return null;
+      try {
+        var now = child.Current;
+        bool idHit = want.automationId != null && want.automationId.Length > 0 && UiaText(now.AutomationId) == want.automationId;
+        bool nameHit = (want.automationId == null || want.automationId.Length == 0) && want.name.Length > 0
+          && UiaText(now.Name) == want.name && UiaRoleOf(now) == want.role;
+        if (idHit || nameHit) return child;
+      } catch (ElementNotAvailableException) { }
+      var deeper = UiaFindByIdentity(child, want, depth + 1);
+      if (deeper != null) return deeper;
+    }
+  }
+
   /** Walks a ref like 3/0/2 down from the window element; a missing step is told as a stale ref, never as a guess. */
   static AutomationElement UiaResolve(AutomationElement root, string refPath) {
     if (refPath == null || refPath.Length == 0) throw new Exception("uia \u64CD\u4F5C\u8981\u7ED9 ref\uFF08uia list \u8FD4\u56DE\u7684\u7F16\u53F7\uFF0C\u5982 3/0/2\uFF09\uFF1B\u5148\u7528 desktop action=uia op=list \u770B\u754C\u9762\u5143\u7D20");
@@ -591,8 +678,38 @@ public static class Desk {
     return at;
   }
 
-  static Dictionary<string, object> UiaAction(AutomationElement root, string op, string refPath, object value) {
-    AutomationElement element = UiaResolve(root, refPath);
+  /** Does this element still match the identity recorded for the ref? (automationId first, else role+name). */
+  static bool UiaMatches(AutomationElement element, UiaIdent want) {
+    try {
+      var now = element.Current;
+      if (want.automationId != null && want.automationId.Length > 0) return UiaText(now.AutomationId) == want.automationId;
+      return want.name.Length > 0 && UiaText(now.Name) == want.name && UiaRoleOf(now) == want.role;
+    } catch (ElementNotAvailableException) { return false; }
+  }
+
+  /**
+   * Resolves a ref. When its path no longer walks, or walks to a different control than the one listed under that ref
+   * (the tree shifted after an insert/remove), it finds the same control again by the identity recorded at list time.
+   * A ref that was never listed, or whose control is truly gone, still fails as a stale ref rather than guessing.
+   */
+  static AutomationElement UiaResolveOrRelocate(long hwnd, AutomationElement root, string refPath) {
+    UiaIdent want = null;
+    Dictionary<string, UiaIdent> map;
+    if (uiaIdentities.TryGetValue(hwnd, out map)) map.TryGetValue(refPath, out want);
+    AutomationElement byPath = null;
+    try { byPath = UiaResolve(root, refPath); } catch (Exception) { byPath = null; }
+    if (byPath != null && (want == null || UiaMatches(byPath, want))) return byPath;
+    if (want != null) {
+      var found = UiaFindByIdentity(root, want, 0);
+      if (found != null) return found;
+    }
+    if (byPath != null) return byPath;
+    // Re-run the original resolve so its precise stale-ref message is what the agent sees.
+    return UiaResolve(root, refPath);
+  }
+
+  static Dictionary<string, object> UiaAction(AutomationElement root, long hwnd, string op, string refPath, object value) {
+    AutomationElement element = UiaResolveOrRelocate(hwnd, root, refPath);
     var now = element.Current;
     string name = UiaText(now.Name);
     string role = UiaRoleOf(now);
@@ -645,9 +762,37 @@ public static class Desk {
     return answer;
   }
 
+  /**
+   * The text a control currently shows: ValuePattern's value for inputs, else TextPattern's document text, else the
+   * element's Name. Returns null with a reason when none is available, so the tool can tell the agent plainly.
+   */
+  static string UiaReadText(AutomationElement element, out string how) {
+    how = null;
+    object pattern;
+    try {
+      if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) { how = "value"; return ((ValuePattern)pattern).Current.Value; }
+    } catch (Exception) { }
+    try {
+      if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) { how = "text"; return ((TextPattern)pattern).DocumentRange.GetText(-1); }
+    } catch (Exception) { }
+    try { var name = UiaText(element.Current.Name); if (name.Length > 0) { how = "name"; return name; } } catch (Exception) { }
+    return null;
+  }
+
+  /** Waits up to `timeoutMs` for the control to exist (and, if `want` is "gone", to disappear). Polls the raw tree. */
+  static bool UiaWaitFor(AutomationElement root, string refPath, string want, int timeoutMs) {
+    var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+    for (;;) {
+      bool present;
+      try { present = UiaResolve(root, refPath) != null; } catch (Exception) { present = false; }
+      if (want == "gone" ? !present : present) return true;
+      if (DateTime.UtcNow >= deadline) return false;
+      Thread.Sleep(150);
+    }
+  }
+
   static Dictionary<string, object> UiaWork(long hwnd, string op, string refPath, object value, int max) {
     IntPtr handle = new IntPtr(hwnd);
-    if (!IsWindow(handle)) throw new Exception("\u7A97\u53E3\u5DF2\u7ECF\u4E0D\u5728\u4E86\uFF1A\u5148 desktop open \u5B83");
     AutomationElement root;
     try { root = AutomationElement.FromHandle(handle); }
     catch (Exception failure) { throw new Exception("\u62FF\u4E0D\u5230\u8FD9\u4E2A\u7A97\u53E3\u7684\u754C\u9762\u5143\u7D20\uFF08\u7A97\u53E3\u53EF\u80FD\u6B63\u5FD9\uFF0C\u6216\u4E0D\u5141\u8BB8 UIA\uFF09\uFF1A" + failure.Message + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C"); }
@@ -660,14 +805,42 @@ public static class Desk {
       string title = "";
       try { title = UiaText(root.Current.Name); } catch (ElementNotAvailableException) { }
       UiaWalk(root, "", 0, limit, rows, truncated);
+      // Remember what each ref pointed at, so a later action can find the same control after the tree shifted.
+      uiaIdentities[hwnd] = new Dictionary<string, UiaIdent>();
+      foreach (var row in rows) {
+        UiaRemember(hwnd, (string)row["ref"], (string)row["automationId"], (string)row["name"], (string)row["role"]);
+      }
       inner = new Dictionary<string, object>();
       inner["hwnd"] = hwnd;
       inner["name"] = title;
       inner["count"] = rows.Count;
       inner["truncated"] = truncated[0];
       inner["elements"] = rows;
+    } else if (op == "getText") {
+      var element = UiaResolveOrRelocate(hwnd, root, refPath);
+      string how;
+      string text = UiaReadText(element, out how);
+      inner = new Dictionary<string, object>();
+      inner["op"] = op;
+      inner["ref"] = refPath;
+      try { inner["name"] = UiaText(element.Current.Name); } catch (Exception) { inner["name"] = ""; }
+      try { inner["role"] = UiaRoleOf(element.Current); } catch (Exception) { inner["role"] = ""; }
+      inner["text"] = text;
+      inner["how"] = how;
+      inner["has"] = text != null;
+    } else if (op == "wait") {
+      // wait takes value "gone" to wait for disappearance; anything else waits for presence. timeout is passed in max (ms).
+      string want = (value as string) == "gone" ? "gone" : "present";
+      int timeoutMs = max <= 0 ? 5000 : (max > 10000 ? 10000 : max);
+      bool reached = UiaWaitFor(root, refPath, want, timeoutMs);
+      inner = new Dictionary<string, object>();
+      inner["op"] = op;
+      inner["ref"] = refPath;
+      inner["want"] = want;
+      inner["reached"] = reached;
+      inner["waited"] = timeoutMs;
     } else {
-      inner = UiaAction(root, op, refPath, value);
+      inner = UiaAction(root, hwnd, op, refPath, value);
     }
     var answer = new Dictionary<string, object>();
     answer["uia"] = inner;
@@ -690,7 +863,9 @@ public static class Desk {
     worker.IsBackground = true;
     worker.SetApartmentState(ApartmentState.STA);
     worker.Start();
-    if (!worker.Join(UiaTimeoutMs)) {
+    // A wait op is allowed to run for its own (bounded) timeout plus a little slack; everything else keeps the hard 10s cap.
+    int joinMs = kind == "wait" ? (max <= 0 ? 5000 : (max > 10000 ? 10000 : max)) + 2000 : UiaTimeoutMs;
+    if (!worker.Join(joinMs)) {
       if (kind == "list") throw new Exception("UIA \u8BFB\u53D6\u754C\u9762\u5143\u7D20 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u5148 desktop shot \u770B\u4E00\u773C");
       throw new Exception("UIA \u64CD\u4F5C 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u8FD9\u4E00\u6B65\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u5148 desktop shot \u770B\u4E00\u773C");
     }
@@ -1491,6 +1666,17 @@ function Run($op, $a) {
     }
     'openfile' { Start-Process -FilePath ([string]$a.file); return @{} }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return @{} }
+    # Clipboard: get reads the user's shared text, set replaces it, paste posts WM_PASTE to the window's focused control.
+    'clipget' {
+      $text = [Desk]::ClipGet()
+      if ($null -eq $text) { return @{ present = $false; text = '' } }
+      return @{ present = $true; text = $text }
+    }
+    'clipset' {
+      if (-not [Desk]::ClipSet([string]$a.text)) { throw 'CLIPBOARD_BUSY' }
+      return @{}
+    }
+    'paste' { [Desk]::Paste([long]$a.hwnd); return @{} }
     'key' { [Desk]::Key([long]$a.hwnd, [int]$a.vk, [int[]]@($a.modifiers | Where-Object { $null -ne $_ }), [int]$a.hold); return @{} }
     'restore' { return @{ restored = [Desk]::Restore([long]$a.hwnd) } }
     'refocus' { return @{ refocused = [Desk]::Refocus([long]$a.hwnd) } }

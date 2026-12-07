@@ -39,10 +39,10 @@ const value = (v: unknown) => ({ result: { value: v } });
 test('open takes its listener away when the navigation fails', async () => {
   const { cdp, listeners } = fakeCdp(method => method === 'Page.navigate' ? { errorText: 'net::ERR_NAME_NOT_RESOLVED' } : {});
   await assert.rejects(createPage(cdp).open('https://nowhere.invalid/'), /打不开/);
-  assert.equal(listeners.size, 0);
+  assert.equal(listeners.size, 1, 'only the permanent dialog listener is left; the navigation listener is gone');
   const thrown = fakeCdp(method => { if (method === 'Page.navigate') throw new Error('gone'); return {}; });
   await assert.rejects(createPage(thrown.cdp).open('https://x/'), /gone/);
-  assert.equal(thrown.listeners.size, 0);
+  assert.equal(thrown.listeners.size, 1);
 });
 
 test('a wait that runs out says what went wrong last', async () => {

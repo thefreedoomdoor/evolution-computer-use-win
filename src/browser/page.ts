@@ -5,12 +5,16 @@ import type { Anchor, Condition, ExtractSpec, Target } from '../procedures/forma
 export interface Control { ref: number; role: string; name: string; view: boolean; value: string }
 interface Snapshot { url: string; title: string; controls: Control[]; text: string }
 export type Row = Record<string, string>;
+/** A JavaScript dialog (alert/confirm/prompt/beforeunload) that opened; the tool dismisses it so the page keeps working. */
+export interface DialogNote { type: string; message: string; accepted: boolean; prompt?: string }
 
 /** Everything one tab can do; the procedure engine's `Driver` is the anchor-only part of it. */
 export interface Page {
   open(url: string): Promise<void>;
   read(options?: { page?: number; ref?: number }): Promise<string>;
   brief(): Promise<string>;
+  /** Just the current page's `title · url`, read cheaply; the same first line brief() gives, without walking the DOM. */
+  location(): Promise<string>;
   click(target: Target): Promise<void>;
   type(target: Target, text: string): Promise<void>;
   press(key: string): Promise<void>;
@@ -21,6 +25,8 @@ export interface Page {
   evaluate(script: string, args: Record<string, unknown>): Promise<unknown>;
   shot(): Promise<Buffer>;
   bringToFront(): Promise<void>;
+  /** JavaScript dialogs that opened since the last call; each was already dismissed so the page does not hang. */
+  takeDialogs(): DialogNote[];
 }
 
 const PER_PAGE = 40, TEXT_BUDGET = 1200;
@@ -53,12 +59,30 @@ export function formatRead(snapshot: Snapshot, page = 1, perPage = PER_PAGE, tex
 export function createPage(cdp: Cdp): Page {
   // A new document restarts the page's numbering; carrying the highest number seen keeps an old number from ever naming another element.
   let highest = 0;
+  /** The last brief() and the URL it was taken at: a step that did not navigate reuses it instead of re-walking the DOM. */
+  let briefCache: { url: string; text: string } | undefined;
+  // A JS dialog blocks the page until it is answered; left alone it hangs every later Runtime.evaluate until the CDP
+  // timeout. Answer it as a person dismissing a stray popup (Cancel for confirm/prompt, OK for alert), and keep it so the
+  // tool can tell the agent what it said — accepting a confirm could trigger the action the dialog was asking about.
+  const dialogs: DialogNote[] = [];
+  cdp.on((method, params) => {
+    if (method !== 'Page.javascriptDialogOpening') return;
+    const type = typeof params.type === 'string' ? params.type : 'alert';
+    const message = typeof params.message === 'string' ? params.message : '';
+    const accept = type === 'alert' || type === 'beforeunload';
+    dialogs.push({ type, message, accepted: accept });
+    void cdp.send('Page.handleJavaScriptDialog', { accept }).catch(() => { /* the dialog already closed */ });
+  });
   async function call<T>(expression: string): Promise<T> {
     const result = await cdp.send<{ result: { value?: unknown }; exceptionDetails?: { text: string; exception?: { description?: string } } }>('Runtime.evaluate', {
       expression: `(() => {window.__evolutionCUBase = ${highest};${PAGE_LIB};\nreturn (${expression});\n})()`, returnByValue: true, awaitPromise: true,
     });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value as T;
+  }
+  async function locationText(): Promise<string> {
+    const here = await call<{ title: string; url: string }>('({ title: document.title, url: location.href })');
+    return `${here.title || '（无标题）'} · ${here.url}`;
   }
   async function snapshot(ref?: number): Promise<Snapshot> {
     if (ref !== undefined && !Number.isSafeInteger(ref)) throw new Error(`编号 ${String(ref)} 不是有效的元素编号`);
@@ -91,7 +115,16 @@ export function createPage(cdp: Cdp): Page {
       } finally { release(); }
     },
     async read({ page = 1, ref } = {}) { return formatRead(await snapshot(ref), page); },
-    async brief() { return formatRead(await snapshot(), 1, 15, 300); },
+    async brief() {
+      // Within one URL the controls and text only change when the page itself does something; a click that navigates
+      // changes the URL, so the cache is keyed by URL and a no-op step reuses the last brief instead of re-walking the DOM.
+      const here = await locationText();
+      if (briefCache && briefCache.url === here) return briefCache.text;
+      const text = formatRead(await snapshot(), 1, 15, 300);
+      briefCache = { url: here, text };
+      return text;
+    },
+    async location() { return await locationText(); },
     async click(target) {
       const { x, y } = await pointOf(target);
       await mouse('mouseMoved', x, y, { button: 'none', clickCount: 0 });
@@ -136,5 +169,6 @@ export function createPage(cdp: Cdp): Page {
     },
     async shot() { return Buffer.from((await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' })).data, 'base64'); },
     async bringToFront() { await cdp.send('Page.bringToFront'); },
+    takeDialogs() { return dialogs.splice(0, dialogs.length); },
   };
 }

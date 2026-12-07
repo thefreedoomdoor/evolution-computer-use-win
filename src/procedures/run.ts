@@ -19,7 +19,7 @@ export interface Driver {
 /** What replaying a desktop operation needs: the agent's `desktop` hands, each action answered with a fresh picture. */
 export interface Hands { act(input: DesktopInput): Promise<DesktopResult> }
 export type Args = Record<string, string | number | boolean>;
-export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string };
+export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string };
 export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure;
 /** One of the versions the agent replaced, kept as `<name>.v<n>.json`. */
 export interface KeptVersion { procedure: Procedure; version: number }
@@ -78,6 +78,17 @@ export function describeStep(step: Step | DesktopStep): string {
   return '页面脚本';
 }
 
+/** The name of the control a step was looking for, when it names one by anchor (not by pixel): for a "did you mean". */
+export function stepWanted(step: Step | DesktopStep): string | undefined {
+  let anchor: Anchor | undefined;
+  if ('click' in step) anchor = 'x' in step.click ? undefined : step.click;
+  else if ('type' in step) anchor = 'into' in step.type ? step.type.into : undefined;
+  else if ('extract' in step) anchor = step.extract.list;
+  else if ('wait' in step) anchor = ('anchor' in step.wait) ? (step.wait as Condition).anchor : undefined;
+  else if ('check' in step) anchor = step.check.anchor;
+  return anchor?.name?.trim() || undefined;
+}
+
 /**
  * Replays the agent's steps without the model: the first one that fails stops the run and says where, never retried. Coming up
  * empty is failing too, unless the step allows it, so a broken tool is never read as "nothing new".
@@ -118,7 +129,7 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Dri
       if (signal?.aborted) throw error;
       const page = await driver.brief().catch(() => '（读不到当前页面）');
       // A failed outward step may still have gone out: it counts as done.
-      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page };
+      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}) };
     }
   }
   return { ok: true, rows, values };
@@ -192,6 +203,42 @@ export function failureText(path: string, result: Failure): string {
   return `${path} 没跑通：第 ${result.step} 步（${result.action}）${result.error}。`
     + (result.outwardDone ? `这一步或之前有向外的动作，可能已经发出，先看页面确认，不要直接重跑；确认之后再把它修好存成新版。` : `还没有任何向外的动作。${REPAIR_NOW}`)
     + `\n当前页面：\n${result.page}`;
+}
+
+/** Two strings' shared adjacent-character pairs, as a 0..1 Dice ratio; used to find the closest control a broken anchor meant. */
+function diceRatio(a: string, b: string): number {
+  if (!a || !b) return 0;
+  const pairs = (word: string) => { const chars = [...word]; return new Set(chars.slice(1).map((ch, i) => chars[i]! + ch)); };
+  const x = pairs(a), y = pairs(b);
+  const shared = [...x].filter(pair => y.has(pair)).length;
+  return (2 * shared) / (x.size + y.size || 1);
+}
+
+/**
+ * A broken step usually named a control that moved or was renamed. Given the page brief the failure already captured
+ * (`[ref] role name` lines), find the visible control whose name is closest to the anchor the step was looking for, so
+ * the agent has a concrete "did you mean…" instead of only "not found".
+ */
+export function nearestControl(page: string, wanted: string): { ref: string; role: string; name: string } | undefined {
+  const want = wanted.trim();
+  if (!want) return undefined;
+  const rows = page.split('\n').map(line => /^\[(\d+)\]\s+(\S+)\s+(.*)$/u.exec(line)).filter((m): m is RegExpExecArray => m !== null)
+    .map(m => ({ ref: m[1]!, role: m[2]!, name: m[3]!.replace(/（屏外）$/u, '').replace(/\s*=\s*.*$/u, '').trim() }));
+  let best: { ref: string; role: string; name: string } | undefined, bestScore = 0;
+  for (const row of rows) {
+    const score = diceRatio(want, row.name);
+    if (score > bestScore) { bestScore = score; best = row; }
+  }
+  return bestScore >= 0.5 ? best : undefined;
+}
+
+/** A failure plus, when the page still shows something close to what the step wanted, a "did you mean" hint. */
+export function failureWithHint(path: string, result: Failure, wanted?: string): string {
+  const base = failureText(path, result);
+  if (!wanted || result.outwardDone) return base;
+  const near = nearestControl(result.page, wanted);
+  if (!near) return base;
+  return `${base}\n最接近的控件：[${near.ref}] ${near.role} ${near.name}（这一步找的是「${wanted}」）。`;
 }
 
 /** Cuts by characters, not UTF-16 units, so an emoji is never split. */

@@ -21,7 +21,7 @@ export function createBrowser(deps: {
   const find = deps.find ?? (() => findBrowser()), running = deps.running ?? runningPort, launch = deps.launch ?? launchBrowser;
   const targets = deps.targets ?? pageTargets, open = deps.open ?? (port => newTarget(port)), close = deps.close ?? closeTarget, connect = deps.connect ?? (url => connectCdp(url));
   const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? 120_000, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
-  let main: { cdp: Cdp; page: Page } | undefined;
+  let main: { cdp: Cdp; page: Page; id: string } | undefined;
   /** Bumped on every stop and cancellation, so a connection that finishes late knows it is no longer wanted. */
   let generation = 0;
 
@@ -51,11 +51,14 @@ export function createBrowser(deps: {
     const mine = generation;
     const cdp = await reach(async () => {
       const at = await port();
-      const target = (await targets(at))[0] ?? await open(at);
-      return await connect(target.webSocketDebuggerUrl);
+      const list = await targets(at);
+      // Prefer a real page over a leftover about:blank; a window.open'd tab may sort first and be blank.
+      const target = list.find(entry => entry.url && entry.url !== 'about:blank') ?? list[0] ?? await open(at);
+      const connection = await connect(target.webSocketDebuggerUrl);
+      return { connection, id: target.id };
     });
-    if (mine !== generation || queue.stopped) { cdp.close(); throw new Error('浏览器操作已取消'); }
-    main = { cdp, page: createPage(cdp) };
+    if (mine !== generation || queue.stopped) { cdp.connection.close(); throw new Error('浏览器操作已取消'); }
+    main = { cdp: cdp.connection, page: createPage(cdp.connection), id: cdp.id };
     return main.page;
   }
   /** One operation on the main tab. */
@@ -83,6 +86,29 @@ export function createBrowser(deps: {
     },
     /** Brings its window forward, for the user to scan a login code or watch. */
     show(): Promise<void> { return run(page => page.bringToFront()); },
+    /** The browser's open tabs (a window.open/popup included), current one marked, so the agent can see and switch. */
+    tabs(): Promise<{ id: string; title: string; url: string; current: boolean }[]> {
+      return inQueue(async () => {
+        const at = await reach(port);
+        const list = await reach(() => targets(at));
+        const currentId = main && !main.cdp.closed ? main.id : undefined;
+        return list.map(entry => ({ id: entry.id, title: entry.title || '（无标题）', url: entry.url, current: entry.id === currentId }));
+      }, dropMain);
+    },
+    /** Makes one of `tabs()` the tab the page tools act on; a new or popup tab is adopted here. */
+    switchTab(id: string): Promise<void> {
+      return inQueue(async () => {
+        const at = await reach(port);
+        const list = await reach(() => targets(at));
+        const target = list.find(entry => entry.id === id);
+        if (!target) throw new Error(`没有编号为 ${id} 的标签页了，先 page_tabs 看当前的标签页`);
+        if (main && main.id === id && !main.cdp.closed) return;
+        dropMain();
+        const cdp = await reach(() => connect(target.webSocketDebuggerUrl));
+        main = { cdp, page: createPage(cdp), id };
+        await cdp.send('Page.bringToFront');
+      }, dropMain);
+    },
     status(): BrowserStatus {
       const binary = find() ?? null;
       return { state: !binary ? 'missing' : main && !main.cdp.closed ? 'running' : 'stopped', binary };

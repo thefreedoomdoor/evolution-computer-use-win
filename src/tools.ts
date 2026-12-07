@@ -6,7 +6,7 @@ import type { Browser } from './browser/browser.ts';
 import type { ProcedureLibrary } from './procedures/library.ts';
 import { catalogText } from './procedures/catalog.ts';
 import { messageRecords, type MessageSink } from './procedures/messages.ts';
-import { checkArgs, cut, failureText, fallbackText, noteRun, resultText, runVersions, type Args } from './procedures/run.ts';
+import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, runVersions, type Args } from './procedures/run.ts';
 import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap } from './procedures/format.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { DESKTOP_MODES, isDesktopMode, type DesktopMode } from './desktop/mode.ts';
@@ -16,14 +16,14 @@ const REASON = { type: 'string' as const, description: '为什么做这一步，
 
 const POLICY_NOTE = '按应用设置的前后台策略优先于当前模式：策略要前台的程序会先申请管理员权限，用户拒绝时这一步失败；策略要后台的程序只把输入投给它的窗口。';
 
-const DESKTOP_NOTE = `操作用户的电脑（后台模式）：看当前窗口的截图，按图上的像素操作；输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。以管理员权限运行的程序（很多游戏）后台够不着，要用就请用户切到前台模式。action 取一种：open（app 写程序名，打开它当作当前窗口，托盘里的会点开；path 写 exe 启动它；file 写文档用默认程序打开；url 写网址，用 agent 自己的后台浏览器（CDP，独立窗口）打开并截它的窗口，不碰用户已开的 Edge/Chrome、不抢焦点；不写就列出开着的窗口）｜shot（再截一张）｜click（x、y 是截图上的像素；double 双击，right 右键，hold 按住几秒是长按）｜drag（从 x、y 按住拖到 x2、y2 松开；hold 先按住几秒再拖，right 用右键）｜type（text；给 x、y 就先点那里；submit 再回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（截图上 x、y 到 x2、y2 放大看）｜record（看视频这类会动的：先让它播起来，录 seconds 秒，最多 600；every 每几秒一帧，默认 1；pause 为 false 时录完不暂停）｜stop（停下正在录的）｜review（看录好的：不带参数看全片，from、to 细看一段，at 看某一秒）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）用的另一条路：op=list 先列出窗口里的控件和编号 ref，可给 max 限数量；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（字符串，可为空）。由你按应用自己选，工具不会自动切换，也不会因此抢前台）。每步之后都有新截图，自己看做对了没有；没反应就换个办法，别重复同一下。如果这个程序不处理后台模拟输入（例如 Java/AWT 程序只认真实鼠标键盘），先试 uia：op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，不要改用命令行，也不要自行切到前台；先停下来征得用户同意，再让对方把该应用策略设为“只能前台”，或切到前台模式。每一步都可以给 reason（为什么做这一步），它会写进用户能看的审计。`;
+const DESKTOP_NOTE = `操作用户的电脑（后台模式）：看当前窗口的截图，按图上的像素操作；输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。以管理员权限运行的程序（很多游戏）后台够不着，要用就请用户切到前台模式。action 取一种：open（app 写程序名，打开它当作当前窗口，托盘里的会点开；path 写 exe 启动它；file 写文档用默认程序打开；url 写网址，用 agent 自己的后台浏览器（CDP，独立窗口）打开并截它的窗口，不碰用户已开的 Edge/Chrome、不抢焦点；不写就列出开着的窗口）｜shot（再截一张）｜click（x、y 是截图上的像素；double 双击，right 右键，hold 按住几秒是长按）｜drag（从 x、y 按住拖到 x2、y2 松开；hold 先按住几秒再拖，right 用右键）｜type（text；给 x、y 就先点那里；submit 再回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（截图上 x、y 到 x2、y2 放大看）｜record（看视频这类会动的：先让它播起来，录 seconds 秒，最多 600；every 每几秒一帧，默认 1；pause 为 false 时录完不暂停）｜stop（停下正在录的）｜review（看录好的：不带参数看全片，from、to 细看一段，at 看某一秒）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）用的另一条路：op=list 先列出窗口里的控件和编号 ref，可给 max 限数量；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（字符串，可为空）；op=getText 读控件当前的文字/值；op=wait 等控件出现（value 省略）或消失（value="gone"），max 是等待秒数（默认 5，最多 10）。由你按应用自己选，工具不会自动切换，也不会因此抢前台）｜clipboard（op=get 读剪贴板里的文字；op=set 带 text 替换剪贴板内容——这会改用户共享的剪贴板，理由里说明为什么）｜paste（把剪贴板内容粘贴进当前窗口的输入框；可先给 x、y 点一下，submit 再回车）。每步之后都有新截图，自己看做对了没有；没反应就换个办法，别重复同一下。如果这个程序不处理后台模拟输入（例如 Java/AWT 程序只认真实鼠标键盘），先试 uia：op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，不要改用命令行，也不要自行切到前台；先停下来征得用户同意，再让对方把该应用策略设为“只能前台”，或切到前台模式。每一步都可以给 reason（为什么做这一步），它会写进用户能看的审计。`;
 /** Foreground mode: the same actions over the whole screen with the real mouse and keyboard. */
 const SCREEN_NOTE = `操作用户的电脑（前台模式）：用户把电脑交给了你。看整个屏幕的截图，用真的鼠标键盘按图上的像素操作，游戏和管理员程序也能用；用户的鼠标会跟着动。用户连按两下 Esc 或点屏幕顶上的「停下」就停。action 和后台模式一样：open（把程序放到最前面，没开的会启动；path 写 exe 启动它；file 写文档用默认程序打开；url 写网址交给浏览器打开；不写 app 就列出窗口）｜close（关闭当前窗口）｜move（x、y 只移动鼠标不点击）｜shot｜click（x、y，double、right，hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住几秒，right）｜type（text，可先给 x、y，submit）｜press（key：${DESKTOP_KEYS}；hold 按住几秒，比如游戏里按住 w 走路）｜scroll（direction，可加 x、y）｜zoom（x、y 到 x2、y2）｜record（seconds、every、pause）｜stop｜review（from、to 或 at）。走通的步骤可以 procedure_save 存成 where:"screen" 的操作，以后在前台模式下用 procedure_run 回放。每一步都可以给 reason（为什么做这一步），它会写进用户能看的审计。`;
 
 export const FORMAT_NOTE = '格式不对时保存会被拒绝并说明哪里不对。文件是 JSON：name（操作名，中文也行，不含 / 和 .）、category（分类，比如 wechat、bilibili）、description、params（{名字:{type,required?}}）、steps。步骤各取一种：open｜click｜type {into,text}｜press｜wait {text|anchor|url,seconds?}｜check｜extract {list,fields,limit?}｜script（可 return，as 存成值）。锚点 {role?,name?,text?,css?,nth?（从 0 数）}，role、name 用 page_read 里看到的；extract 的字段可以只写 attr，读列表项自己。文字里的 {{参数}} 会代入。会向外发出的步骤标 outward:true。extract 一条都没有、某个字段每条都空、带 as 的 script 结果为空，都算没跑通；本来就可能为空的（比如没有未读）在那一步加 allowEmpty:true。check 最多等 3 秒。没跑通而且还没有向外的动作时，会依次试最近 2 个旧版本。onAlarm:true 表示例行操作，procedure_routines 时自动跑（不能有必填参数和 outward 步骤）；summary 可用 {{as 名}} 和 {{count}}。messages 把 extract 的字段记成消息：channel、conversationType 写死，accountId、conversationId、messageId、speakerId、content 必填，其余可选，都是 {{字段}} 模板，outgoing 算出 true 表示是你自己发的。\n用户电脑上用 desktop 走通的：后台模式写 where:"desktop"，前台模式写 where:"screen"（只能在前台模式下跑）。步骤各取一种：open（程序名或窗口标题，比如「微信」「朋友圈」）｜click {x,y,double?,right?,hold?}｜drag {x,y,x2,y2,right?,hold?}｜type {text,x?,y?}｜press（同 desktop 的按键，可加 hold）｜scroll {direction,x?,y?}｜wait {seconds}；每一步都能加 reason（为什么做，写进审计）。x、y 是 desktop 截图上的像素（desktop 是窗口的截图，screen 是整个屏幕的截图），大小变了会按比例跟着变。回放时步与步之间不停，手动做时等过的地方（点完才弹出的窗口）要写 wait。不能用 onAlarm、summary、messages。跑完会给最后一张截图，自己看做成了没有。';
 
 export interface ToolsDeps {
-  browser: Pick<Browser, 'run'>; library: ProcedureLibrary;
+  browser: Pick<Browser, 'run'> & Partial<Pick<Browser, 'tabs' | 'switchTab'>>; library: ProcedureLibrary;
   /** Where what procedures read as messages is filed; without one the rows are only returned. */
   messages?: MessageSink;
   /** Background mode: one window, posted input. */
@@ -56,21 +56,48 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   const whole = (value: unknown, message: string) => { if (!Number.isSafeInteger(value) || (value as number) < 1) throw new Error(message); return value as number; };
   const REF = 'ref 是 page_read 里方括号中的编号';
   const ref = (value: unknown) => ({ ref: whole(value, REF) });
-  const where = (page: Page) => page.brief().then(text => text.split('\n')[0]);
+  const where = (page: Page) => page.location();
+  // A JS dialog blocks the page; it was already dismissed (confirm/prompt as Cancel, alert as OK) so the agent is told
+  // what it said rather than left to wonder why a step did nothing.
+  const dialogNote = (page: Page) => {
+    const notes = page.takeDialogs();
+    if (!notes.length) return '';
+    const said = (note: { type: string; message: string; accepted: boolean }) => {
+      const verb = note.type === 'beforeunload' ? '离开页面确认框' : note.type === 'confirm' ? '确认框' : note.type === 'prompt' ? '输入框' : '提示框';
+      return `${verb}「${note.message || '（没有文字）'}」${note.accepted ? '已点确定' : '已点取消'}`;
+    };
+    return `\n页面弹出了${notes.map(said).join('；')}。`;
+  };
   const page: ToolSpec[] = [
     defineTool({ name: 'page_open', description: '在专用浏览器里打开一个地址（浏览器没开会先打开它，窗口在桌面上，不用用户的鼠标键盘），返回页面上的元素和文字，同 page_read。要登录时请用户在那个窗口里扫码或输入，登录态会留下。', parameters: { url: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); return p.read(); }); } }),
+      execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); return (await p.read()) + dialogNote(p); }); } }),
+    ...(deps.browser?.tabs && deps.browser?.switchTab ? [
+      defineTool({ name: 'page_tabs', description: '列出浏览器里开着的标签页（包括网页自己弹出的新窗口），标出当前在操作的那个；再用 page_switch 切过去。', parameters: { reason: REASON },
+        execute: async () => {
+          const tabs = await deps.browser.tabs!();
+          if (!tabs.length) return '浏览器里没有标签页。';
+          return tabs.map((tab, index) => `${index + 1}. ${tab.current ? '【当前】' : ''}${tab.title} · ${tab.url}`).join('\n');
+        } }),
+      defineTool({ name: 'page_switch', description: '切换当前操作的标签页。index 是 page_tabs 列出的序号（从 1 开始）；新弹出/打开的窗口也能这样接管。', parameters: { index: { type: 'integer', required: true }, reason: REASON },
+        execute: async ({ index }) => {
+          const tabs = await deps.browser.tabs!();
+          const wanted = whole(index, 'index 是 page_tabs 里的序号，从 1 开始');
+          if (wanted > tabs.length) throw new Error(`只有 ${tabs.length} 个标签页，没有第 ${wanted} 个`);
+          await deps.browser.switchTab!(tabs[wanted - 1].id);
+          return `已切到「${tabs[wanted - 1].title}」· ${tabs[wanted - 1].url}`;
+        } }),
+    ] : []),
     defineTool({ name: 'page_read', description: '读当前页面：每个可操作元素一行，[编号] 角色 名称；编号在页面不跳转时一直有效。page 翻看更多元素，ref 只看某个元素里面。之后附可见文字（截断）。', parameters: { page: { type: 'integer' }, ref: { type: 'integer' }, reason: REASON },
       execute: async ({ page: index, ref: scope }) => {
         const options = { ...(index === undefined ? {} : { page: whole(index, 'page 应该是 1 以上的整数') }), ...(scope === undefined ? {} : ref(scope)) };
         return run(p => p.read(options));
       } }),
     defineTool({ name: 'page_click', description: '点 page_read 给出的编号。', parameters: { ref: { type: 'integer', required: true }, reason: REASON },
-      execute: async args => { const target = ref(args.ref); return run(async p => { await p.click(target); return `已点击 [${args.ref}]，现在：${await where(p)}`; }); } }),
+      execute: async args => { const target = ref(args.ref); return run(async p => { await p.click(target); return `已点击 [${args.ref}]，现在：${await where(p)}${dialogNote(p)}`; }); } }),
     defineTool({ name: 'page_type', description: '在编号对应的输入框里输入文字（整段输入，中文也行），框里原有的内容会被替换；submit 为 true 时再按回车。', parameters: { ref: { type: 'integer', required: true }, text: { type: 'string', required: true }, submit: { type: 'boolean' }, reason: REASON },
-      execute: async args => { const target = ref(args.ref); return run(async p => { await p.type(target, args.text); if (args.submit) await p.press('Enter'); return `已输入，现在：${await where(p)}`; }); } }),
+      execute: async args => { const target = ref(args.ref); return run(async p => { await p.type(target, args.text); if (args.submit) await p.press('Enter'); return `已输入，现在：${await where(p)}${dialogNote(p)}`; }); } }),
     defineTool({ name: 'page_press', description: `按一个键：${PAGE_KEYS.join('、')}。`, parameters: { key: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ key }) => run(async p => { await p.press(key); return `已按 ${key}，现在：${await where(p)}`; }) }),
+      execute: async ({ key }) => run(async p => { await p.press(key); return `已按 ${key}，现在：${await where(p)}${dialogNote(p)}`; }) }),
     defineTool({ name: 'page_scroll', description: '滚动一屏左右：direction 为 up 或 down；给 ref 就在那个元素上滚。', parameters: { direction: { type: 'string', required: true }, ref: { type: 'integer' }, reason: REASON },
       execute: async args => {
         if (args.direction !== 'up' && args.direction !== 'down') throw new Error('direction 只能是 up 或 down');
@@ -203,7 +230,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     const { result, ran, fallback } = outcome;
     const images: Image[] = last ? [{ ...last, caption: '这是操作跑完时用户电脑上的截图。' }] : [];
     const seen = last ? '\n最后一张截图附在结果里，看看做成了没有。' : '';
-    if (!result.ok) return { text: failureText(path, result) + seen, images };
+    if (!result.ok) return { text: failureWithHint(path, result, result.wanted) + seen, images };
     if (procedure.where !== undefined) return { text: '做完了。' + (fallback ? `（${fallbackText(fallback)}趁现在用 desktop 把最新版走通再存。）` : '') + (seen || '（没有截图，用 desktop shot 看看结果）'), images };
     // The version that ran declares what it read, and its own arguments are what fill the records.
     const messages = ran.messages && result.rows.length ? await filed(path, ran.messages, result.rows, checkArgs(ran, input)) : '';

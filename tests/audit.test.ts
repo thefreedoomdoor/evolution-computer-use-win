@@ -235,3 +235,42 @@ test('an audit that is turned off, or already closed, writes nothing and breaks 
   audit.record(entry({ action: 'open', app: '微信' }));
   assert.equal(rows(join(on.root, dayName(NOON))).length, 1, 'closed audits keep quiet');
 });
+test('maxLogMB: the oldest day files go first once the day logs are too big in total', () => {
+  const s = setup({ auditLog: { maxLogMB: 1, retentionDays: 365 } });
+  // Three past day files, each ~0.6MB; today's file must never be dropped even when it alone exceeds the cap.
+  const stamp = (back: number) => { const at = new Date(); at.setDate(at.getDate() - back); return join(s.root, dayName(at)); };
+  const body = 'x'.repeat(600 * 1024) + '\n';
+  for (const back of [3, 2, 1]) writeFileSync(stamp(back), body, 'utf8');
+  const todayFile = join(s.root, dayName(new Date()));
+  writeFileSync(todayFile, body, 'utf8');
+  const audit = createAudit();
+  // 1MB cap over ~1.8MB of past files: the two oldest go, the newest past day (0.6MB) fits.
+  assert.ok(!existsSync(stamp(3)), 'the oldest day file is gone');
+  assert.ok(!existsSync(stamp(2)), 'the next oldest is gone too');
+  assert.ok(existsSync(stamp(1)), 'the newest past day fits under the cap');
+  assert.ok(existsSync(todayFile), "today's file is never pruned while it is being written");
+  audit.close();
+});
+
+test('maxLogMB: 0 disables the total-size cap', () => {
+  const s = setup({ auditLog: { maxLogMB: 0, retentionDays: 365 } });
+  // A recent past day (so retentionDays keeps it) that is large; with the cap off it must survive.
+  const at = new Date(); at.setDate(at.getDate() - 2);
+  const old = join(s.root, dayName(at));
+  writeFileSync(old, 'x'.repeat(2 * 1024 * 1024) + '\n', 'utf8');
+  const audit = createAudit();
+  assert.ok(existsSync(old), 'with the cap off, a large old day file is left alone');
+  audit.close();
+});
+
+test('maxLogMB: nothing is dropped while the total is under the cap', () => {
+  const s = setup({ auditLog: { maxLogMB: 200, retentionDays: 365 } });
+  const at = new Date(); at.setDate(at.getDate() - 2);
+  const a = join(s.root, dayName(at));
+  const b = join(s.root, 'audit-2020-01-02.jsonl');
+  writeFileSync(a, '{}\n', 'utf8');
+  writeFileSync(b, '{}\n', 'utf8');
+  const audit = createAudit();
+  assert.ok(existsSync(a), 'small recent files well under 200MB are untouched');
+  audit.close();
+});

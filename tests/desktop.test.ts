@@ -12,9 +12,11 @@ const START_MENU = [{ name: '微信', appId: 'D:\\微信\\Weixin\\Weixin.exe' },
 /** The Windows helper as it answered on the partner's computer: pictures are 1280 wide of a 1600-pixel client area. */
 function fake(windows: typeof WECHAT[], overrides: Record<string, (args: Args) => Args> = {}) {
   const calls: [string, Args][] = [];
+  let picture = 0;
   const answers: Record<string, (args: Args) => Args> = {
     windows: () => ({ windows, foreground: TERMINAL.hwnd }),
-    shot: args => { writeFileSync(String(args.file), 'png'); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280 }; },
+    // Each picture differs, the way real screenshots do; identical bytes would (correctly) trip the unchanged-screen hint.
+    shot: args => { writeFileSync(String(args.file), `png${++picture}`); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280 }; },
     cursor: () => ({ cursor: [10, 20] }),
     tray: () => ({ result: 'missing', cursor: [10, 20] }),
     apps: () => ({ apps: START_MENU }),
@@ -34,7 +36,7 @@ test('an open window is pictured; her pixels are mapped to the window and she se
   const s = setup();
   const opened = await s.desktop.act({ action: 'open', app: '微信' });
   assert.match(opened.text, /^微信 的截图附在结果里（1280×1024）。按图上的像素用 desktop click 带 x、y/);
-  assert.deepEqual(opened.image, { data: Buffer.from('png'), mediaType: 'image/png' });
+  assert.match(String(opened.image!.data), /^png\d+$/);
   assert.equal(s.calls.find(([op]) => op === 'shot')![1].hwnd, WECHAT.hwnd);
   const clicked = await s.desktop.act({ action: 'click', x: 200, y: 400 });
   assert.deepEqual(s.calls.find(([op]) => op === 'click')![1], { hwnd: WECHAT.hwnd, x: 250, y: 500, right: false, count: 1, hold: 0 });

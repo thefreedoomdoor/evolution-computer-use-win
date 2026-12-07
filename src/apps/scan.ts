@@ -21,6 +21,8 @@ const DEFAULT_BUDGET_MS = 12000;
 const DEFAULT_MAX_EXE = 6000;
 const MAX_DEPTH = 4;
 const SCRIPT_TIMEOUT_MS = 20000;
+/** 只有 appId 的条目（UWP/Store）无法按 exe 验活；这次 L1 没再看到、又超过这么久没见，就当作已卸载。默认 14 天。 */
+const APPID_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** 明显不是应用、且遍历很贵的目录。 */
 const SKIP_DIRECTORIES = new Set([
@@ -207,7 +209,7 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
   const carriedCandidates: Candidate[] = [];
   if (previous) {
     for (const entry of previous.apps) {
-      const alive = entry.exe ? safeExists(entry.exe) : true; // appId 无法验活，视为有效
+      const alive = entry.exe ? safeExists(entry.exe) : true; // appId 无法验活，交给 L1 复核
       if (!alive) continue;
       carriedCandidates.push(entryToCandidate(entry));
     }
@@ -218,12 +220,34 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
 
   // L1：快速系统来源。
   let l1Candidates: Candidate[] = [];
+  let l1Ok = false;
   try {
     const output = options.powershell ? await options.powershell() : await runScanScript();
     l1Candidates = parseScanOutput(parseJsonObject(output));
+    l1Ok = true;
     log(`L1 系统来源：${l1Candidates.length} 条候选`);
   } catch (error) {
     log(`L1 扫描失败（继续）：${(error as Error).message}`);
+  }
+
+  // 无 exe 的条目（UWP/Store 应用只有 appId）没法验活，旧代码把它们当成永远存在。现在 L1 成功时，用这次
+  // 开始菜单/Store 的真实结果复核：这次没再出现、且已超过 TTL 没被看到的 appId 条目视为已卸载，丢弃。
+  if (l1Ok) {
+    const seenIds = new Set(l1Candidates.filter(c => c.appId).map(c => c.appId!.toLowerCase()));
+    const cutoff = Date.now() - APPID_TTL_MS;
+    const kept: Candidate[] = [];
+    let expired = 0;
+    for (const candidate of carriedCandidates) {
+      if (!candidate.exe && candidate.appId && !seenIds.has(candidate.appId.toLowerCase())) {
+        const entry = previous?.apps.find(e => e.appId && e.appId.toLowerCase() === candidate.appId!.toLowerCase());
+        const seenAt = entry ? Date.parse(entry.lastSeen) : NaN;
+        if (Number.isFinite(seenAt) && seenAt < cutoff) { expired += 1; continue; }
+      }
+      kept.push(candidate);
+    }
+    if (expired > 0) log(`L0 复核：${expired} 个 appId 条目这次没再出现且已过 TTL，视为已卸载`);
+    carriedCandidates.length = 0;
+    carriedCandidates.push(...kept);
   }
 
   // L2：增量 Program Files。

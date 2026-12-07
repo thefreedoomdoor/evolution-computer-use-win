@@ -211,6 +211,8 @@ try {
     $pressed.Width = 200
     $flow.Controls.Add($pressed)
     $sync.pressed = 0
+    $sync.pressedButton = $pressed
+    $sync.dropFirst = $false
 
     $check = New-Object System.Windows.Forms.CheckBox
     $check.Text = 'UIA 勾选'
@@ -289,6 +291,9 @@ try {
       if ($s.flow.Controls.Contains($s.goneButton)) { $s.flow.Controls.Remove($s.goneButton) }
       $s.goneClicked = $true
     })
+    # Removing the first button shifts every sibling's raw child index: a listed ref then points at a different control,
+    # which is exactly what the identity-based relocation is meant to survive. (The press count is already kept above.)
+    $pressed.Add_Click({ $s = $global:uiaSync; if ($s.dropFirst -and $s.flow.Controls.Contains($s.pressedButton)) { $s.flow.Controls.Remove($s.pressedButton) } })
 
     $form.Add_Shown({
       $s = $global:uiaSync
@@ -415,6 +420,31 @@ try {
     return $null
   }
 
+  # ---- 7b. getText reads the edit box's current value back
+  $edit = Element 'UIA 输入框'
+  $read = Send-Uia -payload @{ hwnd = $hwnd; op = 'getText'; ref = [string]$edit.ref }
+  Check 'getText reads back the text setValue wrote' {
+    if ((Error-Of $read)) { return ('the helper refused: ' + (Error-Of $read)) }
+    if ($read.uia.has -ne $true) { return 'getText said the control has no text' }
+    if ([string]$read.uia.text -ne '新文本') { return ('getText read「' + [string]$read.uia.text + '」') }
+    if ([string]$read.uia.how -ne 'value') { return ('getText read it via ' + [string]$read.uia.how + ', expected value') }
+    return $null
+  }
+
+  # ---- 7c. wait: a present control is found at once; a ref that is gone never appears
+  $here = Send-Uia -payload @{ hwnd = $hwnd; op = 'wait'; ref = [string]$edit.ref; max = 2000 }
+  Check 'wait reports a control that is present as reached' {
+    if ((Error-Of $here)) { return ('the helper refused: ' + (Error-Of $here)) }
+    if ($here.uia.reached -ne $true) { return 'wait did not reach a control that is there' }
+    return $null
+  }
+  $never = Send-Uia -payload @{ hwnd = $hwnd; op = 'wait'; ref = '99/99'; max = 400 }
+  Check 'wait times out on a control that never appears' {
+    if ((Error-Of $never)) { return ('the helper refused: ' + (Error-Of $never)) }
+    if ($never.uia.reached -ne $false) { return 'wait claimed a control that does not exist was reached' }
+    return $null
+  }
+
   # ---- 8. toggle flips the checkbox
   $box = Element 'UIA 勾选'
   $toggled = Send-Uia -payload @{ hwnd = $hwnd; op = 'toggle'; ref = [string]$box.ref }
@@ -518,6 +548,27 @@ try {
     if ($rows.Count -gt 3) { return ('max was 3 and the helper returned ' + $rows.Count) }
     if ($rows.Count -lt 1) { return 'max was 3 and the helper returned nothing' }
     if ($limited.uia.truncated -ne $true) { return 'the list was cut short but truncated is not true' }
+    return $null
+  }
+
+  # ---- 15. relocation: after a control ahead of 同步 is removed, its old ref still finds 同步 by identity
+  $before = Send-Uia -payload @{ hwnd = $hwnd; op = 'list' }
+  $syncRef = $null; $firstRef = $null
+  foreach ($element in @($before.uia.elements)) {
+    if ($element.name -eq '同步' -and -not $syncRef) { $syncRef = [string]$element.ref }
+    if ($element.name -eq 'UIA 测试按钮' -and -not $firstRef) { $firstRef = [string]$element.ref }
+  }
+  Check 'a listed ref survives the tree shifting under it (relocation by identity)' {
+    if (-not $syncRef) { return 'the 同步 button was not listed' }
+    if (-not $firstRef) { return 'the first button was not listed' }
+    $script:sync.dropFirst = $true
+    $pressed = Send-Uia -payload @{ hwnd = $hwnd; op = 'invoke'; ref = $firstRef }
+    if ((Error-Of $pressed)) { return ('invoking the first button failed: ' + (Error-Of $pressed)) }
+    if (-not (Wait-For { -not $script:sync.flow.Controls.Contains($script:sync.pressedButton) } 4000)) { return 'the first button did not remove itself' }
+    # The old 同步 ref now walks to a different sibling; acting on it must reach 同步, not whatever moved into that slot.
+    $sync = Send-Uia -payload @{ hwnd = $hwnd; op = 'invoke'; ref = $syncRef }
+    if ((Error-Of $sync)) { return ('acting on the shifted ref failed: ' + (Error-Of $sync)) }
+    if ([string]$sync.uia.name -ne '同步') { return ('the shifted ref resolved to「' + [string]$sync.uia.name + '」, not 同步') }
     return $null
   }
 

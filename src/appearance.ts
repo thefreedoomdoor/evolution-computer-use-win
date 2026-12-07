@@ -48,6 +48,8 @@ export interface ThoughtAppearance {
 
 export interface AuditLogAppearance {
   enabled: boolean; screenshots: boolean; retentionDays: number; maxScreenshotsMB: number; maxEntries: number;
+  /** Total size cap on the day JSONL files (audit-YYYY-MM-DD.jsonl), oldest dropped first; 0 disables it. */
+  maxLogMB: number;
 }
 
 export interface Appearance {
@@ -115,7 +117,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
       body: { family: 'Microsoft YaHei UI', size: 14.667, bold: false },
     },
   },
-  auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000 },
+  auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000, maxLogMB: 200 },
 };
 
 type Obj = Record<string, unknown>;
@@ -252,6 +254,7 @@ function auditLog(value: unknown): AuditLogAppearance {
     retentionDays: int(raw.retentionDays, base.retentionDays, 1, 365),
     maxScreenshotsMB: int(raw.maxScreenshotsMB, base.maxScreenshotsMB, 20, 20000),
     maxEntries: int(raw.maxEntries, base.maxEntries, 100, 200000),
+    maxLogMB: int(raw.maxLogMB, base.maxLogMB, 0, 20000),
   };
 }
 

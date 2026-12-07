@@ -1540,7 +1540,8 @@ window.__ModuleLoader__.load({
           { style: { display: 'flex', flexWrap: 'wrap', gap: '10px', marginTop: '8px' } },
           h(NumberField, { label: '保留天数', value: log.retentionDays, flex: '0 1 110px', onChange: (v) => props.onPatch({ retentionDays: Math.round(v) }) }),
           h(NumberField, { label: '截图总量上限（MB）', value: log.maxScreenshotsMB, flex: '0 1 150px', onChange: (v) => props.onPatch({ maxScreenshotsMB: Math.round(v) }) }),
-          h(NumberField, { label: '最多条目', value: log.maxEntries, flex: '0 1 130px', onChange: (v) => props.onPatch({ maxEntries: Math.round(v) }) })
+          h(NumberField, { label: '最多条目', value: log.maxEntries, flex: '0 1 130px', onChange: (v) => props.onPatch({ maxEntries: Math.round(v) }) }),
+          h(NumberField, { label: '日志总量上限（MB，0 不限）', value: log.maxLogMB, flex: '0 1 170px', onChange: (v) => props.onPatch({ maxLogMB: Math.round(v) }) })
         )
       );
     }

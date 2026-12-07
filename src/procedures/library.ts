@@ -16,6 +16,29 @@ const MAX_GUIDE = 1000;
 const GUIDE_FILE = `${GUIDE_NAME}.md`;
 /** A folder counts as a category only if its name could have been saved as one. */
 const ENTRY_OK = (name: string) => name !== GUIDE_NAME && ENTRY_NAME.test(name);
+/** Where run outcomes live, so "this operation keeps failing" survives a restart. Hidden, never a category. */
+const RUNS_FILE = '.runs.json';
+const MAX_RUN_NOTES = 500;
+
+/** The persisted run notes: { path: { at, ok, detail } }. A corrupt or missing file just starts empty. */
+function loadRuns(dir: string): Map<string, RunNote> {
+  const map = new Map<string, RunNote>();
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, RUNS_FILE), 'utf8')) as Record<string, RunNote>;
+    for (const [path, note] of Object.entries(raw)) {
+      if (note && typeof note.at === 'string' && typeof note.ok === 'boolean') map.set(path, note);
+    }
+  } catch { /* no file yet, or unreadable: start clean */ }
+  return map;
+}
+
+/** Writes the run notes back, capped to the most recent MAX_RUN_NOTES; a write failure never breaks a run. */
+function saveRuns(dir: string, runs: Map<string, RunNote>): void {
+  try {
+    const entries = [...runs.entries()].sort((a, b) => b[1].at.localeCompare(a[1].at)).slice(0, MAX_RUN_NOTES);
+    durableWrite(join(dir, RUNS_FILE), JSON.stringify(Object.fromEntries(entries), null, 2) + '\n');
+  } catch { /* best effort: the in-memory note still stands for this session */ }
+}
 
 /**
  * The agent's operations, one file each in `<data>/procedures/<category>/`, with the agent's own `目录.md` per category. They are the agent's:
@@ -25,7 +48,7 @@ const ENTRY_OK = (name: string) => name !== GUIDE_NAME && ENTRY_NAME.test(name);
  * read in place as the category 未分类 and never moved.
  */
 export function createProcedureLibrary(dir: string, deps: { faults?: Faults } = {}) {
-  const runs = new Map<string, RunNote>();
+  const runs = new Map<string, RunNote>(loadRuns(dir));
   const faulted = new Set<string>();
   let cache: { revision: string; list: StoredProcedure[] } | undefined;
   // Sorted, so the catalog and the status list the agent's operations the same way on every disk.
@@ -132,7 +155,10 @@ export function createProcedureLibrary(dir: string, deps: { faults?: Faults } = 
     },
     /** For when the module stops: its load faults would otherwise outlive the operations they describe. */
     clearFaults(): void { for (const key of faulted) deps.faults?.clear(key); faulted.clear(); cache = undefined; },
-    note(path: string, ok: boolean, detail?: string): void { runs.set(path, { at: new Date().toISOString(), ok, ...(detail === undefined ? {} : { detail }) }); },
+    note(path: string, ok: boolean, detail?: string): void {
+      runs.set(path, { at: new Date().toISOString(), ok, ...(detail === undefined ? {} : { detail }) });
+      saveRuns(dir, runs);
+    },
     lastRun: (path: string) => runs.get(path),
   };
 }

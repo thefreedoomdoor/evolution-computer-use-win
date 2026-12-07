@@ -28,7 +28,7 @@ test('UI Automation drives a real window through the real helper', win, () => {
   assert.doesNotMatch(stdout, /^FAIL:/m, `the fixture reported a failure.\nstdout:\n${tail(stdout)}\nstderr:\n${tail(stderr)}`);
   assert.equal(
     stdout.trim().split('\n').pop(),
-    'DESKTOP_UIA_OK 17',
+    'DESKTOP_UIA_OK 21',
     `every check has to run, not a subset.\nstdout:\n${tail(stdout)}\nstderr:\n${tail(stderr)}`,
   );
 });
