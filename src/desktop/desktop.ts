@@ -14,6 +14,17 @@ export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 
 export type Desktop = ReturnType<typeof createDesktop>;
 
+/**
+ * A window that went away between steps (closed, minimized, into the tray): still named by the tools, but there is
+ * nothing left to picture. Only the uia path treats it as a finished action; every other action still reports it.
+ */
+export class WindowGone extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WindowGone';
+  }
+}
+
 /** The screenshot's long edge; the agent's coordinates are in this image's pixels and are mapped back to the window's. */
 export const IMAGE_EDGE = 1280;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
@@ -152,7 +163,7 @@ export function createDesktop(deps: {
     const here = windows.find(entry => entry.hwnd === open.hwnd && !entry.minimized);
     if (here) { open.exe = here.exe; open.title = here.title; return { open, windows }; }
     window = undefined; view = undefined;
-    throw new Error(`${open.app} 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它`);
+    throw new WindowGone(`${open.app} 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它`);
   }
   /** A picture holds one window only, so a dialog or panel the program opened beside it is named, or the agent would never know. */
   function others({ open, windows }: { open: Window; windows: Listed[] }): string {
@@ -449,7 +460,15 @@ export function createDesktop(deps: {
       const name = typeof done.name === 'string' && done.name ? done.name : ref;
       const role = typeof done.role === 'string' && done.role ? done.role : '控件';
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
-      return after(`已对「${name}」（${role}）执行 ${op}。${gone}`);
+      const text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
+      try {
+        return await after(text);
+      } catch (error) {
+        // The action itself has landed — the control went away because its window closed — and only the picture is
+        // missing. Nothing else is tolerated here: every other failure still travels out as it did.
+        if (!(error instanceof WindowGone)) throw error;
+        return { text: `${text}（操作后这个窗口关掉了，窗口绑定已解除。）` };
+      }
     },
     close: () => closeWindow(),
     type: async input => {

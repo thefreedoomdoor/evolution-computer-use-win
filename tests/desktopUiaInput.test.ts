@@ -183,3 +183,57 @@ test('the desktop tool tells the model that uia exists, with its arguments', asy
   assert.deepEqual(spec!.inputSchema.required, ['action']);
   assert.equal(INPUTS.uia, '界面调用', 'the turn recorder knows the name of this action');
 });
+
+test('a uia operation that closes the window is a success, without a picture to show', async () => {
+  let alive = true;
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    windows: () => ({ windows: alive ? [TERMINAL, WECHAT] : [TERMINAL], foreground: TERMINAL.hwnd }),
+    uia: () => { alive = false; return { uia: { op: 'invoke', ref: '5', name: '关闭', role: 'Button', patterns: ['Invoke'], gone: false } }; },
+  }));
+  // Binding a window takes a picture of it, so the count to compare against is whatever open already left.
+  const before = s.ops().filter(op => op === 'shot').length;
+  const closed = await s.desktop.act({ action: 'uia', op: 'invoke', ref: '5' });
+  assert.equal(closed.text, '已对「关闭」（Button）执行 invoke。（操作后这个窗口关掉了，窗口绑定已解除。）');
+  assert.equal(closed.image, undefined, 'a window that is gone cannot be pictured, and the success says so instead');
+  assert.equal(s.ops().filter(op => op === 'shot').length, before, 'the uia operation added no picture of a window that closed itself');
+  await assert.rejects(s.desktop.act({ action: 'shot' }), /还没有打开窗口：先 desktop open 一个程序/, 'the binding is released, so the next step has to open a window again');
+});
+
+test('a window that closes during a click is still reported as a failed click', async () => {
+  let alive = true;
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    windows: () => ({ windows: alive ? [TERMINAL, WECHAT] : [TERMINAL], foreground: TERMINAL.hwnd }),
+  }));
+  alive = false;
+  await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 10 }), (error: Error) => {
+    assert.equal(error.message, '微信 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它', 'only uia treats a vanished window as finished');
+    return true;
+  });
+  assert.equal(s.ops().filter(op => op === 'click').length, 1, 'the input was posted; what failed is knowing how it landed');
+});
+
+test('uia setValue on a window that stays open still shows the result in a new picture', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => ({ uia: { op: 'setValue', ref: '2/0', name: '输入', role: 'Edit', patterns: ['Value'], gone: false } }),
+  }));
+  const before = s.ops().filter(op => op === 'shot').length;
+  const typed = await s.desktop.act({ action: 'uia', op: 'setValue', ref: '2/0', value: '新文本' });
+  assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'one fresh picture after the value went in');
+  assert.match(typed.text, /^已对「输入」（Edit）执行 setValue。微信 的截图附在结果里（1280×1024）。/);
+  assert.deepEqual(typed.image, { data: Buffer.from('png'), mediaType: 'image/png' });
+});
+
+test('uia list keeps no window-gone tolerance of its own', async () => {
+  let alive = true;
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    windows: () => ({ windows: alive ? [TERMINAL, WECHAT] : [TERMINAL], foreground: TERMINAL.hwnd }),
+    uia: () => { if (!alive) throw new Error('窗口已经不在了：先 desktop open 它'); return LISTED; },
+  }));
+  const before = s.ops().filter(op => op === 'shot').length;
+  const listed = await s.desktop.act({ action: 'uia', op: 'list' });
+  assert.equal(listed.text.split('\n')[0], '窗口「微信」的界面元素 3 个（全部）', 'the listing keeps its exact shape');
+  assert.equal(listed.image, undefined, 'listing takes no picture');
+  alive = false;
+  await assert.rejects(s.desktop.act({ action: 'uia', op: 'list' }), /^Error: 没做成：窗口已经不在了：先 desktop open 它$/, "the helper's refusal is surfaced, never turned into a success");
+  assert.equal(s.ops().filter(op => op === 'shot').length, before, 'neither listing attempt took a picture');
+});

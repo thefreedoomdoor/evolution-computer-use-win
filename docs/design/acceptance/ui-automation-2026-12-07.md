@@ -108,3 +108,19 @@ invoke 让窗口关掉之后，工具在取截图阶段报错并整体判为失�
 
 - 记事本「关闭」这类窗口外壳按钮，UIA 可以命中；但 `click` 的坐标是**客户区预览像素**，点不到标题栏，这是两种坐标系，不是缺陷。
 - 子 Agent 报告 loader 对 `desktop_mode`/`desktop` 返回 `unavailable`（实际调用仍成功），属工具目录与 SDK 直连并存时的显示差异，不影响调用。
+## 7. §5.4 的缺陷已修复（2026-12-07 17:0x）
+
+生产（`src/desktop/desktop.ts`，由 input-architect 写）：
+
+- 新增可判别错误 `export class WindowGone extends Error`（`:17-26`，`name='WindowGone'`）；`visible()` 在清掉 `window`/`view` 后改抛它（`:166`），**错误文案一字未改**。
+- `run.uia` 的非 list 分支（`:462-471`）改成：先 `await after(text)`；只捕获 `instanceof WindowGone`，返回 `已对「<name>」（<role>）执行 <op>。<控件消失片段>（操作后这个窗口关掉了，窗口绑定已解除。）`，不带图片；其它错误原样抛出。
+- 其它动作（click / type / press / scroll / shot / move / drag / open / close）与 `uia list` 行为一字未改：窗口消失仍然报错。
+
+回归（`tests/desktopUiaInput.test.ts`，14 → 18 个用例，由 gateway-architect 写）：
+
+1. uia invoke 关掉窗口 → 文本逐字相等、`result.image === undefined`、没有新增截图（按 `opened()` 之后取基线的写法）、随后动作报「还没有打开窗口」。
+2. 对照：窗口消失后 `click` 仍抛出 `微信 的窗口不见了（关掉了、最小化了或收进了托盘）：先 desktop open 它`，且 click 只投了一次。
+3. uia setValue 且窗口仍在 → 仍然多一张截图，文本仍带「截图附在结果里」。
+4. `uia list` 没有自己的窗口消失容忍：helper 的「窗口已经不在了」仍包装成「没做成：…」。
+
+门禁（lead 独立执行）：typecheck 0；专项 `tests/desktopUiaInput.test.ts` + `tests/desktopUia.test.ts` = **19 tests / 19 pass / 0 fail**（9,841.8 ms）；`npm run build` 0；全量 `npm test` = **241 tests / 239 pass / 0 fail / 2 skipped**（10,848.7 ms）。
