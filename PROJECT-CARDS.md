@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F9,Q1,T2 -->
+<!-- deep-ptc:project-cards v1 next=R1,F10,Q1,T2 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## Implemented features / 已实现功能
-<!-- card id=features kind=features rev=6 updated=2026-12-07T09:13:36.802Z -->
+<!-- card id=features kind=features rev=7 updated=2026-12-07T09:33:28.352Z -->
 
 - **F1** F1 桌面工具已支持 UI Automation：helper op=uia（list 精简元素树 + invoke/setValue/select/toggle/expand/collapse/scrollIntoView，10 秒超时、失效 ref 明确报错），desktop action=uia 接入工具说明/横幅/审计，REAL_INPUT_ONLY 文案改为先试 uia；typecheck/build 0，专项 15/15，全量 237/235/0/2。
 - **F2** F2 UIA 错误出口归一化：MethodInvocationException 逐层下钻，模型不再看到 PowerShell 参数包装文案；专项 check 14 覆盖。
@@ -15,6 +15,7 @@
 - **F6** F6 F5 真机确认（用户重开 DSH、GUI 6833 后）：后台新开空白记事本 → uia list 取 1/0/0/0/0/1 Button "关闭标签页" [Invoke] → invoke 返回「已对「关闭标签页」（Button）执行 invoke。（操作后这个窗口关掉了，窗口绑定已解除。）」，图片数 0、无报错；随后 desktop open 窗口列表已无该记事本。
 - **F7** F7 cyble 分支（多 Agent 虚拟鼠标/多指针）按用户说明定位为测试功能，已停止更新，不再作为验收项推进；A16（网页 page_* 驱动虚拟指针与子 Agent 审计）随之作废，代码留在 fork/cyble 7d4b9cc（size-proof 在 856d01e），未合入 main。
 - **F8** F8 UIA 已合入 main：merge a19911b（含 ad55279 项目卡、fdb8d55 真机确认），合并后门禁 typecheck 0 / build 0 / 全量 241 tests · 239 pass · 0 fail · 2 skipped · 12155.53ms；fork/main 已更新到 a19911b。cyble 分支保持冻结。
+- **F9** F9 工作区已重塑：删除未跟踪 artifacts/（53 文件 316KB）、tools/ 里 9 个零引用 Python 草稿与 .tmp-commit-msg.txt；验收文档引用的 4 个门禁日志和 A23 报告/截图（3 张 PNG sha256 相同，只留 1 帧）迁入 docs/design/acceptance/evidence/2026-12-07-uia 并纳入 git；.gitignore 新增 artifacts/、去掉 tools/；新增根 AGENTS.md（红线、四条命令、目录地图、抽取式 PowerScript/C# 夹具说明、安全不变量、已知坑）。门禁 typecheck 0 / build 0 / 全量 241 tests·239 pass·0 fail·2 skip；提交 a144a2b、b27a3cd 已推 fork/main。
 
 
 ## Completed tasks / 已完成任务
