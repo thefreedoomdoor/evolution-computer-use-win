@@ -493,6 +493,210 @@ public static class Desk {
     Invoke(icon);
     return "opened";
   }
+
+  // --- UI Automation: reading a window's own controls and driving them, for programs that ignore posted input. ---
+  // Everything below runs on one short-lived STA thread with a hard ten-second cap, so a dialog that waits on a person
+  // cannot hang the helper: the call comes back as an error, never as a silent success.
+  const int UiaTimeoutMs = 10000;
+  const int UiaDepthLimit = 12;
+  static readonly string[] UiaPatternNames = new string[] { "Invoke", "Value", "Toggle", "SelectionItem", "ExpandCollapse", "ScrollItem" };
+
+  static string UiaText(string value) { return value == null ? "" : value; }
+
+  static string UiaRoleOf(AutomationElement.AutomationElementInformation now) {
+    try {
+      ControlType type = now.ControlType;
+      string name = type == null ? null : type.ProgrammaticName;
+      if (name == null) return "";
+      return name.StartsWith("ControlType.") ? name.Substring("ControlType.".Length) : name;
+    } catch { return ""; }
+  }
+
+  /** The supported patterns this build can actually drive, in the order the agent sees them. */
+  static List<string> UiaPatternsOf(AutomationElement element) {
+    var found = new List<string>();
+    if (element == null) return found;
+    var probes = new AutomationPattern[] { InvokePattern.Pattern, ValuePattern.Pattern, TogglePattern.Pattern, SelectionItemPattern.Pattern, ExpandCollapsePattern.Pattern, ScrollItemPattern.Pattern };
+    for (int i = 0; i < probes.Length; i++) {
+      object pattern;
+      try { if (element.TryGetCurrentPattern(probes[i], out pattern)) found.Add(UiaPatternNames[i]); } catch { }
+    }
+    return found;
+  }
+
+  /** One listed element, or null for an unnamed container that offers nothing to act on (the walk still descends into it). */
+  static Dictionary<string, object> UiaRow(AutomationElement element, string refPath) {
+    var now = element.Current;
+    string name = UiaText(now.Name);
+    List<string> patterns = UiaPatternsOf(element);
+    if (name.Length == 0 && patterns.Count == 0) return null;
+    var row = new Dictionary<string, object>();
+    row["ref"] = refPath;
+    row["role"] = UiaRoleOf(now);
+    row["name"] = name;
+    row["automationId"] = UiaText(now.AutomationId);
+    row["className"] = UiaText(now.ClassName);
+    row["enabled"] = now.IsEnabled;
+    row["offscreen"] = now.IsOffscreen;
+    row["patterns"] = patterns;
+    System.Windows.Rect box = now.BoundingRectangle;
+    int x = 0, y = 0, width = 0, height = 0;
+    if (!box.IsEmpty) { x = (int)Math.Round(box.X); y = (int)Math.Round(box.Y); width = (int)Math.Round(box.Width); height = (int)Math.Round(box.Height); }
+    row["x"] = x; row["y"] = y; row["width"] = width; row["height"] = height;
+    return row;
+  }
+
+  /** Depth-first pre-order through the RawViewWalker: a ref is each level's raw child index, like 3/0/2. */
+  static void UiaWalk(AutomationElement parent, string prefix, int depth, int max, List<Dictionary<string, object>> rows, bool[] truncated) {
+    if (truncated[0] || depth >= UiaDepthLimit) return;
+    AutomationElement child = null;
+    for (int index = 0; ; index++) {
+      if (truncated[0]) return;
+      try { child = index == 0 ? TreeWalker.RawViewWalker.GetFirstChild(parent) : TreeWalker.RawViewWalker.GetNextSibling(child); }
+      catch (ElementNotAvailableException) { return; }
+      if (child == null) return;
+      string path = prefix.Length == 0 ? index.ToString() : prefix + "/" + index.ToString();
+      Dictionary<string, object> row = null;
+      try { row = UiaRow(child, path); } catch (ElementNotAvailableException) { row = null; }
+      if (row != null) {
+        if (rows.Count >= max) { truncated[0] = true; return; }
+        rows.Add(row);
+      }
+      UiaWalk(child, path, depth + 1, max, rows, truncated);
+    }
+  }
+
+  static AutomationElement UiaChildAt(AutomationElement parent, int index) {
+    AutomationElement child = null;
+    for (int step = 0; step <= index; step++) {
+      try { child = step == 0 ? TreeWalker.RawViewWalker.GetFirstChild(parent) : TreeWalker.RawViewWalker.GetNextSibling(child); }
+      catch (ElementNotAvailableException) { return null; }
+      if (child == null) return null;
+    }
+    return child;
+  }
+
+  /** Walks a ref like 3/0/2 down from the window element; a missing step is told as a stale ref, never as a guess. */
+  static AutomationElement UiaResolve(AutomationElement root, string refPath) {
+    if (refPath == null || refPath.Length == 0) throw new Exception("uia \u64CD\u4F5C\u8981\u7ED9 ref\uFF08uia list \u8FD4\u56DE\u7684\u7F16\u53F7\uFF0C\u5982 3/0/2\uFF09\uFF1B\u5148\u7528 desktop action=uia op=list \u770B\u754C\u9762\u5143\u7D20");
+    string[] parts = refPath.Split('/');
+    AutomationElement at = root;
+    for (int i = 0; i < parts.Length; i++) {
+      int index;
+      if (!int.TryParse(parts[i].Trim(), out index) || index < 0) throw new Exception("uia \u7684 ref \u8981\u50CF 3/0/2 \u8FD9\u6837\u7684\u7F16\u53F7\uFF0C\u6536\u5230\u7684\u662F\u300C" + refPath + "\u300D\uFF1B\u5148\u7528 uia list \u770B\u5F53\u524D\u754C\u9762\u7684\u7F16\u53F7");
+      AutomationElement child = UiaChildAt(at, index);
+      if (child == null) throw new Exception("\u627E\u4E0D\u5230\u7F16\u53F7\u4E3A " + refPath + " \u7684\u63A7\u4EF6\uFF0C\u754C\u9762\u53EF\u80FD\u53D8\u4E86\uFF0C\u8BF7\u91CD\u65B0 uia list");
+      at = child;
+    }
+    return at;
+  }
+
+  static Dictionary<string, object> UiaAction(AutomationElement root, string op, string refPath, object value) {
+    AutomationElement element = UiaResolve(root, refPath);
+    var now = element.Current;
+    string name = UiaText(now.Name);
+    string role = UiaRoleOf(now);
+    string label = name.Length == 0 ? ("\u7F16\u53F7 " + refPath + " \u7684\u63A7\u4EF6") : ("\u63A7\u4EF6\u300C" + name + "\u300D");
+    AutomationPattern wanted = null;
+    if (op == "invoke") wanted = InvokePattern.Pattern;
+    else if (op == "setValue") wanted = ValuePattern.Pattern;
+    else if (op == "select") wanted = SelectionItemPattern.Pattern;
+    else if (op == "toggle") wanted = TogglePattern.Pattern;
+    else if (op == "expand" || op == "collapse") wanted = ExpandCollapsePattern.Pattern;
+    else if (op == "scrollIntoView") wanted = ScrollItemPattern.Pattern;
+    if (wanted == null) throw new Exception("\u4E0D\u8BA4\u8BC6\u7684 uia op " + op + "\uFF1B\u53EF\u7528\uFF1Alist\u3001invoke\u3001setValue\u3001select\u3001toggle\u3001expand\u3001collapse\u3001scrollIntoView");
+    if (op == "setValue" && !(value is string)) throw new Exception("uia setValue \u8981\u7ED9 value\uFF08\u5B57\u7B26\u4E32\uFF0C\u53EF\u4EE5\u662F\u7A7A\u7684\uFF09");
+    if (!now.IsEnabled) throw new Exception(label + "\u73B0\u5728\u662F\u7981\u7528\u7684\uFF08\u7070\u7684\uFF09\uFF0C\u4E0D\u80FD\u6267\u884C " + op + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C\u754C\u9762");
+    object pattern;
+    bool supported = false;
+    try { supported = element.TryGetCurrentPattern(wanted, out pattern); }
+    catch (ElementNotAvailableException) { throw new Exception(label + "\u5728\u64CD\u4F5C\u524D\u5C31\u6D88\u5931\u4E86\uFF0C\u754C\u9762\u53EF\u80FD\u53D8\u4E86\uFF0C\u8BF7\u91CD\u65B0 uia list"); }
+    if (!supported) {
+      List<string> has = UiaPatternsOf(element);
+      throw new Exception(label + "\u4E0D\u652F\u6301 " + op + "\uFF0C\u5B83\u652F\u6301\uFF1A" + (has.Count == 0 ? "\u6CA1\u6709\u53EF\u64CD\u4F5C\u7684 Pattern" : string.Join("\u3001", has.ToArray())));
+    }
+    try {
+      if (op == "invoke") ((InvokePattern)pattern).Invoke();
+      else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
+      else if (op == "select") ((SelectionItemPattern)pattern).Select();
+      else if (op == "toggle") ((TogglePattern)pattern).Toggle();
+      else if (op == "expand") ((ExpandCollapsePattern)pattern).Expand();
+      else if (op == "collapse") ((ExpandCollapsePattern)pattern).Collapse();
+      else ((ScrollItemPattern)pattern).ScrollIntoView();
+    } catch (Exception failure) {
+      throw new Exception(label + "\u6267\u884C " + op + " \u5931\u8D25\uFF1A" + failure.Message + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C\u5F53\u524D\u754C\u9762\uFF0C\u5FC5\u8981\u65F6\u91CD\u65B0 uia list");
+    }
+    bool gone = false;
+    string doneName = name, doneRole = role;
+    List<string> donePatterns = null;
+    try {
+      var again = element.Current;
+      doneName = UiaText(again.Name);
+      doneRole = UiaRoleOf(again);
+      donePatterns = UiaPatternsOf(element);
+    } catch (Exception) { gone = true; }
+    var answer = new Dictionary<string, object>();
+    answer["op"] = op;
+    answer["ref"] = refPath;
+    answer["name"] = doneName;
+    answer["role"] = doneRole;
+    answer["patterns"] = gone || donePatterns == null ? new List<string>() : donePatterns;
+    answer["gone"] = gone;
+    return answer;
+  }
+
+  static Dictionary<string, object> UiaWork(long hwnd, string op, string refPath, object value, int max) {
+    IntPtr handle = new IntPtr(hwnd);
+    if (!IsWindow(handle)) throw new Exception("\u7A97\u53E3\u5DF2\u7ECF\u4E0D\u5728\u4E86\uFF1A\u5148 desktop open \u5B83");
+    AutomationElement root;
+    try { root = AutomationElement.FromHandle(handle); }
+    catch (Exception failure) { throw new Exception("\u62FF\u4E0D\u5230\u8FD9\u4E2A\u7A97\u53E3\u7684\u754C\u9762\u5143\u7D20\uFF08\u7A97\u53E3\u53EF\u80FD\u6B63\u5FD9\uFF0C\u6216\u4E0D\u5141\u8BB8 UIA\uFF09\uFF1A" + failure.Message + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C"); }
+    if (root == null) throw new Exception("\u62FF\u4E0D\u5230\u8FD9\u4E2A\u7A97\u53E3\u7684\u754C\u9762\u5143\u7D20\uFF1B\u5148 desktop shot \u770B\u4E00\u773C");
+    Dictionary<string, object> inner;
+    if (op == "list") {
+      int limit = max <= 0 ? 120 : (max > 300 ? 300 : max);
+      var rows = new List<Dictionary<string, object>>();
+      var truncated = new bool[] { false };
+      string title = "";
+      try { title = UiaText(root.Current.Name); } catch (ElementNotAvailableException) { }
+      UiaWalk(root, "", 0, limit, rows, truncated);
+      inner = new Dictionary<string, object>();
+      inner["hwnd"] = hwnd;
+      inner["name"] = title;
+      inner["count"] = rows.Count;
+      inner["truncated"] = truncated[0];
+      inner["elements"] = rows;
+    } else {
+      inner = UiaAction(root, op, refPath, value);
+    }
+    var answer = new Dictionary<string, object>();
+    answer["uia"] = inner;
+    return answer;
+  }
+
+  /**
+   * The one entry the helper calls. The work runs on an STA thread of its own and is abandoned after ten seconds: a
+   * timeout is reported as an error with nothing done, never as success. It never activates the window, moves the real
+   * pointer or switches the foreground, and it only ever walks the subtree of the given window.
+   */
+  public static Dictionary<string, object> Uia(long hwnd, string op, string refPath, object value, int max) {
+    Dictionary<string, object> result = null;
+    Exception failure = null;
+    string kind = op == null ? "" : op;
+    Thread worker = new Thread(delegate() {
+      try { SetThreadDpiAwarenessContext(new IntPtr(-4)); result = UiaWork(hwnd, kind, refPath, value, max); }
+      catch (Exception error) { failure = error; }
+    });
+    worker.IsBackground = true;
+    worker.SetApartmentState(ApartmentState.STA);
+    worker.Start();
+    if (!worker.Join(UiaTimeoutMs)) {
+      if (kind == "list") throw new Exception("UIA \u8BFB\u53D6\u754C\u9762\u5143\u7D20 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u5148 desktop shot \u770B\u4E00\u773C");
+      throw new Exception("UIA \u64CD\u4F5C 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u8FD9\u4E00\u6B65\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u5148 desktop shot \u770B\u4E00\u773C");
+    }
+    if (failure != null) throw new Exception(failure.Message);
+    return result;
+  }
 }
 '@
 
@@ -1279,6 +1483,12 @@ function Run($op, $a) {
     'move' { UseCursor([long]$a.hwnd); [Desk]::Move([long]$a.hwnd, [int]$a.x, [int]$a.y); return @{} }
     'close' { [Desk]::Close([long]$a.hwnd); return @{} }
     'class' { return @{ className = [Desk]::ClassName([long]$a.hwnd) } }
+    # UI Automation: read the window's own controls (op list) or drive one of them (invoke/setValue/select/toggle/expand/
+    # collapse/scrollIntoView) for programs that ignore posted messages. Its own ten-second STA thread lives in the Desk class.
+    'uia' {
+      $value = if ($null -eq $a.value) { $null } else { [string]$a.value }
+      return [Desk]::Uia([long]$a.hwnd, [string]$a.op, [string]$a.ref, $value, [int]$a.max)
+    }
     'openfile' { Start-Process -FilePath ([string]$a.file); return @{} }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return @{} }
     'key' { [Desk]::Key([long]$a.hwnd, [int]$a.vk, [int[]]@($a.modifiers | Where-Object { $null -ne $_ }), [int]$a.hold); return @{} }
@@ -1307,7 +1517,18 @@ function Run($op, $a) {
 while ($null -ne ($line = $reader.ReadLine())) {
   $request = $line | ConvertFrom-Json
   try { $reply = @{ id = $request.id; data = (Run $request.op $request.args) } }
-  catch { $reply = @{ id = $request.id; error = $_.Exception.Message } }
+  catch {
+    # A failed C# static call arrives wrapped: PowerShell raises a MethodInvocationException whose message reads
+    # "Exception calling "Uia" with "5" argument(s): "<the sentence the C# side threw>"". The model should see that
+    # inner sentence, so only those wrappers are peeled off, innermost last; any other exception keeps its own message.
+    $failure = $_.Exception
+    for ($peel = 0; $peel -lt 8 -and $null -ne $failure -and $failure -is [System.Management.Automation.MethodInvocationException]; $peel++) {
+      $inner = $failure.InnerException
+      if ($null -eq $inner -or [string]::IsNullOrEmpty($inner.Message)) { break }
+      $failure = $inner
+    }
+    $reply = @{ id = $request.id; error = $failure.Message }
+  }
   # The sign's own thread writes its events to the same stream, so a line is written whole under one lock.
   $text = $reply | ConvertTo-Json -Compress -Depth 6
   [System.Threading.Monitor]::Enter($writer)
