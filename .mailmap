@@ -1,0 +1,9 @@
+# .mailmap — 把同一个人的多种姓名/邮箱拼写归并成一个贡献者身份。
+# 只影响 git 的显示（shortlog / log / GitHub Contributors 归并），不改写任何提交历史。
+# 格式：正确姓名 <正确邮箱>  历史姓名 <历史邮箱>
+
+# thefreedoomdoor 的几种历史身份 → 统一到已验证的 GitHub 邮箱
+thefreedoomdoor <2762060318@qq.com> thefreedoomdoor <thefreedoomdoor@noreply.gitcode.com>
+thefreedoomdoor <2762060318@qq.com> thefreedoomdoor <thefreedoomdoor@users.noreply.github.com>
+thefreedoomdoor <2762060318@qq.com> thefreedomdoor <160305991+thefreedoomdoor@users.noreply.github.com>
+thefreedoomdoor <2762060318@qq.com> thefreedomdoor <thefreedoomdoor@noreply.gitcode.com>
