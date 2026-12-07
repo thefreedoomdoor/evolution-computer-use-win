@@ -36,3 +36,75 @@
 - 操作 10 秒超时时不报成功（结果不确定，提示先 desktop shot 看一眼）。
 - 需要窗口已打开并用 `desktop open` 绑定；`uia` 不抢前台、不改用户焦点。
 - A23（真机：记事本与 Edge 上由真实子 Agent 完成 uia list + 调用，留前后证据）在本文档写成时尚未执行，需要宿主加载本轮构建（当前宿主 13:13:28 启动，早于 15:57:51 的 build）。
+## 5. A23 真机验收（真实子 Agent，2026-12-07 16:3x）
+
+宿主 DSH 重启后（GUI 3722）用 **两个真实子 Agent** 在后台模式跑真实窗口；报告在 `artifacts/uia-a23/`（`agent-notepad.md`、`_raw.json`、`agent-cleanup.md`，截图 `notepad-step4.png`）。
+
+### 5.1 记事本：uia list + setValue + 失效 ref
+
+```
+窗口「无标题 - Notepad」的界面元素 53 个（全部）
+0/0 Document "文本编辑器" id= [Value] @292,361 1377x698
+```
+
+`desktop({action:"uia", op:"setValue", ref:"0/0", value:"UIA 真机验收 2026-12-07 记事本写入成功"})` 返回：
+
+```
+已对「文本编辑器」（Document）执行 setValue。notepad 的截图附在结果里（1280×748）。…
+```
+
+写入后再次 list：
+
+```
+窗口「*UIA 真机验收 2026-12-07 记事本写入成功 - Notepad」的界面元素 52 个（全部）
+1/0/0/0/0 TabItem "UIA 真机验收 2026-12-07 记事本写入成功. 已修改。" id= [SelectionItem ScrollItem] @336,296 246x32
+3/0/1 Text "27 个字符" id=ContentTextBlock [ScrollItem] @397,1067 53x16
+```
+
+字符数 0 → 27，正文由 UIA setValue 写入，**全程没有向编辑区 click/type**；真实鼠标未移动、焦点未改变（截图 sha256 `14dff297301196a31ea580810d374b82fcbf3e48a121daea78a19d3f04f99acb`）。
+
+失效引用报错原文（没有重试）：
+
+```
+没做成：找不到编号为 999/999 的控件，界面可能变了，请重新 uia list
+```
+
+### 5.2 Edge / Chromium：uia list 可到达外壳，网页内容不暴露
+
+真实子 Agent 在插件自己 profile 的 Edge 窗口（`Example Domain - 个人 - Microsoft​ Edge`）上：
+
+```
+窗口「Example Domain - 个人 - Microsoft​ Edge」的界面元素 120 个（只列了前 120 个）
+1/0/0/2/3 Button "关闭" id=view_7 [Invoke ScrollItem] @1219,1 46x39
+```
+
+`max:5` 截断生效：
+
+```
+窗口「Example Domain - 个人 - Microsoft​ Edge」的界面元素 5 个（只列了前 5 个）
+```
+
+role 分布只出现 Pane / Button / Text / ToolBar / Edit 等外壳控件，**没有 Document，也没有网页正文节点** —— 与 §3 的只读探测一致：Chromium 网页内容默认不进 UIA 树，网页仍应走 `page_*`。
+
+### 5.3 uia invoke 真机可用（并且关掉了测试窗口）
+
+第三个真实子 Agent 全程只用 uia：
+
+- 记事本：`uia list` 得 `4/3 Button "关闭"` → `uia invoke ref:"4/3"` 弹出保存对话框 → 对话框 `uia list` → invoke「不保存」→ 窗口消失。
+- Edge：`uia invoke` 其「关闭」按钮 → 窗口消失。
+- 关闭后 `desktop open` 列表均不再出现这两个窗口；用户自己的 Edge（bilibili/Kaggle 窗口）全程未被操作。
+
+### 5.4 真机暴露的一个小缺陷（未修，待决定）
+
+invoke 让窗口关掉之后，工具在取截图阶段报错并整体判为失败，例如：
+
+```
+窗口不见了（关掉了…）：先 desktop open 它
+```
+
+动作其实已经成功（窗口列表核对两次都消失）。模型看到这种"失败"容易误判并重试。建议改成与「控件消失仍算成功」一致：窗口在动作后关闭时，返回成功并注明「（操作后这个窗口关掉了）」。
+
+## 6. 限制（更新）
+
+- 记事本「关闭」这类窗口外壳按钮，UIA 可以命中；但 `click` 的坐标是**客户区预览像素**，点不到标题栏，这是两种坐标系，不是缺陷。
+- 子 Agent 报告 loader 对 `desktop_mode`/`desktop` 返回 `unavailable`（实际调用仍成功），属工具目录与 SDK 直连并存时的显示差异，不影响调用。
