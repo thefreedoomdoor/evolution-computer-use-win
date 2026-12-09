@@ -173,6 +173,8 @@ export function createScreen(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     open: input => open(input.app, input.url, input.path, input.file),
+    // 自动关窗只在后台模式的任务里做；前台模式动的是用户的整个屏幕，不在这里自动关闭任何窗口。
+    finish: async () => ({ text: '前台模式不做自动关窗（自动关闭本任务新开的窗口只在后台模式生效）。' }),
     shot: () => shot(),
     close: () => closeWindow(),
     click: async input => {

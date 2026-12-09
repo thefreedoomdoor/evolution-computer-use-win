@@ -257,7 +257,11 @@ export function createComputerUse(options: ComputerUseOptions) {
    * background mode stays on, so a refusal never leaves the agent without the computer it already had.
    */
   async function setDesktopMode(mode: DesktopMode): Promise<string | undefined> {
-    if (mode === 'off') { setDesktop(false); faults.clear('foreground-mode'); return undefined; }
+    if (mode === 'off') {
+      // 关闭桌面控制就是任务结束：先关掉本任务新打开的窗口，再收掉 helper（关窗要趁 helper 还在）。
+      if (desktopUse) { try { await desktopUse.desktop.endTask(); } catch { /* 关不掉也别挡住关闭 */ } }
+      setDesktop(false); faults.clear('foreground-mode'); return undefined;
+    }
     const why = setDesktop(true);
     if (why) return why;
     if (mode === 'background') { faults.clear('foreground-mode'); return await setForeground(false); }

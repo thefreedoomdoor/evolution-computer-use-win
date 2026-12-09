@@ -135,6 +135,13 @@ export function createDesktop(deps: {
   let browseWindow: number | undefined;
   /** The program's windows as last seen, and the agent's last input: what changed after it, and how soon, is told to the agent. */
   let known: Map<number, string> | undefined, acted: { what: string; at: number } | undefined;
+  /**
+   * Windows present when this task began (captured at its first open), and the windows the agent opened during the task
+   * that were not among them. At the task's end the opened ones are closed; a baseline window is never closed, and a
+   * window the agent did not open is never registered. Both reset to undefined when the task ends.
+   */
+  let baseline: Set<number> | undefined;
+  const openedThisTask = new Set<number>();
 
   const call = (op: string, args: Record<string, unknown> = {}) => deps.driver.call(op, args).catch((error: unknown) => {
     const why = error instanceof Error ? error.message : String(error);
@@ -147,6 +154,38 @@ export function createDesktop(deps: {
   async function list(): Promise<{ windows: Listed[]; foreground: number }> {
     const data = await call('windows');
     return { windows: (data.windows as Listed[] | undefined) ?? [], foreground: Number(data.foreground ?? 0) };
+  }
+  /** Remember the windows that were already open when this task's first open ran; later opens are measured against it. */
+  function ensureBaselineFrom(hwnds: Set<number>): void { if (!baseline) baseline = new Set(hwnds); }
+  /** A window an `open` produced: task-new only if it was not already part of the baseline. */
+  function registerOpened(hwnd: number): void { if (baseline && !baseline.has(hwnd)) openedThisTask.add(hwnd); }
+  /**
+   * The task is over: close every window it opened, keep every window that was there first, and say honestly what
+   * happened. Reuses the ordinary close path (a window that vanishes is closed); a window that will not close is
+   * reported by name, never counted as closed. Returns '' when there was nothing to close.
+   */
+  async function endTask(): Promise<string> {
+    const ids = [...openedThisTask].filter(hwnd => !baseline || !baseline.has(hwnd));
+    openedThisTask.clear();
+    baseline = undefined;
+    if (!ids.length) return '';
+    const titles = new Map<number, string>();
+    try { for (const entry of (await list()).windows) titles.set(entry.hwnd, entry.title || entry.exe || '某个窗口'); } catch { /* name them by hwnd below */ }
+    for (const hwnd of ids) { try { await call('close', { hwnd }); } catch { /* reported by the re-list below */ } }
+    let left = new Set(ids);
+    for (const deadline = Date.now() + 4000; ;) {
+      try { const have = new Set((await list()).windows.map(entry => entry.hwnd)); left = new Set(ids.filter(hwnd => have.has(hwnd))); }
+      catch { left = new Set(ids); }
+      if (!left.size || Date.now() >= deadline) break;
+      await pause(200);
+    }
+    if (window && ids.includes(window.hwnd)) { window = undefined; view = undefined; }
+    const name = (hwnd: number) => `「${titles.get(hwnd) ?? `窗口 ${hwnd}`}」`;
+    const closedCount = ids.length - left.size;
+    const parts: string[] = [];
+    if (closedCount > 0) parts.push(`任务结束，已关闭本任务新开的 ${closedCount} 个窗口。`);
+    if (left.size > 0) parts.push(`${[...left].map(name).join('、')} 关不掉（可能不接受关闭请求，比如模态对话框），请手动关闭。`);
+    return parts.join('');
   }
   function current(): Window {
     if (!window) throw new Error('还没有打开窗口：先 desktop open 一个程序');
@@ -290,10 +329,12 @@ export function createDesktop(deps: {
     if (window?.pid !== entry.pid) known = undefined;
     window = { hwnd: entry.hwnd, pid: entry.pid, app, title: entry.title };
     view = undefined;
+    registerOpened(entry.hwnd);
     return shot(said);
   }
   async function launchPath(path: string): Promise<DesktopResult> {
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
+    ensureBaselineFrom(before);
     const exe = path.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
     await call('launch', { path });
     const entry = await waitFresh(before);
@@ -303,6 +344,7 @@ export function createDesktop(deps: {
   async function openDocument(file: string): Promise<DesktopResult> {
     if (!existsSync(file)) throw new Error(`要打开的文档不存在：${file}`);
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
+    ensureBaselineFrom(before);
     await call('openfile', { file });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`用默认程序打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
@@ -333,6 +375,7 @@ export function createDesktop(deps: {
       if (deps.browse) {
         const before = await list();
         const started = new Set(before.windows.map(entry => entry.hwnd));
+        ensureBaselineFrom(started);
         const title = await deps.browse(target);
         let now = await list();
         const pick = () => (browseWindow !== undefined ? now.windows.find(entry => entry.hwnd === browseWindow) : undefined)
@@ -344,12 +387,14 @@ export function createDesktop(deps: {
           browseWindow = chosen.hwnd;
           window = { hwnd: chosen.hwnd, pid: chosen.pid, app: '后台浏览器' };
           view = undefined;
+          registerOpened(chosen.hwnd);
           const steady = now.foreground === before.foreground ? '，前台窗口没有变' : '';
           return shot(`已在后台浏览器打开 ${target}（标题：${title ?? '未知'}）${steady}；看截图确认。`);
         }
         return { text: `已在后台浏览器打开 ${target}，但没找到它的窗口来截图。` };
       }
       if (app?.trim()) await open(app.trim());
+      if (!baseline) ensureBaselineFrom(new Set((await list()).windows.map(entry => entry.hwnd)));
       await call('url', { url: target });
       await pause(1500);
       if (window) return shot(`已让浏览器打开 ${target}，等页面加载；看截图确认。`);
@@ -361,6 +406,7 @@ export function createDesktop(deps: {
       return { text: `开着的窗口：${titles.join('、') || '（没有）'}。收在托盘里的、没开的，写它的名字也能打开。` };
     }
     const name = app.trim(), before = new Set(windows.map(entry => entry.hwnd));
+    ensureBaselineFrom(before);
     let mine = windowsNamed(windows, name), told = '';
     if (!mine.length) ({ windows: mine, told } = await fromTray(name, foreground, before));
     if (!mine.length) ({ windows: mine, told } = await launch(name, foreground, before));
@@ -377,6 +423,7 @@ export function createDesktop(deps: {
     if (window?.pid !== chosen.pid) known = undefined;
     window = { hwnd: chosen.hwnd, pid: chosen.pid, app: name, exe: chosen.exe, title: chosen.title };
     view = undefined;
+    registerOpened(chosen.hwnd);
     return shot(told);
   }
 
@@ -430,6 +477,8 @@ export function createDesktop(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     open: input => open(input.app, input.url, input.path, input.file),
+    // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。
+    finish: async () => ({ text: (await endTask()) || '本任务没有新打开需要关闭的窗口（一开始就开着的窗口都保持原样）。' }),
     shot: () => shot(),
     click: async input => {
       const at = onWindow(input.x, input.y);
@@ -568,8 +617,10 @@ export function createDesktop(deps: {
     about: () => window ? { app: window.app, exe: window.exe, title: window.title } : undefined,
     /** Every window on the desktop, as the user's policies may name one by its executable. */
     windows: async () => (await list()).windows,
+    /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
+    endTask: (): Promise<string> => endTask(),
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
-    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; recording.clear(); turns.reset(); },
+    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); recording.clear(); turns.reset(); },
   };
 }
 export interface DesktopInput {
