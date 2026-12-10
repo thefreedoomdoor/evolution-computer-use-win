@@ -199,7 +199,8 @@ test('a zoom is a part of the window at its own pixels, enlarged', async () => {
   const zoomed = await s.desktop.act({ action: 'zoom', x: 100, y: 100, x2: 300, y2: 200 });
   const asked = s.calls.filter(([op]) => op === 'shot').at(-1)![1];
   assert.deepEqual([asked.x, asked.y, asked.w, asked.h, asked.grow], [125, 125, 250, 125, 4]);
-  assert.match(zoomed.text, /不能直接点/);
+  assert.match(zoomed.text, /^第 1 级放大（整图 1280×1024）。这块在整图上的左上角是 \(100,100\)，大小 200×100/);
+  assert.match(zoomed.text, /再用 desktop click 传整图坐标/);
   await assert.rejects(s.desktop.act({ action: 'zoom', x: 300, y: 100, x2: 100, y2: 200 }), /左上角/);
 });
 

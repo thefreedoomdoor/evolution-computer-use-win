@@ -30,6 +30,12 @@ export class WindowGone extends Error {
 export const IMAGE_EDGE = 1280;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
 export const ZOOM_GROW = 4;
+/** Progressive zoom: how many levels deep one full shot can be zoomed before a fresh full shot is needed. */
+export const MAX_ZOOM_LEVEL = 6;
+/** A zoomed frame smaller than this on either side is too blurry to help; a fresh region or the full shot is better. */
+export const MIN_ZOOM_IMAGE = 48;
+/** A region this small in full-image pixels is below the point where more magnification adds any detail. */
+export const MIN_REGION_PX = 4;
 const WINDOWS_SHOWN = 30;
 /** How long a program has to repaint after input before the next picture, and to show a window after a launch. */
 const SETTLE_MS = 400, APPEAR_MS = 10_000, GIVE_BACK_TRIES = 3;
@@ -142,6 +148,12 @@ export function createDesktop(deps: {
    */
   let baseline: Set<number> | undefined;
   const openedThisTask = new Set<number>();
+  /**
+   * The current zoom frame, if the agent has zoomed since the last full shot: the region it shows, in the FULL image's
+   * pixels (Fx,Fy,Fw,Fh), the frame's own pixel size, and how many levels deep it is. A fresh full shot clears it. It is
+   * only a mapping for reading; `click`/`type` always take FULL-image pixels, so the frame never shifts their target.
+   */
+  let zoomCursor: { Fx: number; Fy: number; Fw: number; Fh: number; width: number; height: number; level: number } | undefined;
 
   const call = (op: string, args: Record<string, unknown> = {}) => deps.driver.call(op, args).catch((error: unknown) => {
     const why = error instanceof Error ? error.message : String(error);
@@ -240,6 +252,8 @@ export function createDesktop(deps: {
     const taken = await picture(undefined, mark);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
+    // A fresh full shot is level 0: any progressive zoom the agent had goes back to the whole window.
+    zoomCursor = undefined;
     // Picture-diff: when the previous picture was taken after an action and this one is byte-identical, the action left
     // the window looking the same. That is a hint, not a failure — a click on a no-op or a slow repaint also does this —
     // so it is added to what the agent reads, and the agent still looks for itself.
@@ -597,11 +611,40 @@ export function createDesktop(deps: {
       await call('scroll', { hwnd: current().hwnd, ...at, up: step[0], right: step[1] });
       return after('已滚动。');
     },
+    // Progressive zoom: point at a region of the image you were just given (the full shot, or the last zoom frame) and
+    // get a sharper crop of it. Coordinates read off the zoom frame are mapped back to the FULL image, which is what
+    // click/type take, so zooming never shifts the target. Each frame reports its level and how to convert its pixels.
     zoom: async input => {
-      const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
-      if (!(to.x > from.x && to.y > from.y)) throw new Error('zoom 要给左上角 x、y 和右下角 x2、y2（截图上的像素）');
-      const part = await picture({ x: from.x, y: from.y, w: to.x - from.x, h: to.y - from.y });
-      return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
+      if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
+      const full = view, cur = zoomCursor;
+      const imgW = cur ? cur.width : full.width, imgH = cur ? cur.height : full.height;
+      const fx0 = cur ? cur.Fx : 0, fy0 = cur ? cur.Fy : 0;
+      const fw0 = cur ? cur.Fw : full.width, fh0 = cur ? cur.Fh : full.height;
+      const level0 = cur ? cur.level : 0;
+      const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : NaN);
+      const x = num(input.x), y = num(input.y), x2 = num(input.x2), y2 = num(input.y2);
+      if ([x, y, x2, y2].some(Number.isNaN)) throw new Error('zoom 要给 x、y、x2、y2（当前这张图上的像素）');
+      if (!(x2 > x && y2 > y)) throw new Error('zoom 要给左上角 x、y 和右下角 x2、y2，且 x2 要大于 x、y2 要大于 y');
+      if (x < 0 || y < 0 || x2 > imgW || y2 > imgH) throw new Error(`zoom 的区域要在当前这张图里面（${imgW}×${imgH}）`);
+      if (level0 >= MAX_ZOOM_LEVEL) throw new Error(`已经放大到第 ${MAX_ZOOM_LEVEL} 级，再放大会糊；先 desktop shot 重新看整窗，或直接在整图上点。`);
+      // Current frame pixels → full-image pixels.
+      const perX = fw0 / imgW, perY = fh0 / imgH;
+      const Fx = fx0 + x * perX, Fy = fy0 + y * perY, Fw = (x2 - x) * perX, Fh = (y2 - y) * perY;
+      if (Fw < MIN_REGION_PX || Fh < MIN_REGION_PX) throw new Error(`这块太小了（在整图上只有 ${Math.round(Fw)}×${Math.round(Fh)} 像素），看不清；给大一点的区域，或直接在整图上点。`);
+      // Full-image pixels → window (client) pixels, clamped to the window; that is the crop the helper enlarges.
+      const clientW = Math.round(full.width * full.scale), clientH = Math.round(full.height * full.scale);
+      const wx = Math.max(0, Math.min(clientW - 1, Math.round(Fx * full.scale)));
+      const wy = Math.max(0, Math.min(clientH - 1, Math.round(Fy * full.scale)));
+      const ww = Math.max(1, Math.min(clientW - wx, Math.round(Fw * full.scale)));
+      const wh = Math.max(1, Math.min(clientH - wy, Math.round(Fh * full.scale)));
+      const part = await picture({ x: wx, y: wy, w: ww, h: wh });
+      // 防过大：一帧太小就是更糊，不是更清楚——如实说明，不塞一张没用的图。
+      if (part.width < MIN_ZOOM_IMAGE || part.height < MIN_ZOOM_IMAGE) throw new Error(`这块放大后只有 ${part.width}×${part.height} 像素，太糊了；给大一点的区域，或直接回整图点。`);
+      const level = level0 + 1;
+      zoomCursor = { Fx, Fy, Fw, Fh, width: part.width, height: part.height, level };
+      const fxi = Math.round(Fx), fyi = Math.round(Fy), fwi = Math.round(Fw), fhi = Math.round(Fh);
+      const text = `第 ${level} 级放大（整图 ${full.width}×${full.height}）。这块在整图上的左上角是 (${fxi},${fyi})，大小 ${fwi}×${fhi}；这张局部图 ${part.width}×${part.height}。要看这块里第 (px,py) 点对应整图哪里：整图 x = ${fxi} + px×${fwi}/${part.width}，整图 y = ${fyi} + py×${fhi}/${part.height}；再用 desktop click 传整图坐标。`;
+      return { text, image: { data: part.data, mediaType: 'image/png' } };
     },
   };
 
@@ -620,7 +663,7 @@ export function createDesktop(deps: {
     /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
     endTask: (): Promise<string> => endTask(),
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
-    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); recording.clear(); turns.reset(); },
+    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; recording.clear(); turns.reset(); },
   };
 }
 export interface DesktopInput {
