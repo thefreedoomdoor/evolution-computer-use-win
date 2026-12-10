@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { writeFileSync } from 'node:fs';
-import { createDesktop } from '../src/desktop/desktop.ts';
+import { createDesktop, SETTLE_MS } from '../src/desktop/desktop.ts';
 
 type Args = Record<string, unknown>;
 const WECHAT = { hwnd: 67996, pid: 14568, exe: 'Weixin', title: '微信', minimized: false, width: 1750, height: 1400 };
@@ -275,4 +275,22 @@ test('open with a url goes to the agent browser behind everything and pictures t
   const shot = f.calls.find(([op]) => op === 'shot')!;
   assert.equal(shot[1].hwnd, BROWSER.hwnd, 'the picture is the agent browser window');
   assert.match(result.text, /已在后台浏览器打开 https:\/\/www\.bilibili\.com\/.*前台窗口没有变/);
+});
+
+test('quiet skips the after-shot for a burst of sure actions, and a normal action still pictures', async () => {
+  const s = setup();
+  await s.desktop.act({ action: 'open', app: '微信' });
+  const shotsBefore = s.ops().filter(op => op === 'shot').length;
+  const quiet = await s.desktop.act({ action: 'click', x: 10, y: 20, quiet: true });
+  assert.equal(quiet.text, '已点击。');
+  assert.equal(quiet.image, undefined, 'quiet takes no picture');
+  assert.equal(s.ops().filter(op => op === 'shot').length, shotsBefore, 'no extra shot for the quiet step');
+  assert.ok(s.ops().includes('click'), 'the click itself still ran');
+  const loud = await s.desktop.act({ action: 'click', x: 30, y: 40 });
+  assert.ok(loud.image, 'a normal action still returns the picture');
+  assert.equal(s.ops().filter(op => op === 'shot').length, shotsBefore + 1);
+});
+
+test('the settle wait is kept short for faster steps', () => {
+  assert.equal(SETTLE_MS, 200, 'the repaint settle was lowered from 400ms to keep each step quick');
 });

@@ -164,6 +164,9 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (desktopUse) return undefined;
     if (!windows()) { faults.set('desktop', '桌面控制目前只支持 Windows'); return '桌面控制目前只支持 Windows'; }
     const driver = options.desktopDriver?.(events) ?? createDesktopDriver({ faults, events });
+    // 预热：打开桌面控制时就把 helper（PowerShell + Add-Type）启动并跑一次轻量调用，别等首个动作才付这秒级冷启动。
+    // 测试注入的桌面助手不预热，免得打乱它们记录的调用序列。
+    if (!options.desktopDriver) void driver.call('windows').catch(() => { /* 预热失败，首个动作再照常重试 */ });
     // The agent's own browser (CDP) opens the page behind everything else, so opening a URL never takes the user's focus.
     const desktop = createDesktop({
       driver, companion, signFault, audit: audited,

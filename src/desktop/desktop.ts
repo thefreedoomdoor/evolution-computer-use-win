@@ -39,8 +39,11 @@ export const MIN_ZOOM_IMAGE = 48;
 /** A region this small in full-image pixels is below the point where more magnification adds any detail. */
 export const MIN_REGION_PX = 4;
 const WINDOWS_SHOWN = 30;
-/** How long a program has to repaint after input before the next picture, and to show a window after a launch. */
-const SETTLE_MS = 400, APPEAR_MS = 10_000, GIVE_BACK_TRIES = 3;
+/** How long a program has to repaint after input before the next picture; kept short so每步 reaction is fast. */
+export const SETTLE_MS = 200;
+const APPEAR_MS = 10_000, GIVE_BACK_TRIES = 3;
+/** How often a launch/reveal is re-checked while waiting for a window, and how long to wait after a plain url. */
+const POLL_MS = 150, URL_WAIT_MS = 800;
 /** Mouse-wheel notches per scroll: about a screenful in most programs. */
 export const NOTCHES = 3;
 export const VK: Record<string, number> = {
@@ -267,8 +270,13 @@ export function createDesktop(deps: {
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
-  /** After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. */
-  async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
+  /**
+   * After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. With `quiet` the
+   * agent skips the picture (and the settle wait) for a burst of sure actions and takes one shot at the end — fewer
+   * images and fewer wasted tokens when it does not need to look between every step.
+   */
+  async function after(done: string, clicked?: { x: number; y: number }, quiet = false): Promise<DesktopResult> {
+    if (quiet) return { text: done };
     await pause(settleMs);
     expectChange = true;
     return shot(done, clicked);
@@ -283,7 +291,7 @@ export function createDesktop(deps: {
         : exe ? windows.filter(entry => entry.exe.toLowerCase() === exe.toLowerCase()) : [];
       if (mine.length) return mine;
       if (Date.now() >= deadline) return fresh.length === 1 ? fresh : [];
-      await pause(Math.min(500, appearMs));
+      await pause(Math.min(POLL_MS, appearMs));
     }
   }
   /** The user's window goes back in front; a sentence for the agent when that did not work. */
@@ -340,7 +348,7 @@ export function createDesktop(deps: {
       const fresh = (await list()).windows.filter(entry => !before.has(entry.hwnd) && !entry.minimized && entry.title);
       if (fresh.length) return largest(fresh);
       if (Date.now() >= deadline) return undefined;
-      await pause(400);
+      await pause(POLL_MS);
     }
   }
   async function adopt(entry: Listed, app: string, said: string): Promise<DesktopResult> {
@@ -400,7 +408,7 @@ export function createDesktop(deps: {
           ?? now.windows.find(entry => !started.has(entry.hwnd) && (!title || entry.title.startsWith(title)))
           ?? now.windows.find(entry => !!title && entry.title.startsWith(title));
         let chosen = pick();
-        for (let tries = 0; !chosen && tries < 12; tries++) { await pause(400); now = await list(); chosen = pick(); }
+        for (let tries = 0; !chosen && tries < 16; tries++) { await pause(POLL_MS); now = await list(); chosen = pick(); }
         if (chosen) {
           browseWindow = chosen.hwnd;
           window = { hwnd: chosen.hwnd, pid: chosen.pid, app: '后台浏览器' };
@@ -414,7 +422,7 @@ export function createDesktop(deps: {
       if (app?.trim()) await open(app.trim());
       if (!baseline) ensureBaselineFrom(new Set((await list()).windows.map(entry => entry.hwnd)));
       await call('url', { url: target });
-      await pause(1500);
+      await pause(URL_WAIT_MS);
       if (window) return shot(`已让浏览器打开 ${target}，等页面加载；看截图确认。`);
       return { text: `已让默认浏览器打开 ${target}。` };
     }
@@ -502,19 +510,19 @@ export function createDesktop(deps: {
       const at = onWindow(input.x, input.y);
       await refuseRealInputOnly(current().hwnd, '点击');
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
-      return after(pressed('点击', input.hold), at);
+      return after(pressed('点击', input.hold), at, input.quiet === true);
     },
     drag: async input => {
       const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
       await refuseRealInputOnly(current().hwnd, '拖动');
       await call('drag', { hwnd: current().hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
-      return after(dragged(input.hold), to);
+      return after(dragged(input.hold), to, input.quiet === true);
     },
     move: async input => {
       const at = onWindow(input.x, input.y);
       await refuseRealInputOnly(current().hwnd, '移动鼠标');
       await call('move', { hwnd: current().hwnd, ...at });
-      return after('已把鼠标移过去，没有点击。', at);
+      return after('已把鼠标移过去，没有点击。', at, input.quiet === true);
     },
     // UI Automation: the other road for programs that drop posted input. It only walks the open window's own subtree,
     // never activates it, never moves the real pointer, and never falls back to anything on its own.
@@ -560,7 +568,7 @@ export function createDesktop(deps: {
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
       const text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
       try {
-        return await after(text);
+        return await after(text, undefined, input.quiet === true);
       } catch (error) {
         // The action itself has landed — the control went away because its window closed — and only the picture is
         // missing. Nothing else is tolerated here: every other failure still travels out as it did.
@@ -576,7 +584,7 @@ export function createDesktop(deps: {
       if (at) await call('click', { hwnd: current().hwnd, ...at, right: false, count: 1 });
       await call('type', { hwnd: current().hwnd, text: input.text, delay: input.stream === true ? 45 : 0 });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
-      return after(input.submit ? '已输入并回车。' : '已输入。', at);
+      return after(input.submit ? '已输入并回车。' : '已输入。', at, input.quiet === true);
     },
     // The user's shared text buffer: get is passive; set replaces what they copied; paste drops it into the window's
     // focused control. None of these moves the real pointer or takes the foreground.
@@ -600,12 +608,12 @@ export function createDesktop(deps: {
       if (input.x !== undefined || input.y !== undefined) await call('click', { hwnd: current().hwnd, ...onWindow(input.x, input.y), right: false, count: 1 });
       await call('paste', { hwnd: current().hwnd });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
-      return after(input.submit ? '已粘贴并回车。' : '已粘贴剪贴板的内容。');
+      return after(input.submit ? '已粘贴并回车。' : '已粘贴剪贴板的内容。', undefined, input.quiet === true);
     },
     press: async input => {
       await refuseRealInputOnly(current().hwnd, '按键');
       await call('key', { hwnd: current().hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
-      return after(pressed(`按 ${input.key}`, input.hold));
+      return after(pressed(`按 ${input.key}`, input.hold), undefined, input.quiet === true);
     },
     scroll: async input => {
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
@@ -613,7 +621,7 @@ export function createDesktop(deps: {
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
       const at = input.x === undefined && input.y === undefined ? onWindow(view.width / 2, view.height / 2) : onWindow(input.x, input.y);
       await call('scroll', { hwnd: current().hwnd, ...at, up: step[0], right: step[1] });
-      return after('已滚动。');
+      return after('已滚动。', undefined, input.quiet === true);
     },
     // Progressive zoom: point at a region of the image you were just given (the full shot, or the last zoom frame) and
     // get a sharper crop of it. Coordinates read off the zoom frame are mapped back to the FULL image, which is what
@@ -692,6 +700,8 @@ export interface DesktopInput {
   value?: string;
   /** For `uia list`: how many controls to list (default 120, at most 300). */
   max?: number;
+  /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
+  quiet?: boolean;
   /** 为什么做这一步：原样写进审计，用户看得见 agent 每一步的打算。 */
   reason?: string;
 }
