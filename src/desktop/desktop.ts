@@ -26,8 +26,10 @@ export class WindowGone extends Error {
   }
 }
 
-/** The screenshot's long edge; the agent's coordinates are in this image's pixels and are mapped back to the window's. */
-export const IMAGE_EDGE = 1280;
+/** The full-window shot's long edge; smaller means fewer vision tokens, and detail comes from zoom. */
+export const IMAGE_EDGE = 1024;
+/** A zoomed crop keeps this long edge so zooming stays sharp even though the full shot is smaller. */
+export const ZOOM_EDGE = 1280;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
 export const ZOOM_GROW = 4;
 /** Progressive zoom: how many levels deep one full shot can be zoomed before a fresh full shot is needed. */
@@ -244,24 +246,26 @@ export function createDesktop(deps: {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
-      const shot = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
+      const shot = await call('shot', { hwnd, file, edge: region ? ZOOM_EDGE : IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
       return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen) };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
     const taken = await picture(undefined, mark);
-    if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
     // A fresh full shot is level 0: any progressive zoom the agent had goes back to the whole window.
     zoomCursor = undefined;
     // Picture-diff: when the previous picture was taken after an action and this one is byte-identical, the action left
-    // the window looking the same. That is a hint, not a failure — a click on a no-op or a slow repaint also does this —
-    // so it is added to what the agent reads, and the agent still looks for itself.
+    // the window looking the same. That is a hint, not a failure — a click on a no-op or a slow repaint also does this.
     const hash = createHash('sha1').update(taken.data).digest('hex');
     const unchanged = expectChange && lastHash !== undefined && hash === lastHash;
     lastHash = hash; expectChange = false;
-    const same = unchanged ? '（这张和上一步操作前的一模一样：可能没生效、点偏了，或者界面还没刷新；先确认再做下一步。）' : '';
-    return { text: `${said}${same}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    // 省时间/省 token：画面和上一步一模一样时，不再重复发同一张图——文字已说明没变，要看再 desktop shot。
+    if (unchanged) {
+      return { text: `${said}（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）${taken.also}` };
+    }
+    if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
+    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /** After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. */
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {

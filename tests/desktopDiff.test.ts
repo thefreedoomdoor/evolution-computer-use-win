@@ -24,42 +24,45 @@ function fake(payloads: string[]) {
   return { driver, desktop: createDesktop({ driver, running: async () => false, settleMs: 0, appearMs: 50 }) };
 }
 const opened = async (s: ReturnType<typeof fake>) => { await s.desktop.act({ action: 'open', app: '微信' }); return s; };
-const HINT = '（这张和上一步操作前的一模一样：可能没生效、点偏了，或者界面还没刷新；先确认再做下一步。）';
+const HINT = '（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）';
 
-test('an action that leaves the screen identical is flagged, but still succeeds', async () => {
+test('an action that leaves the screen identical is flagged, does not fail, and is not re-sent as an image', async () => {
   // open → shot A; click → shot A (identical)
   const s = await opened(fake(['A', 'A']));
   const clicked = await s.desktop.act({ action: 'click', x: 10, y: 20 });
   assert.match(clicked.text, new RegExp(HINT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(clicked.text, /^已点击。/, 'the action still reports success — the hint is not a failure');
-  assert.ok(clicked.image, 'the picture is still shown');
+  assert.equal(clicked.image, undefined, 'the identical frame is not re-sent, saving the model vision tokens');
 });
 
-test('an action that changes the screen carries no hint', async () => {
+test('an action that changes the screen carries no hint and re-sends the picture', async () => {
   const s = await opened(fake(['A', 'B']));
   const clicked = await s.desktop.act({ action: 'click', x: 10, y: 20 });
   assert.doesNotMatch(clicked.text, /一模一样/);
+  assert.ok(clicked.image, 'a changed screen is pictured');
 });
 
-test('a plain shot (no preceding action) is never flagged, even if it repeats', async () => {
+test('a plain shot (no preceding action) is never flagged and always carries its picture', async () => {
   const s = await opened(fake(['A']));
   const looked = await s.desktop.act({ action: 'shot' });
   assert.doesNotMatch(looked.text, /一模一样/, 'looking again at an unchanged screen is not a failed action');
+  assert.ok(looked.image, 'an explicit shot always returns the picture');
 });
 
 test('the hint fires at most once per action; the next action re-baselines', async () => {
-  // open A, click→A (hint), click→A (hint again: each action re-baselines to the last picture)
+  // open A, click→A (hint, no image), click→A (hint again: each action re-baselines to the last picture)
   const s = await opened(fake(['A', 'A', 'A']));
   const first = await s.desktop.act({ action: 'click', x: 1, y: 1 });
   assert.match(first.text, /一模一样/);
   const second = await s.desktop.act({ action: 'click', x: 2, y: 2 });
   assert.match(second.text, /一模一样/, 'still identical to the previous picture, so still flagged');
+  assert.equal(second.image, undefined);
 });
 
-test('reset clears the baseline so the first action after reset is not compared to a stale picture', async () => {
-  const s = await opened(fake(['A', 'A']));
+test('reset clears the baseline so the first action after reset compares to the reopened picture', async () => {
+  const s = await opened(fake(['A', 'A', 'B']));
   s.desktop.reset();
-  // After reset there is no current window, so reopening re-baselines; a subsequent identical click still compares to that open.
+  // After reset there is no current window; reopening takes a fresh picture, and a click that changes it is pictured.
   await opened(s);
   const clicked = await s.desktop.act({ action: 'click', x: 5, y: 5 });
   assert.ok(clicked.image);

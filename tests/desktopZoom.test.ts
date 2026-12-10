@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { writeFileSync } from 'node:fs';
-import { createDesktop, MAX_ZOOM_LEVEL } from '../src/desktop/desktop.ts';
+import { createDesktop, MAX_ZOOM_LEVEL, IMAGE_EDGE, ZOOM_EDGE } from '../src/desktop/desktop.ts';
 
 type Args = Record<string, unknown>;
 const WECHAT = { hwnd: 67996, pid: 14568, exe: 'Weixin', title: '微信', minimized: false, width: 1750, height: 1400 };
@@ -62,6 +62,16 @@ test('the mapping is geometrically correct: the frame centre lands on the region
   const fullX = 100 + 188 * 75 / 376, fullY = 100 + 140 * 56 / 280;
   assert.equal(Math.round(fullX * 1.25), 172);
   assert.equal(Math.round(fullY * 1.25), 160);
+});
+
+test('the full shot uses the small edge, while zoom crops keep the sharp edge', async () => {
+  const s = await opened(fake());
+  const fullShot = s.calls.filter(([op]) => op === 'shot')[0]![1];
+  assert.equal(fullShot.edge, IMAGE_EDGE, 'the full-window shot is taken at the smaller edge (fewer vision tokens)');
+  assert.equal(IMAGE_EDGE, 1024);
+  await s.desktop.act({ action: 'zoom', x: 100, y: 100, x2: 400, y2: 300 });
+  assert.equal(s.lastShot().edge, ZOOM_EDGE, 'a zoomed crop stays at the sharper edge');
+  assert.equal(ZOOM_EDGE, 1280);
 });
 
 // --- 边界：倍率/尺寸上限、无效区域、重新看整图重置级别 ---
