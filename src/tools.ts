@@ -51,7 +51,24 @@ export interface ToolsDeps {
  * the tool list stays the same however much it learns. Only the user's switches (desktop, inbox) change the list.
  */
 export function computerTools(deps: ToolsDeps): ToolSpec[] {
-  const run = <T>(work: (page: Page, signal: AbortSignal) => Promise<T>) => deps.browser.run(work);
+  const run = <T>(work: (page: Page, signal: AbortSignal) => Promise<T>, retry = false) => deps.browser.run(work, retry);
+  /** A tab as `tabs()` returns it, plus its OS window when the browser gave one. */
+  type TabInfo = { id: string; title: string; url: string; current: boolean; windowId?: number };
+  /** Display order: tabs sharing a window grouped together (window order = first appearance), ungrouped last. The same
+   *  order is used by page_tabs and page_switch, so the 1-based index always names the same tab. When no tab carries a
+   *  windowId, one flat group is returned. */
+  function arrangeTabs(tabs: TabInfo[]): { win: number | undefined; tabs: TabInfo[] }[] {
+    if (!tabs.some(tab => typeof tab.windowId === 'number')) return [{ win: undefined, tabs }];
+    const order: (number | undefined)[] = [];
+    const groups = new Map<number | undefined, TabInfo[]>();
+    for (const tab of tabs) {
+      const win = typeof tab.windowId === 'number' ? tab.windowId : undefined;
+      if (!groups.has(win)) { groups.set(win, []); order.push(win); }
+      groups.get(win)!.push(tab);
+    }
+    order.sort((a, b) => (a === undefined ? 1 : 0) - (b === undefined ? 1 : 0));
+    return order.map(win => ({ win, tabs: groups.get(win)! }));
+  }
   // Checked before anything is queued, so a bad argument never launches or waits on the browser.
   const whole = (value: unknown, message: string) => { if (!Number.isSafeInteger(value) || (value as number) < 1) throw new Error(message); return value as number; };
   const REF = 'ref 是 page_read 里方括号中的编号';
@@ -72,25 +89,38 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'page_open', description: '在专用浏览器里打开一个地址（浏览器没开会先打开它，窗口在桌面上，不用用户的鼠标键盘），返回页面上的元素和文字，同 page_read。要登录时请用户在那个窗口里扫码或输入，登录态会留下。', parameters: { url: { type: 'string', required: true }, reason: REASON },
       execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); return (await p.read()) + dialogNote(p); }); } }),
     ...(deps.browser?.tabs && deps.browser?.switchTab ? [
-      defineTool({ name: 'page_tabs', description: '列出浏览器里开着的标签页（包括网页自己弹出的新窗口），标出当前在操作的那个；再用 page_switch 切过去。', parameters: { reason: REASON },
+      defineTool({ name: 'page_tabs', description: '列出浏览器里开着的标签页（包括网页自己弹出的新窗口），按它们所在的窗口分组，标出当前在操作的那个；再用 page_switch 切过去。', parameters: { reason: REASON },
         execute: async () => {
           const tabs = await deps.browser.tabs!();
           if (!tabs.length) return '浏览器里没有标签页。';
-          return tabs.map((tab, index) => `${index + 1}. ${tab.current ? '【当前】' : ''}${tab.title} · ${tab.url}`).join('\n');
+          const arranged = arrangeTabs(tabs as TabInfo[]);
+          const line = (tab: TabInfo, n: number) => `${n}. ${tab.current ? '【当前】' : ''}${tab.title} · ${tab.url}`;
+          // 浏览器没给任何窗口信息：扁平列表 + 一句降级说明，序号仍与 page_switch 一致。
+          if (arranged.length === 1 && arranged[0]!.win === undefined) {
+            return arranged[0]!.tabs.map((tab, i) => line(tab, i + 1)).join('\n') + '\n（浏览器没给窗口分组，按标签顺序列出；page_switch 用上面的序号）';
+          }
+          const out: string[] = [];
+          let n = 0, windowNo = 0;
+          for (const group of arranged) {
+            if (group.win === undefined) out.push('未分组窗口：');
+            else out.push(`窗口 ${++windowNo}（windowId=${group.win}）：`);
+            for (const tab of group.tabs) out.push('  ' + line(tab, ++n));
+          }
+          return out.join('\n');
         } }),
       defineTool({ name: 'page_switch', description: '切换当前操作的标签页。index 是 page_tabs 列出的序号（从 1 开始）；新弹出/打开的窗口也能这样接管。', parameters: { index: { type: 'integer', required: true }, reason: REASON },
         execute: async ({ index }) => {
-          const tabs = await deps.browser.tabs!();
+          const flat = arrangeTabs(await deps.browser.tabs!() as TabInfo[]).flatMap(group => group.tabs);
           const wanted = whole(index, 'index 是 page_tabs 里的序号，从 1 开始');
-          if (wanted > tabs.length) throw new Error(`只有 ${tabs.length} 个标签页，没有第 ${wanted} 个`);
-          await deps.browser.switchTab!(tabs[wanted - 1].id);
-          return `已切到「${tabs[wanted - 1].title}」· ${tabs[wanted - 1].url}`;
+          if (wanted > flat.length) throw new Error(`只有 ${flat.length} 个标签页，没有第 ${wanted} 个`);
+          await deps.browser.switchTab!(flat[wanted - 1]!.id);
+          return `已切到「${flat[wanted - 1]!.title}」· ${flat[wanted - 1]!.url}`;
         } }),
     ] : []),
     defineTool({ name: 'page_read', description: '读当前页面：每个可操作元素一行，[编号] 角色 名称；编号在页面不跳转时一直有效。page 翻看更多元素，ref 只看某个元素里面。之后附可见文字（截断）。', parameters: { page: { type: 'integer' }, ref: { type: 'integer' }, reason: REASON },
       execute: async ({ page: index, ref: scope }) => {
         const options = { ...(index === undefined ? {} : { page: whole(index, 'page 应该是 1 以上的整数') }), ...(scope === undefined ? {} : ref(scope)) };
-        return run(p => p.read(options));
+        return run(p => p.read(options), true);
       } }),
     defineTool({ name: 'page_click', description: '点 page_read 给出的编号。', parameters: { ref: { type: 'integer', required: true }, reason: REASON },
       execute: async args => { const target = ref(args.ref); return run(async p => { await p.click(target); return `已点击 [${args.ref}]，现在：${await where(p)}${dialogNote(p)}`; }); } }),
@@ -113,12 +143,12 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         return run(async (p, signal) => {
           if (target !== undefined) { await p.read({ ref: target }); return `[${target}] 还在。`; }
           await p.wait({ text: text! }, seconds * 1000, signal); return `等到了「${text}」。`;
-        });
+        }, true);
       } }),
     defineTool({ name: 'page_shot', description: '截当前页面一张图；只在读文字看不明白时用，图片很占地方。', parameters: { reason: REASON },
-      execute: async () => ({ text: '这是专用浏览器当前页面的截图。', images: [{ data: await run(p => p.shot()), mediaType: 'image/png' }] }) }),
+      execute: async () => ({ text: '这是专用浏览器当前页面的截图。', images: [{ data: await run(p => p.shot(), true), mediaType: 'image/png' }] }) }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS（可 return 一个能转成 JSON 的值），只在专用浏览器的页面里，碰不到电脑上的文件。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000)) }),
+      execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000), true) }),
   ];
   const procedures: ToolSpec[] = [
     ...(deps.init ? [defineTool({ name: 'init', description: '第一次使用，或用户要求重新检查时：扫描这台电脑里的软件位置（加密保存，之后打开程序不用用户再报路径）并自测电脑操作能不能完成，返回一份报告。平时不用调；每次启动会自动做增量检查。', parameters: { full: { type: 'boolean', description: '完整重新扫描（默认整合已有结果做增量）' }, selftest: { type: 'boolean', description: '顺便跑自测（默认跑）' }, reason: REASON },

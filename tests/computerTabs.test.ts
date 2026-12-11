@@ -68,7 +68,7 @@ test('switchTab refuses a tab id that is gone', async () => {
 
 // --- tool layer ---
 
-function tools(tabs: { id: string; title: string; url: string; current: boolean }[], switched: string[]) {
+function tools(tabs: { id: string; title: string; url: string; current: boolean; windowId?: number }[], switched: string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'computer-tabs-'));
   const browser = {
     run: <T>(work: (p: never, s: AbortSignal) => Promise<T>) => work({} as never, new AbortController().signal),
@@ -82,7 +82,7 @@ test('page_tabs prints one numbered line per tab, marking the current one', asyn
   const { list, dir } = tools([{ id: 'a', title: '首页', url: 'https://a/', current: true }, { id: 'b', title: '登录', url: 'https://b/', current: false }], []);
   try {
     const out = await list.find(tool => tool.name === 'page_tabs')!.execute({}, { signal: new AbortController().signal } as never);
-    assert.equal(out.text, '1. 【当前】首页 · https://a/\n2. 登录 · https://b/');
+    assert.equal(out.text, '1. 【当前】首页 · https://a/\n2. 登录 · https://b/\n（浏览器没给窗口分组，按标签顺序列出；page_switch 用上面的序号）');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -112,4 +112,69 @@ test('the tab tools are absent when the host browser cannot list tabs', () => {
     assert.equal(list.find(tool => tool.name === 'page_tabs'), undefined);
     assert.equal(list.find(tool => tool.name === 'page_switch'), undefined);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- tab ↔ window grouping ---
+
+test('page_tabs groups tabs by their OS window and numbers them consistently', async () => {
+  const { list, dir } = tools([
+    { id: 'a', title: '首页', url: 'https://a/', current: true, windowId: 11 },
+    { id: 'b', title: '登录', url: 'https://b/', current: false, windowId: 22 },
+    { id: 'c', title: '文档', url: 'https://c/', current: false, windowId: 11 },
+  ], []);
+  try {
+    const out = await list.find(tool => tool.name === 'page_tabs')!.execute({}, { signal: new AbortController().signal } as never);
+    assert.equal(out.text, '窗口 1（windowId=11）：\n  1. 【当前】首页 · https://a/\n  2. 文档 · https://c/\n窗口 2（windowId=22）：\n  3. 登录 · https://b/');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('page_switch uses the same grouped order as page_tabs', async () => {
+  const switched: string[] = [];
+  const { list, dir } = tools([
+    { id: 'a', title: '首页', url: 'https://a/', current: true, windowId: 11 },
+    { id: 'b', title: '登录', url: 'https://b/', current: false, windowId: 22 },
+    { id: 'c', title: '文档', url: 'https://c/', current: false, windowId: 11 },
+  ], switched);
+  try {
+    const out = await list.find(tool => tool.name === 'page_switch')!.execute({ index: 2 }, { signal: new AbortController().signal } as never);
+    assert.deepEqual(switched, ['c'], 'grouped order is a(1), c(2), b(3)');
+    assert.equal(out.text, '已切到「文档」· https://c/');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a single window is one group; a tab without a window id goes under 未分组窗口 last', async () => {
+  const one = tools([
+    { id: 'a', title: '首页', url: 'https://a/', current: true, windowId: 11 },
+    { id: 'b', title: '登录', url: 'https://b/', current: false, windowId: 11 },
+  ], []);
+  try {
+    const out = await one.list.find(tool => tool.name === 'page_tabs')!.execute({}, { signal: new AbortController().signal } as never);
+    assert.equal(out.text, '窗口 1（windowId=11）：\n  1. 【当前】首页 · https://a/\n  2. 登录 · https://b/');
+  } finally { rmSync(one.dir, { recursive: true, force: true }); }
+  const mixed = tools([
+    { id: 'a', title: '首页', url: 'https://a/', current: true, windowId: 11 },
+    { id: 'b', title: '登录', url: 'https://b/', current: false },
+  ], []);
+  try {
+    const out = await mixed.list.find(tool => tool.name === 'page_tabs')!.execute({}, { signal: new AbortController().signal } as never);
+    assert.equal(out.text, '窗口 1（windowId=11）：\n  1. 【当前】首页 · https://a/\n未分组窗口：\n  2. 登录 · https://b/');
+  } finally { rmSync(mixed.dir, { recursive: true, force: true }); }
+});
+
+test('tabs() carries the window id from Browser.getWindowForTarget; a target without one stays ungrouped', async () => {
+  const browser = createBrowser({ profileDir: 'P', faults: new Faults(), find: () => 'edge.exe', running: async () => 9222,
+    targets: async () => [tab('a', 'https://a/'), tab('b', 'https://b/')],
+    windowIds: async () => new Map([['a', 141]]),
+    connect: async () => fakeCdp([], 'x') });
+  const tabs = await browser.tabs();
+  assert.deepEqual(tabs.map(t => [t.id, t.windowId]), [['a', 141], ['b', undefined]]);
+});
+
+test('tabs() stays usable when the window lookup fails (best effort)', async () => {
+  const browser = createBrowser({ profileDir: 'P', faults: new Faults(), find: () => 'edge.exe', running: async () => 9222,
+    targets: async () => [tab('a', 'https://a/')],
+    windowIds: async () => { throw new Error('browser socket gone'); },
+    connect: async () => fakeCdp([], 'x') });
+  const tabs = await browser.tabs();
+  assert.deepEqual(tabs.map(t => [t.id, t.windowId]), [['a', undefined]]);
 });

@@ -71,3 +71,32 @@ export async function newTarget(port: number, url = 'about:blank', fetchImpl: ty
 export async function closeTarget(port: number, id: string, fetchImpl: typeof fetch = fetch): Promise<void> {
   await fetchImpl(`http://127.0.0.1:${port}/json/close/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(3000) }).catch(() => undefined);
 }
+
+/** The browser-level debugger socket (not a page's), where Domain commands like Browser.* are answered. */
+export async function browserSocketUrl(port: number, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const response = await fetchImpl(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) });
+  if (!response.ok) throw new Error(`读不到浏览器信息（HTTP ${response.status}）`);
+  const info = await response.json() as { webSocketDebuggerUrl?: string };
+  if (!info.webSocketDebuggerUrl) throw new Error('浏览器没有给出调试连接地址');
+  return info.webSocketDebuggerUrl;
+}
+
+/**
+ * Which OS window each page target lives in, via `Browser.getWindowForTarget` on the browser socket. Opened once for
+ * all targets; a target whose window cannot be read is simply left out (callers show it ungrouped). Best-effort: any
+ * failure returns an empty map rather than breaking the tab list.
+ */
+export async function windowIdsForTargets(port: number, ids: string[], connect: (url: string) => Promise<Cdp> = url => connectCdp(url)): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  let cdp: Cdp;
+  try { cdp = await connect(await browserSocketUrl(port)); } catch { return found; }
+  try {
+    for (const id of ids) {
+      try {
+        const answer = await cdp.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: id });
+        if (typeof answer.windowId === 'number') found.set(id, answer.windowId);
+      } catch { /* this target's window could not be read: leave it ungrouped */ }
+    }
+  } finally { cdp.close(); }
+  return found;
+}
