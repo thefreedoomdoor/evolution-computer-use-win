@@ -494,9 +494,13 @@ export function createDesktop(deps: {
   async function refuseRealInputOnly(hwnd: number, what: string): Promise<void> {
     const { className } = await call('class', { hwnd });
     const hit = REAL_INPUT_ONLY.find(([pattern]) => pattern.test(String(className ?? '')));
-    if (hit) {
-      throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，再请用户同意切到前台模式，或把该应用策略设为“只能前台”。`);
+    if (!hit) return;
+    // 浏览器内核（Chromium/Electron/Edge）里是网页：UIA 只看得到外壳，别让 agent 去 uia list 白费时间——
+    // 网页交给 agent 自己的专用浏览器（CDP）用 page_* 做；只有真要动用户已开的那扇页面才谈前台。
+    if (hit[1] === 'Chromium/Electron/Edge') {
+      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，登录在专用浏览器里让用户扫码。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。不要改用命令行，也不要自行切前台。`);
     }
+    throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，再请用户同意切到前台模式，或把该应用策略设为“只能前台”。`);
   }
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),

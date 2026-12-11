@@ -239,8 +239,13 @@ test('programs whose toolkit only takes real input are refused before a syntheti
   for (const [className, label] of cases) {
     const s = setup(undefined, { class: () => ({ className }) });
     await s.desktop.act({ action: 'open', app: '微信' });
-    await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 10 }), (error: Error) =>
-      error.message.includes(label) && error.message.includes('不处理后台模拟'));
+    await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 10 }), (error: Error) => {
+      if (!error.message.includes(label)) return false;
+      // Chromium/Edge is a browser: the refusal steers to the agent's own browser (page_*), not uia on the shell.
+      return label === 'Chromium/Electron/Edge'
+        ? error.message.includes('浏览器内核') && error.message.includes('page_open')
+        : error.message.includes('不处理后台模拟');
+    });
     assert.equal(s.ops().includes('click'), false, `${className}: the helper is never asked to post a click that cannot work`);
   }
 });

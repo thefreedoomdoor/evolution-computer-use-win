@@ -159,7 +159,7 @@ test('uia reaches a Chromium window that posted input cannot reach', async () =>
   const listed = await s.desktop.act({ action: 'uia', op: 'list' });
   assert.match(listed.text, /^窗口「微信」的界面元素 3 个（全部）/);
   assert.ok(!s.ops().includes('class'), 'uia never asks what kind of program it is talking to: the refusal is for posted input only');
-  await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 10 }), /这个程序（Chromium\/Electron\/Edge）不处理后台模拟的点击/);
+  await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 10 }), /这个程序（Chromium\/Electron\/Edge）是浏览器内核.*page_open/);
   assert.ok(s.ops().includes('class'), 'posted input is still refused for a Chromium window');
 });
 

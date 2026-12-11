@@ -114,7 +114,7 @@ test('a clipboard the helper cannot open is reported as 没做成 with its reaso
 
 test('paste refuses a Chromium window that ignores posted input', async () => {
   const s = await opened(setup([TERMINAL, { ...WECHAT, exe: 'msedge' }], { class: () => ({ className: 'Chrome_WidgetWin_1' }) }), '微信');
-  await assert.rejects(s.desktop.act({ action: 'paste' }), /这个程序（Chromium\/Electron\/Edge）不处理后台模拟的粘贴/);
+  await assert.rejects(s.desktop.act({ action: 'paste' }), /这个程序（Chromium\/Electron\/Edge）是浏览器内核.*page_open/);
   assert.ok(!s.ops().includes('paste'), 'nothing is posted to a window that would drop it');
 });
 
