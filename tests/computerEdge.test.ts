@@ -40,3 +40,27 @@ test('a browser that cannot be started is reported, not waited for', async t => 
   const dir = mkdtempSync(join(tmpdir(), 'computer-edge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   await assert.rejects(launchBrowser(join(dir, 'missing.exe'), dir, 2000), /浏览器没能启动/);
 });
+
+// --- headless toggle (Go-1) ---
+
+test('the browser is visible by default and headless only when asked', () => {
+  const saved = process.env.EVOCU_BROWSER_HEADLESS;
+  delete process.env.EVOCU_BROWSER_HEADLESS;
+  try {
+    assert.equal(launchArgs('D:/w').includes('--headless=new'), false, 'a visible window by default');
+    assert.equal(launchArgs('D:/w', { headless: true }).includes('--headless=new'), true, 'explicit headless adds --headless=new');
+    process.env.EVOCU_BROWSER_HEADLESS = '1';
+    assert.equal(launchArgs('D:/w').includes('--headless=new'), true, 'EVOCU_BROWSER_HEADLESS=1 turns it on');
+    assert.equal(launchArgs('D:/w', { headless: false }).includes('--headless=new'), false, 'an explicit false wins over the env');
+  } finally {
+    if (saved === undefined) delete process.env.EVOCU_BROWSER_HEADLESS; else process.env.EVOCU_BROWSER_HEADLESS = saved;
+  }
+});
+
+test('headless keeps the isolated profile and the debugging port it needs', () => {
+  const args = launchArgs('D:/w/browser', { headless: true });
+  assert.ok(args.includes('--user-data-dir=D:/w/browser'));
+  assert.ok(args.includes('--remote-debugging-port=0'));
+  assert.ok(args.includes('--disable-extensions'));
+  assert.equal(args[args.length - 1], 'about:blank');
+});

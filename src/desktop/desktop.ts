@@ -581,6 +581,22 @@ export function createDesktop(deps: {
       }
     },
     close: () => closeWindow(),
+    // Park the current window off every monitor so it no longer covers the user, while it stays readable/clickable
+    // (PrintWindow renders it, PostMessage still targets it). Only a window THIS task opened may be parked: a window
+    // that was already open is the user's, and is never moved.
+    offscreen: async () => {
+      const open = current();
+      if (!openedThisTask.has(open.hwnd)) throw new Error(`只把本任务里用 open 打开、当前绑定的窗口移到屏幕外；「${open.app}」是任务开始前就开着的窗口，不动它。`);
+      const data = await call('offscreen', { hwnd: open.hwnd });
+      if (data.moved !== true) throw new Error(`没能把「${open.app}」的窗口移到屏幕外`);
+      return { text: `已把「${open.app}」的窗口移到屏幕外（不遮挡用户），它仍然可读可点；要放回来用 desktop onscreen。` };
+    },
+    onscreen: async () => {
+      const open = current();
+      const data = await call('onscreen', { hwnd: open.hwnd });
+      if (data.moved !== true) throw new Error(`没能把「${open.app}」的窗口放回屏幕`);
+      return { text: `已把「${open.app}」的窗口放回原来的位置。` };
+    },
     type: async input => {
       if (typeof input.text !== 'string' || !input.text) throw new Error('text 不能是空的');
       const at = input.x !== undefined || input.y !== undefined ? onWindow(input.x, input.y) : undefined;

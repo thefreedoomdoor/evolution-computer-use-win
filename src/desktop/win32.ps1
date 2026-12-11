@@ -66,6 +66,8 @@ public static class Desk {
   [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // Park a window off every monitor without activating it (SWP_NOACTIVATE), so the agent works without covering the user.
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int ht, uint flags);
   // Clipboard: the user's shared text buffer. Reading is passive; writing changes state they share, so the tool says so.
   [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr h);
   [DllImport("user32.dll")] static extern bool CloseClipboard();
@@ -280,6 +282,27 @@ public static class Desk {
     var target = Live(hwnd);
     PostMessage(target, 0x10, IntPtr.Zero, IntPtr.Zero);
     Thread.Sleep(120);
+  }
+
+  // --- Park a window off-screen so it does not cover the user, while it stays readable/clickable ---
+  static readonly Dictionary<long, RECT> parkedRects = new Dictionary<long, RECT>();
+  /** Move to the left of / above every monitor, same size, without activating it (focus never changes). */
+  public static bool MoveOffscreen(long hwnd) {
+    var w = Live(hwnd);
+    RECT r; if (!GetWindowRect(w, out r)) return false;
+    int width = r.R - r.L, height = r.B - r.T;
+    parkedRects[hwnd] = r;
+    int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77); // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+    // SWP_NOSIZE(1) | SWP_NOZORDER(4) | SWP_NOACTIVATE(16): move only, never steal the foreground.
+    return SetWindowPos(w, IntPtr.Zero, vx - width - 100, vy - 100, 0, 0, 0x0001 | 0x0004 | 0x0010);
+  }
+  /** Put it back where it was; false if it was not parked (or the window is gone). */
+  public static bool RestoreOnscreen(long hwnd) {
+    var w = Live(hwnd);
+    RECT r;
+    if (!parkedRects.TryGetValue(hwnd, out r)) return false;
+    parkedRects.Remove(hwnd);
+    return SetWindowPos(w, IntPtr.Zero, r.L, r.T, 0, 0, 0x0001 | 0x0004 | 0x0010);
   }
 
   /** Steps a drag takes between its two ends: enough that programs see the pointer travel, not jump. */
@@ -1657,6 +1680,8 @@ function Run($op, $a) {
     'scroll' { UseCursor([long]$a.hwnd); [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }
     'move' { UseCursor([long]$a.hwnd); [Desk]::Move([long]$a.hwnd, [int]$a.x, [int]$a.y); return @{} }
     'close' { [Desk]::Close([long]$a.hwnd); return @{} }
+    'offscreen' { return @{ moved = [Desk]::MoveOffscreen([long]$a.hwnd) } }
+    'onscreen' { return @{ moved = [Desk]::RestoreOnscreen([long]$a.hwnd) } }
     'class' { return @{ className = [Desk]::ClassName([long]$a.hwnd) } }
     # UI Automation: read the window's own controls (op list) or drive one of them (invoke/setValue/select/toggle/expand/
     # collapse/scrollIntoView) for programs that ignore posted messages. Its own ten-second STA thread lives in the Desk class.
