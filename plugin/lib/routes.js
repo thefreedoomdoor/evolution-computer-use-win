@@ -60,6 +60,33 @@ export function writeJson(res, status, payload) {
 
 const messageOf = (error) => String((error && error.message) || error || '未知错误').slice(0, 400);
 
+/** 只读方法不改状态，跨站也能回结果（响应受 CORS 限制，读不到内容）。 */
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * 写接口的跨站防护。这些接口只在本机回环上，没有会话凭据，所以只要发现「跨站」的明确证据就拒绝：
+ *  - Sec-Fetch-Site 为 cross-site / same-site（浏览器对跨站请求一定会带）；
+ *  - Origin 存在但与本机 Host 不一致，或为不透明来源 "null"（沙箱 iframe / file://）。
+ * 没有这两个头（命令行、同源以外的非浏览器客户端）不算跨站证据，放行——威胁模型是「用户浏览器里的页面发起的 CSRF」。
+ */
+function sameOrigin(req) {
+  const headers = req.headers || {};
+  const site = headers['sec-fetch-site'];
+  if (typeof site === 'string') {
+    const value = site.toLowerCase();
+    if (value === 'cross-site' || value === 'same-site') return false;
+  }
+  const origin = headers.origin;
+  if (typeof origin === 'string' && origin) {
+    if (origin === 'null') return false;
+    let host;
+    try { host = new URL(origin).host; } catch { return false; }
+    const target = typeof headers.host === 'string' ? headers.host : '';
+    if (!target || host !== target) return false;
+  }
+  return true;
+}
+
 /** 读请求体（带上限，字体上传要能过 8MB）；返回 { ok, value } 或 { ok:false, message, status }。 */
 function readBody(req, maxBytes) {
   return new Promise((resolve) => {
@@ -599,6 +626,12 @@ export function createSettingsApi(options) {
 
   const guarded = (handler) =>
     function guardedHandler(req, res) {
+      const method = String(req.method || 'GET').toUpperCase();
+      // 写接口先过跨站检查：跨站页面在用户浏览器里发起的 POST/DELETE 一律拒绝，避免被 CSRF 切模式/传字体/删文件。
+      if (!SAFE_METHODS.has(method) && !sameOrigin(req)) {
+        writeJson(res, 403, { ok: false, message: '拒绝跨站请求' });
+        return;
+      }
       Promise.resolve()
         .then(() => handler(req, res))
         .catch((error) => {
