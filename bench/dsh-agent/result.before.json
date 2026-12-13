@@ -1,10 +1,10 @@
 {
   "label": "改前 (6200a6b)",
   "commit": "6200a6b",
-  "completion": null,
-  "seconds": null,
-  "steps": null,
-  "screenshots": null,
-  "errors": null,
-  "notes": ""
+  "completion": "pass",
+  "seconds": 521,
+  "steps": 7,
+  "screenshots": 8,
+  "errors": 4,
+  "notes": "uia 动作默认附图：setValue/toggle/select/invoke 都返回截图；4 次重试（沙箱授权1、窗口误匹配1、uia select 无效2）；无 inspect_window/batch"
 }
