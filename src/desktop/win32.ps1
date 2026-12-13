@@ -660,11 +660,20 @@ public static class Desk {
   public class UiaIdent { public string automationId; public string name; public string role; }
   /** ref → identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
   static readonly Dictionary<long, Dictionary<string, UiaIdent>> uiaIdentities = new Dictionary<long, Dictionary<string, UiaIdent>>();
+  /** Serializes the ref→identity map across the per-call STA workers: one abandoned on timeout may still be walking it. */
+  static readonly object uiaGate = new object();
+  /** Circuit breaker: consecutive UIA timeouts per window, and a short cooldown once they pile up. */
+  static readonly Dictionary<long, int> uiaTimeouts = new Dictionary<long, int>();
+  static readonly Dictionary<long, DateTime> uiaCooldownUntil = new Dictionary<long, DateTime>();
+  const int UiaTimeoutLimit = 2;
+  const int UiaCooldownMs = 30000;
 
   static void UiaRemember(long hwnd, string refPath, string automationId, string name, string role) {
-    Dictionary<string, UiaIdent> map;
-    if (!uiaIdentities.TryGetValue(hwnd, out map)) { map = new Dictionary<string, UiaIdent>(); uiaIdentities[hwnd] = map; }
-    map[refPath] = new UiaIdent { automationId = automationId, name = name, role = role };
+    lock (uiaGate) {
+      Dictionary<string, UiaIdent> map;
+      if (!uiaIdentities.TryGetValue(hwnd, out map)) { map = new Dictionary<string, UiaIdent>(); uiaIdentities[hwnd] = map; }
+      map[refPath] = new UiaIdent { automationId = automationId, name = name, role = role };
+    }
   }
 
   /** Depth-first search for a control matching the remembered identity (automationId first, else role+name). */
@@ -719,7 +728,7 @@ public static class Desk {
   static AutomationElement UiaResolveOrRelocate(long hwnd, AutomationElement root, string refPath) {
     UiaIdent want = null;
     Dictionary<string, UiaIdent> map;
-    if (uiaIdentities.TryGetValue(hwnd, out map)) map.TryGetValue(refPath, out want);
+    lock (uiaGate) { if (uiaIdentities.TryGetValue(hwnd, out map)) map.TryGetValue(refPath, out want); }
     AutomationElement byPath = null;
     try { byPath = UiaResolve(root, refPath); } catch (Exception) { byPath = null; }
     if (byPath != null && (want == null || UiaMatches(byPath, want))) return byPath;
@@ -782,7 +791,10 @@ public static class Desk {
     }
     long foregroundAfter = 0;
     try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
-    if (foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd) {
+    // Only invoke has a background-safe path (BM_CLICK above); guard just its InvokePattern fallback. Other patterns
+    // (select/toggle/expand…) have no safe substitute here and may still raise the window on some frameworks — a known
+    // limitation, not silently guarded so it does not kill the capability.
+    if (op == "invoke" && foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd) {
       throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;
@@ -848,9 +860,11 @@ public static class Desk {
       try { title = UiaText(root.Current.Name); } catch (ElementNotAvailableException) { }
       UiaWalk(root, "", 0, limit, rows, truncated);
       // Remember what each ref pointed at, so a later action can find the same control after the tree shifted.
-      uiaIdentities[hwnd] = new Dictionary<string, UiaIdent>();
-      foreach (var row in rows) {
-        UiaRemember(hwnd, (string)row["ref"], (string)row["automationId"], (string)row["name"], (string)row["role"]);
+      lock (uiaGate) {
+        uiaIdentities[hwnd] = new Dictionary<string, UiaIdent>();
+        foreach (var row in rows) {
+          UiaRemember(hwnd, (string)row["ref"], (string)row["automationId"], (string)row["name"], (string)row["role"]);
+        }
       }
       inner = new Dictionary<string, object>();
       inner["hwnd"] = hwnd;
@@ -898,6 +912,16 @@ public static class Desk {
     Dictionary<string, object> result = null;
     Exception failure = null;
     string kind = op == null ? "" : op;
+    lock (uiaGate) {
+      DateTime until;
+      if (uiaCooldownUntil.TryGetValue(hwnd, out until)) {
+        if (DateTime.UtcNow < until) {
+          int left = (int)Math.Ceiling((until - DateTime.UtcNow).TotalSeconds);
+          throw new Exception("\u8FD9\u4E2A\u7A97\u53E3\u7684 UIA \u8FDE\u7EED\u8D85\u65F6\uFF0C\u5DF2\u6682\u505C\u7EA6 " + left + " \u79D2\uFF08\u53EF\u80FD\u5B83\u6709\u963B\u585E\u7684\u5BF9\u8BDD\u6846\uFF0C\u6216 UIA \u63D0\u4F9B\u65B9\u5361\u4F4F\u4E86\uFF09\u3002\u8FD9\u6BB5\u65F6\u95F4\u6539\u7528 desktop shot \u770B\u622A\u56FE\u3001\u6309\u50CF\u7D20\u64CD\u4F5C\u3002");
+        }
+        uiaCooldownUntil.Remove(hwnd);
+      }
+    }
     Thread worker = new Thread(delegate() {
       try { SetThreadDpiAwarenessContext(new IntPtr(-4)); result = UiaWork(hwnd, kind, refPath, value, max); }
       catch (Exception error) { failure = error; }
@@ -908,9 +932,14 @@ public static class Desk {
     // A wait op is allowed to run for its own (bounded) timeout plus a little slack; everything else keeps the hard 10s cap.
     int joinMs = kind == "wait" ? (max <= 0 ? 5000 : (max > 10000 ? 10000 : max)) + 2000 : UiaTimeoutMs;
     if (!worker.Join(joinMs)) {
+      lock (uiaGate) {
+        int count; uiaTimeouts.TryGetValue(hwnd, out count); count += 1; uiaTimeouts[hwnd] = count;
+        if (count >= UiaTimeoutLimit) uiaCooldownUntil[hwnd] = DateTime.UtcNow.AddMilliseconds(UiaCooldownMs);
+      }
       if (kind == "list") throw new Exception("UIA \u8BFB\u53D6\u754C\u9762\u5143\u7D20 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u5148 desktop shot \u770B\u4E00\u773C");
       throw new Exception("UIA \u64CD\u4F5C 10 \u79D2\u6CA1\u6709\u8FD4\u56DE\uFF0C\u53EF\u80FD\u5F39\u51FA\u4E86\u5BF9\u8BDD\u6846\uFF1B\u8FD9\u4E00\u6B65\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u5148 desktop shot \u770B\u4E00\u773C");
     }
+    lock (uiaGate) { uiaTimeouts.Remove(hwnd); }
     if (failure != null) throw new Exception(failure.Message);
     return result;
   }
