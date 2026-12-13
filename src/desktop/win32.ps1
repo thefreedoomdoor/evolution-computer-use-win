@@ -7,7 +7,7 @@
 param([string]$Pipe = '', [string]$Key = '')
 $ErrorActionPreference = 'Stop'
 
-Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -18,6 +18,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Automation;
+using Accessibility;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
 public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
@@ -59,6 +60,20 @@ public static class Desk {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll", EntryPoint = "SendMessageW")] static extern IntPtr SendClickToControl(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object acc);
+  /** A control with its own window but no classic press: MSAA's default action usually does not raise the window. */
+  static bool TryAccessibleInvoke(IntPtr hwnd) {
+    try {
+      Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+      object acc;
+      int hr = AccessibleObjectFromWindow(hwnd, 0xFFFFFFFC, ref iid, out acc);
+      if (hr != 0 || acc == null) return false;
+      var accessible = acc as Accessibility.IAccessible;
+      if (accessible == null) return false;
+      accessible.accDoDefaultAction(0);
+      return true;
+    } catch (Exception) { return false; }
+  }
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
@@ -778,6 +793,7 @@ public static class Desk {
         // A classic control with its own window: BM_CLICK is the background-safe press (it never raises the window),
         // where InvokePattern can bring the program to the foreground. Anything else falls back to InvokePattern.
         if (native != 0 && pressable) SendClickToControl(new IntPtr(native), 0x00F5, IntPtr.Zero, IntPtr.Zero);
+        else if (native != 0 && TryAccessibleInvoke(new IntPtr(native))) { /* MSAA default action: no window raised */ }
         else ((InvokePattern)pattern).Invoke();
       }
       else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
@@ -791,10 +807,10 @@ public static class Desk {
     }
     long foregroundAfter = 0;
     try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
-    // Only invoke has a background-safe path (BM_CLICK above); guard just its InvokePattern fallback. Other patterns
-    // (select/toggle/expand…) have no safe substitute here and may still raise the window on some frameworks — a known
-    // limitation, not silently guarded so it does not kill the capability.
-    if (op == "invoke" && foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd) {
+    bool focusStolen = foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd;
+    // Invoke has a background-safe path (BM_CLICK / MSAA above); guard only its InvokePattern fallback. Other patterns
+    // (select/toggle/expand…) have no safe substitute — they still run, but report if they raised the window.
+    if (op == "invoke" && focusStolen) {
       throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;
@@ -813,6 +829,7 @@ public static class Desk {
     answer["role"] = doneRole;
     answer["patterns"] = gone || donePatterns == null ? new List<string>() : donePatterns;
     answer["gone"] = gone;
+    answer["focusStolen"] = focusStolen;
     return answer;
   }
 

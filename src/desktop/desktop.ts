@@ -580,6 +580,8 @@ export function createDesktop(deps: {
       const role = typeof done.role === 'string' && done.role ? done.role : '控件';
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
       let text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
+      // 没安全替代的 uia 动作（select/toggle 等）可能仍把窗口顶到前台：照做，但如实提醒（invoke 的那种会直接报红线错）。
+      if (done.focusStolen === true) text += '（注意：这个操作把窗口切到了前台，可能抢了用户焦点；后台模式建议把它设为前台策略。）';
       // 能读字就不截图：动作做完顺手 getText 读回，把结果写进文字；读不到就算了，不吹。
       if (op === 'setValue' || op === 'select' || op === 'toggle' || op === 'invoke' || op === 'expand' || op === 'collapse') {
         try {

@@ -331,6 +331,7 @@ export function appearanceFromLegacyOverlay(appearance, overlay) {
 
 export const POLICY_KINDS = ['exe', 'app', 'title'];
 export const POLICY_MODES = ['foreground', 'background'];
+export const POLICY_PERCEPTIONS = ['uia', 'screen', 'browser'];
 
 /** 与服务器 src/policies.ts 的 parsePolicies 一致：先匹配先赢、按 kind:value 去重。 */
 export function parsePolicies(value) {
@@ -350,6 +351,7 @@ export function parsePolicies(value) {
     const key = kind + ':' + target.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    const perception = POLICY_PERCEPTIONS.includes(item.perception) ? item.perception : undefined;
     result.push({
       match: kind + ':' + target,
       label:
@@ -357,6 +359,7 @@ export function parsePolicies(value) {
           ? item.label.trim().slice(0, 120)
           : target,
       mode: item.mode,
+      ...(perception ? { perception } : {}),
     });
   }
   return result;
@@ -386,6 +389,9 @@ export function validatePoliciesPayload(body) {
     if (slash <= 0 || !target) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 需要 exe:/app:/title: 前缀' };
     if (!POLICY_KINDS.includes(kind)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 前缀只能是 exe:/app:/title:' };
     if (!POLICY_MODES.includes(item.mode)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 mode 只能是 foreground 或 background' };
+    if (item.perception !== undefined && item.perception !== null && !POLICY_PERCEPTIONS.includes(item.perception)) {
+      return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 perception 只能是 uia/screen/browser（或留空）' };
+    }
     if (item.label !== undefined && item.label !== null && typeof item.label !== 'string') {
       return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 label 必须是字符串' };
     }

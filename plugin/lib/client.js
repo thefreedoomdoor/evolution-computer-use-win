@@ -1564,6 +1564,13 @@ window.__ModuleLoader__.load({
       { value: 'background', label: '只能后台' },
     ];
 
+    const POLICY_PERCEPTIONS = [
+      { value: 'inherit', label: '感知：自动' },
+      { value: 'uia', label: '无障碍文字' },
+      { value: 'screen', label: '截图' },
+      { value: 'browser', label: '网页 CDP' },
+    ];
+
     function fetchJson(url, options) {
       return fetch(url, options).then((response) =>
         response.json().then(
@@ -1939,6 +1946,7 @@ window.__ModuleLoader__.load({
 
       const setModeFor = (win, mode) => {
         if (!win) return;
+        const existing = policyFor(win);
         const exeKey = win.exe ? ('exe:' + String(win.exe)).toLowerCase() : '';
         const titleKey = win.title ? ('title:' + String(win.title)).toLowerCase() : '';
         const keep = apps.filter((item) => {
@@ -1953,9 +1961,30 @@ window.__ModuleLoader__.load({
             match: match,
             label: String(win.title || win.exe || match).trim().slice(0, 120),
             mode: mode,
+            ...(existing && existing.perception ? { perception: existing.perception } : {}),
           });
         }
         send({ version: 1, apps: nextApps });
+      };
+
+      const setPerceptionFor = (win, perception) => {
+        if (!win) return;
+        const exeKey = win.exe ? ('exe:' + String(win.exe)).toLowerCase() : '';
+        const titleKey = win.title ? ('title:' + String(win.title)).toLowerCase() : '';
+        const match = win.exe ? 'exe:' + win.exe : win.title ? 'title:' + win.title : '';
+        if (!match) return;
+        const existing = policyFor(win);
+        const keep = apps.filter((item) => {
+          const key = String(item.match || '').toLowerCase();
+          return (!exeKey || key !== exeKey) && (!titleKey || key !== titleKey);
+        });
+        const next = {
+          match: match,
+          label: String(win.title || win.exe || match).trim().slice(0, 120),
+          mode: existing ? existing.mode : 'background',
+        };
+        if (perception && perception !== 'inherit') next.perception = perception;
+        send({ version: 1, apps: keep.concat([next]) });
       };
 
       const removePolicy = (policy) => {
@@ -1983,6 +2012,7 @@ window.__ModuleLoader__.load({
       const selectedWindow = selected === null ? null : windows.find((win) => win.hwnd === selected) || null;
       const selectedPolicy = selectedWindow ? policyFor(selectedWindow) : null;
       const selectedMode = selectedPolicy ? selectedPolicy.mode : 'inherit';
+      const selectedPerception = selectedPolicy && selectedPolicy.perception ? selectedPolicy.perception : 'inherit';
 
       const toolbar = h(
         'div',
@@ -2032,6 +2062,33 @@ window.__ModuleLoader__.load({
                       background: selectedMode === item.value ? 'var(--dsw-alias-brand-primary, #5b8def)' : 'transparent',
                       color: selectedMode === item.value ? onBrandText : 'inherit',
                       fontWeight: selectedMode === item.value ? 600 : 400,
+                      cursor: saving ? 'progress' : 'pointer',
+                    },
+                  },
+                  item.label
+                )
+              )
+            ),
+            h(
+              'div',
+              { style: { display: 'inline-flex', alignItems: 'stretch', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.45))', borderRadius: '7px', overflow: 'hidden', marginTop: '6px' } },
+              POLICY_PERCEPTIONS.map((item, index) =>
+                h(
+                  'button',
+                  {
+                    key: item.value,
+                    type: 'button',
+                    disabled: saving,
+                    onClick: () => setPerceptionFor(selectedWindow, item.value),
+                    style: {
+                      fontSize: '11px',
+                      lineHeight: '22px',
+                      padding: '0 8px',
+                      border: 'none',
+                      borderLeft: index === 0 ? 'none' : '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+                      background: selectedPerception === item.value ? 'var(--dsw-alias-brand-primary, #5b8def)' : 'transparent',
+                      color: selectedPerception === item.value ? onBrandText : 'inherit',
+                      fontWeight: selectedPerception === item.value ? 600 : 400,
                       cursor: saving ? 'progress' : 'pointer',
                     },
                   },
