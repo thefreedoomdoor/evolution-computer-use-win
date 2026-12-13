@@ -94,6 +94,9 @@ test('a point outside the picture is refused before the window is touched', asyn
   const s = setup();
   await s.desktop.act({ action: 'open', app: '微信' });
   await assert.rejects(s.desktop.act({ action: 'click', x: 1300, y: 10 }), /要在截图里面（1280×1024）/);
+  // 像素下标是 0..宽-1：等于宽/高就已经在图外（之前 > 放过了一像素）。
+  await assert.rejects(s.desktop.act({ action: 'click', x: 1280, y: 10 }), /要在截图里面（1280×1024）/, 'x 等于宽度也拒绝');
+  await assert.rejects(s.desktop.act({ action: 'click', x: 10, y: 1024 }), /要在截图里面（1280×1024）/, 'y 等于高度也拒绝');
   await assert.rejects(s.desktop.act({ action: 'click' }), /要给 x、y/);
   assert.equal(s.ops().includes('click'), false);
 });

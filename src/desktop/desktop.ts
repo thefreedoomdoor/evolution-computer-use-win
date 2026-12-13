@@ -215,7 +215,7 @@ export function createDesktop(deps: {
     current();
     if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
     if (typeof x !== 'number' || typeof y !== 'number') throw new Error('要给 x、y（截图上的像素）');
-    if (x < 0 || y < 0 || x > view.width || y > view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
+    if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
     return { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
   }
 
