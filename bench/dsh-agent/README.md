@@ -32,6 +32,21 @@
    node bench/dsh-agent/render.mjs
    # 生成 bench/dsh-agent/compare.svg
    ```
+   需要 PNG（便于贴图）时，用 Edge 无头把 SVG 截成图：
+   ```bash
+   "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu \
+     --screenshot="D:\\evolution-computer-use\\bench\\dsh-agent\\compare.png" --window-size=920,460 \
+     "file:///D:/evolution-computer-use/bench/dsh-agent/compare.svg"
+   ```
+
+## 本仓库已跑出的结果（2026-12-13）
+
+| 版本 | 完成 | 耗时 | 步数 | 附图步数 | 错误/重试 |
+| --- | --- | --- | --- | --- | --- |
+| 改前 `6200a6b` | ✓ | 521s | 7 | 8 | 4 |
+| 改后 `eb7eadf` | ✓ | 507s | 7 | **4** | 6 |
+
+结论：两轮都完成；最确定的收益是**附图从 8 降到 4（−50%）**（uia 从每步截图改为文字）；墙钟时间单次几乎持平（都被一次约 2 分钟的 `uia select` 拖长），错误数受环境偶发影响，在单次样本噪声内。图见 `compare.svg` / `compare.png`。
 
 > 说明：改前 / 改后切换会动工作树，跑完务必切回 `feat/faster-reaction` 并 `npm run build`；本基准不改产品逻辑，只记录。
 > 受模型能力与余额影响，两轮结果有随机性；为公平，两轮用同一模型、同一会话设置、同一提示词。
