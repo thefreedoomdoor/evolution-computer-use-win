@@ -297,6 +297,8 @@ export function createDesktop(deps: {
     }
   }
   /** The user's window goes back in front; a sentence for the agent when that did not work. */
+  // 红线说明（见 docs/design/acceptance/security-review-2026-12-13.md）：后台启动/从托盘唤起一个程序时，ShellExecute 或程序自己会
+  // 把它带到前台，这里是把焦点「还回去」——唯一会动前台的路径，且只在确实被抢走后才调 refocus（helper 里 front==to 会直接返回，不调 SetForegroundWindow）。
   async function giveBack(foreground: number): Promise<string> {
     if (!foreground) return '原来在前面的是桌面，焦点留在新窗口上。';
     // The program pulls itself to the front a moment after its window shows (WeChat from the tray does), which undoes
