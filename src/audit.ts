@@ -72,6 +72,15 @@ interface LiveRow { at: string; ok: boolean; action: string; app: string; detail
 const two = (value: number) => String(value).padStart(2, '0');
 const three = (value: number) => String(value).padStart(3, '0');
 
+/**
+ * What was typed (desktop type / uia setValue) can be a password or a private message. `recent()` already keeps
+ * "what she did" without "what she typed"; the on-disk log must match: keep a length marker, never the characters.
+ */
+function concealText(text: string | undefined): string {
+  if (!text) return '';
+  return `‹已隐去 ${[...text].length} 字›`;
+}
+
 /** 本地打卡：HH:mm:ss。 */
 function clock(at: Date): string {
   return `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
@@ -373,7 +382,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
           exe: entry.exe ?? '', title: entry.title ?? '',
           x: entry.x ?? null, y: entry.y ?? null, x2: entry.x2 ?? null, y2: entry.y2 ?? null,
           double: entry.double === true, right: entry.right === true,
-          key: entry.key ?? '', modifiers: entry.modifiers ?? [], text: entry.text ?? '',
+          key: entry.key ?? '', modifiers: entry.modifiers ?? [], text: concealText(entry.text),
           direction: entry.direction ?? '', seconds: entry.seconds ?? 0,
           ok: entry.ok === true, result, reason: reason ?? '', shot,
         };

@@ -158,6 +158,18 @@ test('one Chinese phrase per step for the audit window: click, double, right, dr
   assert.equal(say({ action: 'inbox_read' }), '看信箱');
 });
 
+test('typed text is never persisted: the day file keeps a length marker, the live phrase keeps only the count', () => {
+  const s = setup();
+  const audit = createAudit();
+  const typed = entry({ action: 'type', text: '机密数据', x: undefined, y: undefined, result: '已输入。' });
+  audit.record(typed);
+  const [row] = rows(join(s.root, dayName(NOON)));
+  assert.equal(row.text, '‹已隐去 4 字›', '落盘的是字数提示，不是键入的字符');
+  assert.doesNotMatch(JSON.stringify(row), /机密|数据/, '日文件里搜不到键入的内容');
+  assert.equal(detailOf(typed), '输入 4 个字', '审计窗只给字数');
+  audit.close();
+});
+
 test('a screenshot is kept in shots/ while the policy allows it, and only the words are kept when it does not', () => {
   const s = setup();
   const audit = createAudit();
