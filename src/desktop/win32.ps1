@@ -58,6 +58,7 @@ public static class Desk {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll", EntryPoint = "SendMessageW")] static extern IntPtr SendClickToControl(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
@@ -755,8 +756,21 @@ public static class Desk {
       List<string> has = UiaPatternsOf(element);
       throw new Exception(label + "\u4E0D\u652F\u6301 " + op + "\uFF0C\u5B83\u652F\u6301\uFF1A" + (has.Count == 0 ? "\u6CA1\u6709\u53EF\u64CD\u4F5C\u7684 Pattern" : string.Join("\u3001", has.ToArray())));
     }
+    long foregroundBefore = 0;
+    try { foregroundBefore = GetForegroundWindow().ToInt64(); } catch (Exception) { }
     try {
-      if (op == "invoke") ((InvokePattern)pattern).Invoke();
+      if (op == "invoke") {
+        int native = 0; bool pressable = false;
+        try {
+          native = now.NativeWindowHandle;
+          var type = now.ControlType;
+          pressable = type == ControlType.Button || type == ControlType.CheckBox || type == ControlType.RadioButton;
+        } catch (Exception) { }
+        // A classic control with its own window: BM_CLICK is the background-safe press (it never raises the window),
+        // where InvokePattern can bring the program to the foreground. Anything else falls back to InvokePattern.
+        if (native != 0 && pressable) SendClickToControl(new IntPtr(native), 0x00F5, IntPtr.Zero, IntPtr.Zero);
+        else ((InvokePattern)pattern).Invoke();
+      }
       else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
       else if (op == "select") ((SelectionItemPattern)pattern).Select();
       else if (op == "toggle") ((TogglePattern)pattern).Toggle();
@@ -765,6 +779,11 @@ public static class Desk {
       else ((ScrollItemPattern)pattern).ScrollIntoView();
     } catch (Exception failure) {
       throw new Exception(label + "\u6267\u884C " + op + " \u5931\u8D25\uFF1A" + failure.Message + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C\u5F53\u524D\u754C\u9762\uFF0C\u5FC5\u8981\u65F6\u91CD\u65B0 uia list");
+    }
+    long foregroundAfter = 0;
+    try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
+    if (foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd) {
+      throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;
     string doneName = name, doneRole = role;

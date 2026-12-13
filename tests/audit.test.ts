@@ -86,7 +86,7 @@ test('the reason: what the agent said, else the last thought in activity.json, f
   audit.close();
 });
 
-test('the audit window reads audit-live.tsv: 40 rows, 7 columns, no tab or newline inside a field, no .tmp left behind', () => {
+test('the audit window reads audit-live.tsv: 40 rows, 8 columns, no tab or newline inside a field, no .tmp left behind', () => {
   const s = setup();
   const audit = createAudit();
   for (let i = 0; i < 45; i += 1) {
@@ -97,10 +97,10 @@ test('the audit window reads audit-live.tsv: 40 rows, 7 columns, no tab or newli
   const shown = lines(file);
   assert.equal(shown.length, 40, 'only the latest 40');
   for (const row of shown) {
-    assert.equal(row.split('\t').length, 7, 'tab only ever separates columns');
+    assert.equal(row.split('\t').length, 8, 'tab only ever separates columns');
     assert.ok(!/[\r\n]/.test(row));
   }
-  const [at, ok, action, app, detail, reason, shot] = shown.at(-2)!.split('\t');
+  const [at, ok, action, app, detail, reason, shot, hwnd] = shown.at(-2)!.split('\t');
   assert.match(at, /^\d{2}:\d{2}:\d{2}$/, 'HH:mm:ss');
   assert.equal(ok, '1');
   assert.equal(action, 'press');
@@ -108,6 +108,7 @@ test('the audit window reads audit-live.tsv: 40 rows, 7 columns, no tab or newli
   assert.equal(detail, '按键 Ctrl+S');
   assert.equal(reason, '第44步 原因 第二行', 'tab and newline become a space');
   assert.equal(shot, '');
+  assert.equal(hwnd, '', 'no bound window handle: the column is still there, just empty');
   assert.ok(!readdirSync(s.root).some(name => name.includes('.tmp')), 'written aside and renamed, never left half');
   const failed = shown.at(-1)!.split('\t');
   assert.equal(failed[1], '0', 'a step that failed says so');
@@ -121,6 +122,21 @@ test('the audit window reads audit-live.tsv: 40 rows, 7 columns, no tab or newli
   assert.equal(after.length, 40);
   assert.equal(after.at(-1)!.split('\t')[4], '打开 微信', 'a new audit carries on from the rows already there');
   again.close();
+  audit.close();
+});
+
+test('audit-live carries the bound window handle on the 8th column; an old 7-column row still loads', () => {
+  const s = setup();
+  const file = join(s.root, 'audit-live.tsv');
+  // 上次留下的老文件只有 7 列（没有 hwnd）：读进来补成 8 列，第 8 列空。
+  writeFileSync(file, '13:02:11\t1\tclick\t微信\t点击 (1,2)\t\t\n', 'utf8');
+  const audit = createAudit();
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12), hwnd: 987654 }));
+  const shown = lines(file);
+  assert.equal(shown.length, 2, 'the old row carries on and the new one is appended');
+  assert.equal(shown[0].split('\t').length, 8, 'the old 7-column row is padded to 8');
+  assert.equal(shown[0].split('\t')[7], '', 'an old row has no window handle');
+  assert.equal(shown.at(-1)!.split('\t')[7], '987654', 'the new row names the window it is bound to');
   audit.close();
 });
 

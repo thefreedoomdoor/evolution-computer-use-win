@@ -52,7 +52,7 @@ default below.
       "title": { "family": "Microsoft YaHei UI", "size": 13, "bold": true },
       "body": { "family": "Microsoft YaHei UI", "size": 12.5, "bold": false }
     },
-    "layout": { "rows": 12, "showTime": true, "showReason": true, "showThumb": false,
+    "layout": { "rows": 12, "showTime": true, "showReason": true, "showThumb": false, "liveThumb": false,
                 "padding": 12, "gap": 6 }
   },
   "thought": {

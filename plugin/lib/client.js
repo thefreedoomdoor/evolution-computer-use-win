@@ -1515,7 +1515,8 @@ window.__ModuleLoader__.load({
             { style: { display: 'flex', flexWrap: 'wrap', gap: '14px', marginTop: '8px' } },
             h(CheckField, { label: '显示时间', checked: layout.showTime !== false, onChange: (value) => props.onPatch({ layout: { showTime: value } }) }),
             h(CheckField, { label: '显示原因', checked: layout.showReason !== false, onChange: (value) => props.onPatch({ layout: { showReason: value } }) }),
-            h(CheckField, { label: '显示截图缩略图', checked: layout.showThumb === true, onChange: (value) => props.onPatch({ layout: { showThumb: value } }) })
+            h(CheckField, { label: '显示截图缩略图', checked: layout.showThumb === true, onChange: (value) => props.onPatch({ layout: { showThumb: value } }) }),
+            h(CheckField, { label: '最新一步实时刷新（需开缩略图）', checked: layout.liveThumb === true, onChange: (value) => props.onPatch({ layout: { liveThumb: value } }) })
           )
         ),
         h(Card, null, h(CardTitle, null, '预览'), h(AuditPreview, { audit: audit }))

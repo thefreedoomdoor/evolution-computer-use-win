@@ -31,7 +31,7 @@ export interface BannerAppearance {
 
 export interface AuditColors { bg: string; border: string; text: string; muted: string; accent: string; reason: string; shot: string }
 export interface AuditFonts { title: FontSpec; body: FontSpec }
-export interface AuditLayout { rows: number; showTime: boolean; showReason: boolean; showThumb: boolean; padding: number; gap: number }
+export interface AuditLayout { rows: number; showTime: boolean; showReason: boolean; showThumb: boolean; liveThumb: boolean; padding: number; gap: number }
 export interface AuditAppearance {
   enabled: boolean; width: number; height: number; opacity: number; locked: boolean;
   position: AuditPosition; x: number | null; y: number | null;
@@ -101,7 +101,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
       title: { family: 'Microsoft YaHei UI', size: 13, bold: true },
       body: { family: 'Microsoft YaHei UI', size: 12.5, bold: false },
     },
-    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, padding: 12, gap: 6 },
+    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, liveThumb: false, padding: 12, gap: 6 },
   },
   thought: {
     width: 360,
@@ -215,6 +215,7 @@ function audit(value: unknown): AuditAppearance {
       showTime: flag(layout.showTime, base.layout.showTime),
       showReason: flag(layout.showReason, base.layout.showReason),
       showThumb: flag(layout.showThumb, base.layout.showThumb),
+      liveThumb: flag(layout.liveThumb, base.layout.liveThumb),
       padding: int(layout.padding, base.layout.padding, 0, 60),
       gap: int(layout.gap, base.layout.gap, 0, 40),
     },

@@ -331,6 +331,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
         auditOverlayShowTime: audit.layout.showTime,
         auditOverlayShowReason: audit.layout.showReason,
         auditOverlayShowThumb: audit.layout.showThumb,
+        auditOverlayLiveThumb: audit.layout.liveThumb,
         auditOverlayBg: argb(audit.colors.bg),
         auditOverlayBorder: argb(audit.colors.border),
         auditOverlayText: argb(audit.colors.text),

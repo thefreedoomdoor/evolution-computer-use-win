@@ -28,7 +28,7 @@ export function createTurns<I extends { action: string }>(deps: {
   /** What the agent is on, for the status list of the agent's last actions. */
   app(): string | undefined;
   /** The window behind that name, for the audit: an executable and a title let the user's per-app policies and the audit window tell programs apart. */
-  about?(): { exe?: string; title?: string } | undefined;
+  about?(): { exe?: string; title?: string; hwnd?: number } | undefined;
   /** The agent sent input; `what` is how it is named to the agent. */
   acted?(what: string): void;
   /** 审计：每一步做了什么、成没成、为什么做。审计自己决定要不要留截图，也自己吞掉所有错误。 */
@@ -62,7 +62,7 @@ export function createTurns<I extends { action: string }>(deps: {
       const about = deps.about?.();
       sink.record({
         at: new Date(), tool: 'desktop', action: input.action, app: deps.app() ?? '',
-        exe: about?.exe, title: about?.title,
+        exe: about?.exe, title: about?.title, hwnd: about?.hwnd,
         x: number('x'), y: number('y'), x2: number('x2'), y2: number('y2'),
         double: raw.double === true, right: raw.right === true,
         key: said('key'), text: said('text'), direction: said('direction'), seconds: number('seconds'),
@@ -79,7 +79,8 @@ export function createTurns<I extends { action: string }>(deps: {
     act(input: I): Promise<DesktopResult> {
       const work = deps.run[input.action];
       if (!work) return Promise.reject(new Error(`不认识的 action：${input.action}，可用：${Object.keys(deps.run).join('、')}`));
-      const touches = input.action !== 'review';
+      // 只看不动的（回放结果 review、分类窗口 inspect）既不受"停下"拦，也不点亮操作提示。
+      const touches = input.action !== 'review' && input.action !== 'inspect';
       const done = queue.then(async () => {
         if (touches && halted) throw new Error(STOPPED);
         const what = INPUTS[input.action];

@@ -11,6 +11,8 @@ import { errorText } from './shared/faults.ts';
 export interface AuditEntry {
   at: Date; tool: string; action: string; app: string;
   exe?: string; title?: string;
+  /** 这一步绑定的目标窗口句柄：审计窗据此显示该窗口的实时缩略（只进 audit-live，不进日文件）。 */
+  hwnd?: number;
   x?: number; y?: number; x2?: number; y2?: number;
   double?: boolean; right?: boolean; key?: string; modifiers?: number[];
   text?: string; direction?: string; seconds?: number;
@@ -65,7 +67,7 @@ const SHOT_NAME = /^(\d{4})(\d{2})(\d{2})-\d{6}-\d{3}-\d+\.png$/;
 type Activity = { sessionId?: string; turn?: number | string; progress?: { reasoning?: string } };
 
 /** audit-live.tsv 的一行。 */
-interface LiveRow { at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string }
+interface LiveRow { at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string; hwnd: string }
 
 const two = (value: number) => String(value).padStart(2, '0');
 const three = (value: number) => String(value).padStart(3, '0');
@@ -226,7 +228,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
   /** 先写 .tmp 再 rename：审计窗永远读不到半行。 */
   function flush(): void {
     const tmp = `${livePath}.${process.pid}.tmp`;
-    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot].map(cell).join('\t')).join('\n');
+    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot, row.hwnd].map(cell).join('\t')).join('\n');
     try {
       writeFileSync(tmp, body ? `${body}\n` : '', 'utf8');
       renameSync(tmp, livePath);
@@ -241,9 +243,9 @@ export function createAudit(options: AuditOptions = {}): Audit {
     try {
       live = readFileSync(livePath, 'utf8').split(/\r?\n/).filter(line => line.trim()).map(line => {
         const cells = line.split('\t');
-        while (cells.length < 7) cells.push('');
-        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = ''] = cells;
-        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot };
+        while (cells.length < 8) cells.push('');
+        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = '', hwnd = ''] = cells;
+        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot, hwnd };
       }).slice(-LIVE_ROWS);
     } catch { live = []; }
   }
@@ -377,7 +379,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
         };
         try { appendFileSync(join(root, dayFile(at)), `${JSON.stringify(line)}\n`, 'utf8'); }
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
-        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot });
+        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '' });
         if (live.length > LIVE_ROWS) live = live.slice(-LIVE_ROWS);
         flush();
         if (Date.now() - lastClean >= CLEAN_MS) { lastClean = Date.now(); clean(); }

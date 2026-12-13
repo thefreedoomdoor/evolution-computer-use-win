@@ -9,6 +9,8 @@ import type { DesktopDriver } from './driver.ts';
 import { isRunning } from './processes.ts';
 import { createRecording } from './recording.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
+import { inspectWindow } from './inspect.ts';
+import { policyPerception } from '../policies.ts';
 import { watching } from './watching.ts';
 
 export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
@@ -506,6 +508,13 @@ export function createDesktop(deps: {
     record: input => watch.record(input),
     stop: () => watch.stop(),
     review: input => watch.review(input),
+    // 只读：看一个窗口该用哪条路（无障碍文字 / 截图 / 网页 CDP），不点不动、不抢焦点。
+    inspect: async input => ({ text: await inspectWindow({ app: input.app }, {
+      windows: async () => (await list()).windows,
+      call: (op, args = {}) => call(op, args),
+      current: () => window ? { hwnd: window.hwnd, app: window.app } : undefined,
+      perception: entry => policyPerception({ exe: entry.exe, title: entry.title, app: input.app }),
+    }) }),
     open: input => open(input.app, input.url, input.path, input.file),
     // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。
     finish: async () => ({ text: (await endTask()) || '本任务没有新打开需要关闭的窗口（一开始就开着的窗口都保持原样）。' }),
@@ -570,9 +579,30 @@ export function createDesktop(deps: {
       const name = typeof done.name === 'string' && done.name ? done.name : ref;
       const role = typeof done.role === 'string' && done.role ? done.role : '控件';
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
-      const text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
+      let text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
+      // 能读字就不截图：动作做完顺手 getText 读回，把结果写进文字；读不到就算了，不吹。
+      if (op === 'setValue' || op === 'select' || op === 'toggle' || op === 'invoke' || op === 'expand' || op === 'collapse') {
+        try {
+          const read = await call('uia', { hwnd: open.hwnd, op: 'getText', ref });
+          const said = (read.uia && typeof read.uia === 'object' ? read.uia : {}) as Record<string, unknown>;
+          if (said.has === true && typeof said.text === 'string') {
+            const flat = said.text.replace(/\s+/g, ' ').trim();
+            text += ` 读回：「${flat.length > 120 ? flat.slice(0, 120) + '…' : flat}」`;
+          }
+        } catch { /* 读回是可选的，读不到不算这一步失败 */ }
+      }
       try {
-        return await after(text, undefined, input.quiet === true);
+        // uia 默认只回文字、不附图；要看画面再给 shot:true（或另发 desktop shot）。
+        if (input.shot !== true) {
+          // 不截图，但仍然看一眼窗口还在不在：它自己关掉了就解绑并如实说，不能默默留着旧绑定。
+          try { await visible(); }
+          catch (error) {
+            if (error instanceof WindowGone) return { text: `${text}（操作后这个窗口关掉了，窗口绑定已解除。）` };
+            throw error;
+          }
+          return { text };
+        }
+        return await after(text, undefined, false);
       } catch (error) {
         // The action itself has landed — the control went away because its window closed — and only the picture is
         // missing. Nothing else is tolerated here: every other failure still travels out as it did.
@@ -681,7 +711,7 @@ export function createDesktop(deps: {
   };
 
   const turns = createTurns<DesktopInput>({
-    run, sign, recording, app: () => window?.app, about: () => window ? { exe: window.exe, title: window.title } : undefined,
+    run, sign, recording, app: () => window?.app, about: () => window ? { exe: window.exe, title: window.title, hwnd: window.hwnd } : undefined,
     ...(deps.lingerMs === undefined ? {} : { lingerMs: deps.lingerMs }),
     acted: what => { acted = { what, at: Date.now() }; },
     ...(deps.audit ? { audit: deps.audit } : {}),
@@ -722,6 +752,8 @@ export interface DesktopInput {
   max?: number;
   /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
   quiet?: boolean;
+  /** For `uia`: also attach a picture (default is text-only). */
+  shot?: boolean;
   /** 为什么做这一步：原样写进审计，用户看得见 agent 每一步的打算。 */
   reason?: string;
 }

@@ -46,12 +46,19 @@ test('numbers are clamped, unknown positions and bad colors fall back', () => {
   assert.equal(parsed.banner.layout.padding, 80);
   assert.equal(parsed.audit.width, 220);
   assert.equal(parsed.audit.layout.rows, 40);
+  assert.equal(parsed.audit.layout.liveThumb, false, 'live thumbnail is off unless asked for');
   assert.equal(parsed.thought.width, 240);
   assert.equal(parsed.thought.height, 1600);
   assert.equal(parsed.thought.opacity, 100);
   assert.equal(parsed.auditLog.retentionDays, 1);
   assert.equal(parsed.auditLog.maxScreenshotsMB, 20);
   assert.equal(parsed.auditLog.maxEntries, 100);
+});
+
+test('a live thumbnail switch is accepted and off by default', () => {
+  const on = parseAppearance({ audit: { layout: { liveThumb: true } } });
+  assert.equal(on.audit.layout.liveThumb, true);
+  assert.equal(parseAppearance({}).audit.layout.liveThumb, false);
 });
 
 test('a partial object keeps every other default', () => {

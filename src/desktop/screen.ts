@@ -7,6 +7,7 @@ import type { AuditSink } from '../audit.ts';
 import type { DesktopDriver } from './driver.ts';
 import { createRecording } from './recording.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
+import { inspectWindow } from './inspect.ts';
 import { watching } from './watching.ts';
 
 export type Screen = ReturnType<typeof createScreen>;
@@ -172,6 +173,8 @@ export function createScreen(deps: {
     record: input => watch.record(input),
     stop: () => watch.stop(),
     review: input => watch.review(input),
+    // 只读：看窗口该用哪条路；前台模式下同样走眼睛助手枚举窗口/class/uia，不点不动。
+    inspect: async input => ({ text: await inspectWindow({ app: input.app }, { windows, call: (op, args = {}) => eyes(op, args) }) }),
     open: input => open(input.app, input.url, input.path, input.file),
     // 自动关窗只在后台模式的任务里做；前台模式动的是用户的整个屏幕，不在这里自动关闭任何窗口。
     finish: async () => ({ text: '前台模式不做自动关窗（自动关闭本任务新开的窗口只在后台模式生效）。' }),

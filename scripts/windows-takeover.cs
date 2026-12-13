@@ -135,6 +135,10 @@ namespace DshTakeover {
     [DllImport("user32.dll",EntryPoint="SendMessageW")] internal static extern IntPtr SendPointMessage(IntPtr window,uint message,IntPtr wParam,ref Point point);
     [DllImport("user32.dll",EntryPoint="SendMessageW")] internal static extern IntPtr SendParagraphMessage(IntPtr window,uint message,IntPtr wParam,ref ParagraphFormat format);
     [DllImport("user32.dll")] internal static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
+    [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] internal static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] internal static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("gdi32.dll")] internal static extern IntPtr CreateCompatibleDC(IntPtr dc);
@@ -1240,6 +1244,7 @@ namespace DshTakeover {
   internal sealed class AuditFrame : Form {
     internal sealed class Row {
       internal string at="",action="",app="",detail="",reason="",shot="";
+      internal long hwnd;
       internal bool ok=true;
     }
     sealed class Block {
@@ -1269,7 +1274,11 @@ namespace DshTakeover {
     internal bool Locked=true;
     internal bool CaptureExcluded;
     int maxRows=12;
-    bool showTime=true,showReason=true,showThumb=false;
+    bool showTime=true,showReason=true,showThumb=false,liveThumb=false;
+    long liveTarget;
+    Bitmap liveShot;
+    int liveShotW,liveShotH;
+    DateTime nextLive=DateTime.MinValue;
     string position="left-of-thought";
     string dataPath="";
     int gap=6,customX,customY;
@@ -1326,6 +1335,7 @@ namespace DshTakeover {
     protected override void Dispose(bool disposing) {
       if(disposing){
         DisposeFonts();
+        if(liveShot!=null){liveShot.Dispose();liveShot=null;liveShotW=liveShotH=0;liveTarget=0;}
         foreach(var key in thumbOrder){Bitmap image;if(thumbCache.TryGetValue(key,out image)&&image!=null)image.Dispose();}
         thumbCache.Clear();thumbOrder.Clear();
       }
@@ -1377,6 +1387,7 @@ namespace DshTakeover {
       bool nextShowTime=BoolValue(settings,"auditOverlayShowTime",true);
       bool nextShowReason=BoolValue(settings,"auditOverlayShowReason",true);
       bool nextShowThumb=BoolValue(settings,"auditOverlayShowThumb",false);
+      bool nextLiveThumb=BoolValue(settings,"auditOverlayLiveThumb",false);
       float nextTitle=ClampFloat(NumberDouble(settings,"auditOverlayTitleSize",13),9,28);
       float nextBody=ClampFloat(NumberDouble(settings,"auditOverlayBodySize",12.5),8,24);
       string family=TextValue(settings,"auditOverlayFontFamily");
@@ -1398,6 +1409,7 @@ namespace DshTakeover {
       styleAccent=nextAccent;styleReason=nextReason;styleShot=nextShot;
       if(nextRows!=maxRows)dataStamp=-1;
       maxRows=nextRows;showTime=nextShowTime;showReason=nextShowReason;showThumb=nextShowThumb;
+      if(liveThumb!=nextLiveThumb){liveThumb=nextLiveThumb;nextLive=DateTime.MinValue;}
       position=nextPosition;gap=nextGap;
       string nextData=TextValue(settings,"auditOverlayData");
       if(nextData!=dataPath){ClearThumbs();dataPath=nextData;dataStamp=-1;dataExists=false;}
@@ -1452,7 +1464,7 @@ namespace DshTakeover {
         dataExists=false;dataStamp=-1;
         return;
       }
-      if(!force&&exists==dataExists&&stamp==dataStamp)return;
+      if(!force&&exists==dataExists&&stamp==dataStamp){ if(UpdateLive())Present(); return; }
       try {
         string[] raw=File.ReadAllLines(dataPath,Encoding.UTF8);
         var parsed=new List<Row>();
@@ -1463,14 +1475,75 @@ namespace DshTakeover {
           var row=new Row();
           row.at=Cell(cells,0);row.ok=Cell(cells,1)!="0";row.action=Cell(cells,2);
           row.app=Cell(cells,3);row.detail=Cell(cells,4);row.reason=Cell(cells,5);row.shot=Cell(cells,6);
+          long parsedHwnd;if(long.TryParse(Cell(cells,7),out parsedHwnd))row.hwnd=parsedHwnd;
           if(row.action==""&&row.detail=="")continue;
           parsed.Add(row);
         }
         if(parsed.Count>maxRows)parsed=parsed.GetRange(parsed.Count-maxRows,maxRows);
         rows.Clear();rows.AddRange(parsed);
         dataExists=true;dataStamp=stamp;
-        ClearBlocks();Present();
+        UpdateLive();ClearBlocks();Present();
       }catch(Exception){dataStamp=-1;}
+    }
+    /// <summary>The newest row's window, if any — the one worth showing live.</summary>
+    long NewestHwnd(){
+      for(int i=rows.Count-1;i>=0;i--){ if(rows[i].hwnd>0)return rows[i].hwnd; }
+      return 0;
+    }
+    /// <summary>
+    /// Keep the newest step's thumbnail live: a low-frequency PrintWindow of its window, refreshed at most every ~450ms.
+    /// DWM thumbnails cannot composite into this UpdateLayeredWindow surface, so this is the documented fallback; unlike DWM it
+    /// also works for a window parked off every monitor (Go-2). Returns true when the picture changed and needs a repaint.
+    /// </summary>
+    bool UpdateLive(){
+      long newest=NewestHwnd();
+      bool want=liveThumb&&showThumb&&newest>0;
+      if(!want){
+        if(liveShot!=null){liveShot.Dispose();liveShot=null;liveTarget=0;liveShotW=liveShotH=0;return true;}
+        liveTarget=0;return false;
+      }
+      bool changed=false;
+      if(newest!=liveTarget){
+        if(liveShot!=null){liveShot.Dispose();liveShot=null;}
+        liveTarget=newest;liveShotW=liveShotH=0;nextLive=DateTime.MinValue;changed=true;
+      }
+      if(liveShot==null||DateTime.UtcNow>=nextLive){
+        nextLive=DateTime.UtcNow.AddMilliseconds(450);
+        int w,h;Bitmap shot=CaptureLive(newest,72,44,out w,out h);
+        if(shot!=null){ if(liveShot!=null)liveShot.Dispose(); liveShot=shot; liveShotW=w; liveShotH=h; changed=true; }
+      }
+      return changed;
+    }
+    /// <summary>PrintWindow the window's client area and scale it into a maxW×maxH thumbnail; null when it can't be captured.</summary>
+    Bitmap CaptureLive(long hwnd,int maxWidth,int maxHeight,out int thumbWidth,out int thumbHeight){
+      thumbWidth=0;thumbHeight=0;
+      IntPtr source=new IntPtr(hwnd);
+      if(!Native.IsWindow(source)||!Native.IsWindowVisible(source)||Native.IsIconic(source))return null;
+      Native.Rect rect;
+      if(!Native.GetClientRect(source,out rect))return null;
+      int width=rect.right-rect.left,height=rect.bottom-rect.top;
+      if(width<1||height<1)return null;
+      Bitmap raw=null;
+      try {
+        raw=new Bitmap(width,height,PixelFormat.Format32bppArgb);
+        using(var g=Graphics.FromImage(raw)){
+          IntPtr dc=g.GetHdc();
+          bool ok;try{ ok=Native.PrintWindow(source,dc,3); }finally{ g.ReleaseHdc(dc); }
+          if(!ok)return null;
+        }
+        float scale=Math.Min((float)maxWidth/width,(float)maxHeight/height);
+        if(scale>1f)scale=1f;
+        int tw=Math.Max(1,(int)Math.Round(width*scale)),th=Math.Max(1,(int)Math.Round(height*scale));
+        var copy=new Bitmap(tw,th,PixelFormat.Format32bppPArgb);
+        using(var g=Graphics.FromImage(copy)){
+          g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+          g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+          g.DrawImage(raw,0,0,tw,th);
+        }
+        thumbWidth=tw;thumbHeight=th;
+        return copy;
+      }catch(Exception){return null;}
+      finally{ if(raw!=null)raw.Dispose(); }
     }
     void ClearBlocks(){
       blocks.Clear();
@@ -1540,7 +1613,12 @@ namespace DshTakeover {
       float line=Math.Max(13f,(float)Math.Ceiling(bodyFont.GetHeight()*1.05));
       block.lineH=line;
       int thumbWidth=0,thumbHeight=0;
-      Bitmap thumb=LoadThumb(row.shot,Math.Max(24,(int)Math.Min(72f,contentWidth*.35f)),44,out thumbWidth,out thumbHeight);
+      Bitmap thumb;
+      if(liveThumb&&liveShot!=null&&liveShotW>0&&rows.Count>0&&row.hwnd==liveTarget&&ReferenceEquals(row,rows[rows.Count-1])){
+        thumb=liveShot;thumbWidth=liveShotW;thumbHeight=liveShotH;
+      }else{
+        thumb=LoadThumb(row.shot,Math.Max(24,(int)Math.Min(72f,contentWidth*.35f)),44,out thumbWidth,out thumbHeight);
+      }
       block.thumb=thumb;block.thumbW=thumbWidth;block.thumbH=thumbHeight;
       float textWidth=contentWidth-(thumb!=null?thumbWidth+8f:0f);
       block.textWidth=Math.Max(60f,textWidth);

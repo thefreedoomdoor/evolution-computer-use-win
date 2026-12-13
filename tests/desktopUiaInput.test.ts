@@ -142,16 +142,19 @@ test('a uia operation says when the control it just acted on is gone, and still 
   }));
   const done = await s.desktop.act({ action: 'uia', op: 'invoke', ref: '3/1' });
   assert.match(done.text, /^已对「关闭」（Button）执行 invoke。（操作后这个控件消失了）/);
-  assert.ok(done.image, 'a control that closed the window still leaves a picture to look at');
+  assert.equal(done.image, undefined, 'text says the control is gone; no picture by default');
 });
 
-test('a uia operation answers with a fresh picture, like every other desktop action', async () => {
+test('a uia operation is text-only by default and answers with a picture only when asked', async () => {
   const s = await opened(setup());
   const before = s.ops().filter(op => op === 'shot').length;
-  const done = await s.desktop.act({ action: 'uia', op: 'toggle', ref: '4' });
-  assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'exactly one new picture after the action');
-  assert.match(done.text, /的截图附在结果里（1280×1024）/);
-  assert.match(String(done.image!.data), /^png\d+$/);
+  const textOnly = await s.desktop.act({ action: 'uia', op: 'toggle', ref: '4' });
+  assert.equal(s.ops().filter(op => op === 'shot').length, before, 'no picture unless asked');
+  assert.equal(textOnly.image, undefined);
+  const withPicture = await s.desktop.act({ action: 'uia', op: 'toggle', ref: '4', shot: true });
+  assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'shot:true takes exactly one fresh picture');
+  assert.match(withPicture.text, /的截图附在结果里（1280×1024）/);
+  assert.match(String(withPicture.image!.data), /^png\d+$/);
 });
 
 test('uia reaches a Chromium window that posted input cannot reach', async () => {
@@ -213,15 +216,18 @@ test('a window that closes during a click is still reported as a failed click', 
   assert.equal(s.ops().filter(op => op === 'click').length, 1, 'the input was posted; what failed is knowing how it landed');
 });
 
-test('uia setValue on a window that stays open still shows the result in a new picture', async () => {
+test('uia setValue is text-only by default; shot:true asks for a picture', async () => {
   const s = await opened(setup([TERMINAL, WECHAT], {
     uia: () => ({ uia: { op: 'setValue', ref: '2/0', name: '输入', role: 'Edit', patterns: ['Value'], gone: false } }),
   }));
   const before = s.ops().filter(op => op === 'shot').length;
-  const typed = await s.desktop.act({ action: 'uia', op: 'setValue', ref: '2/0', value: '新文本' });
-  assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'one fresh picture after the value went in');
-  assert.match(typed.text, /^已对「输入」（Edit）执行 setValue。微信 的截图附在结果里（1280×1024）。/);
-  assert.match(String(typed.image!.data), /^png\d+$/);
+  const textOnly = await s.desktop.act({ action: 'uia', op: 'setValue', ref: '2/0', value: '新文本' });
+  assert.equal(s.ops().filter(op => op === 'shot').length, before, 'text is enough: no picture by default');
+  assert.equal(textOnly.image, undefined);
+  assert.equal(textOnly.text, '已对「输入」（Edit）执行 setValue。');
+  const withPicture = await s.desktop.act({ action: 'uia', op: 'setValue', ref: '2/0', value: '再看一眼', shot: true });
+  assert.equal(s.ops().filter(op => op === 'shot').length, before + 1, 'shot:true takes one fresh picture');
+  assert.ok(withPicture.image);
 });
 
 test('uia list keeps no window-gone tolerance of its own', async () => {

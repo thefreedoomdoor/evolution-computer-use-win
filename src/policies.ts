@@ -9,12 +9,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export type PolicyMode = 'foreground' | 'background';
+/** How to read and act a program: accessibility text (uia), pixels (screen), or the agent's own browser (CDP). */
+export type Perception = 'uia' | 'screen' | 'browser';
+export const PERCEPTIONS: readonly Perception[] = ['uia', 'screen', 'browser'];
 
 export interface AppPolicy {
   /** `exe:<name.exe>`, `app:<name the agent opened>` or `title:<window title>`. */
   match: string;
   label: string;
   mode: PolicyMode;
+  /** Optional per-app perception hint the agent is told to prefer (M4). Absent means "let the agent decide". */
+  perception?: Perception;
 }
 
 export interface PolicyTarget { exe?: string; app?: string; title?: string }
@@ -34,7 +39,7 @@ export function parsePolicies(value: unknown): AppPolicy[] {
   const result: AppPolicy[] = [];
   for (const item of raw.apps) {
     if (typeof item !== 'object' || item === null) continue;
-    const entry = item as { match?: unknown; label?: unknown; mode?: unknown };
+  const entry = item as { match?: unknown; label?: unknown; mode?: unknown; perception?: unknown };
     if (typeof entry.match !== 'string') continue;
     const match = entry.match.trim();
     const slash = match.indexOf(':');
@@ -45,10 +50,12 @@ export function parsePolicies(value: unknown): AppPolicy[] {
     const key = kind + ':' + value.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    const perception = entry.perception === 'uia' || entry.perception === 'screen' || entry.perception === 'browser' ? entry.perception : undefined;
     result.push({
       match: kind + ':' + value,
       label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim().slice(0, 120) : value,
       mode: entry.mode,
+      ...(perception ? { perception } : {}),
     });
   }
   return result;
@@ -93,4 +100,9 @@ export function forgetPolicies(): void {
 /** What the policies say to use for one target, reading the file as it stands now; nothing when no policy matches. */
 export function policyMode(target: PolicyTarget): PolicyMode | undefined {
   return matchAppPolicy(readAppPolicies(), target)?.mode;
+}
+
+/** The perception a policy asks the agent to prefer for one target, when one is set. */
+export function policyPerception(target: PolicyTarget): Perception | undefined {
+  return matchAppPolicy(readAppPolicies(), target)?.perception;
 }
