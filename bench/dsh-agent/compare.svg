@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="440" viewBox="0 0 920 440" font-family="Segoe UI, sans-serif">
+  <rect width="920" height="440" fill="#0f131a"/>
+  <text x="40" y="44" fill="#eef2f8" font-size="22" font-weight="700">DSH agent 前后对比（同一固定任务）</text>
+  <text x="40" y="70" fill="#9aa4b2" font-size="12">任务：ECU Demo 输入两行文字 + 勾选 + 选项目三 + 点击+1；判据：读回一致且 点击=1。越短越好；附图步数越少越省 token。</text>
+  <line x1="40" y1="86" x2="880" y2="86" stroke="#2a3038"/>
+  
+  <g transform="translate(0,108)">
+    <text x="40" y="24" fill="#eef2f8" font-size="18" font-weight="700">改前 (6200a6b)</text>
+    <text x="40" y="46" fill="#9aa4b2" font-size="12">commit 6200a6b</text>
+    <rect x="300" y="10" width="56" height="26" rx="13" fill="#2a2f3a" stroke="#8a93a3"/>
+    <text x="328" y="28" text-anchor="middle" fill="#c7cdd8" font-size="13" font-weight="700">待测</text>
+
+    <text x="40" y="86" fill="#c7cdd8" font-size="12">耗时（秒）</text>
+    <rect x="150" y="72" width="460" height="18" rx="4" fill="#1b2028"/>
+    <rect x="150" y="72" width="460" height="18" rx="4" fill="none" stroke="#3a4048" stroke-dasharray="4 4"/><text x="160" y="86" fill="#8a93a3" font-size="12">待填</text>
+
+    <text x="150" y="120" fill="#9aa4b2" font-size="12">步数 <tspan fill="#eef2f8" font-weight="700">待填</tspan>　·　附图步数 <tspan fill="#eef2f8" font-weight="700">待填</tspan>　·　错误/重试 <tspan fill="#eef2f8" font-weight="700">待填</tspan></text>
+    
+  </g>
+  <g transform="translate(0,258)">
+    <text x="40" y="24" fill="#eef2f8" font-size="18" font-weight="700">改后 (eb7eadf)</text>
+    <text x="40" y="46" fill="#9aa4b2" font-size="12">commit eb7eadf</text>
+    <rect x="300" y="10" width="56" height="26" rx="13" fill="#2a2f3a" stroke="#8a93a3"/>
+    <text x="328" y="28" text-anchor="middle" fill="#c7cdd8" font-size="13" font-weight="700">待测</text>
+
+    <text x="40" y="86" fill="#c7cdd8" font-size="12">耗时（秒）</text>
+    <rect x="150" y="72" width="460" height="18" rx="4" fill="#1b2028"/>
+    <rect x="150" y="72" width="460" height="18" rx="4" fill="none" stroke="#3a4048" stroke-dasharray="4 4"/><text x="160" y="86" fill="#8a93a3" font-size="12">待填</text>
+
+    <text x="150" y="120" fill="#9aa4b2" font-size="12">步数 <tspan fill="#eef2f8" font-weight="700">待填</tspan>　·　附图步数 <tspan fill="#eef2f8" font-weight="700">待填</tspan>　·　错误/重试 <tspan fill="#eef2f8" font-weight="700">待填</tspan></text>
+    
+  </g>
+  <text x="40" y="424" fill="#6b7482" font-size="11">由 bench/dsh-agent/render.mjs 生成 · 数据来自 result.before.json / result.after.json</text>
+</svg>
