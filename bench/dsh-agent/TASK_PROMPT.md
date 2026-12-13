@@ -1,6 +1,12 @@
 这是一个固定基准任务。请用桌面模式（后台）在「ECU Demo」窗口上完成下面几步，动作之间停约 1 秒。全程后台：不要抢前台、不要移动我的鼠标键盘、不要关闭我别的窗口。
 
-1. `desktop open app=ECU Demo`（若没开，先在仓库根目录运行 `demo\desktop-demo.ps1`，窗口标题「ECU Demo」）。
+重要：DSH 的工作区**不是本仓库根目录**（可能是 D:\test），所以别用相对的 `demo\` 路径，必须用下面的**绝对路径**。
+
+0. 准备目标窗口「ECU Demo」：
+   - 若它没开，用绝对路径启动：
+     `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File D:\evolution-computer-use\demo\desktop-demo.ps1`
+   - 若它已经开着，先对它的「重置」按钮做一次 uia invoke（先 uia list 找到它），让状态回到「点击=0、文本为空」，保证起点干净。
+1. `desktop open app=ECU Demo`
 2. 在「ECU 输入框」里写入两行文字：第一行 `对比测试`，第二行 `第二行`（用 `uia` 的 `setValue` 一次写入，不要逐字 `type`）。
 3. 勾选「勾选试试」。
 4. 在「ECU 列表」里选中「项目三」。
@@ -15,4 +21,4 @@
 - 最终 `uia getText` 读回的内容（原文）
 - 从开始到结束大约用了多少秒
 
-如果某步在 Win11 记事本那类只认真实输入的程序上无效，照实说明，不要切换成前台或改命令行。
+如果某步在只认真实输入的程序上无效，照实说明，不要切换成前台或改命令行。

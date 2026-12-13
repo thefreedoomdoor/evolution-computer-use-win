@@ -3,6 +3,10 @@
 同一台机、同一固定任务、同一提示词，在 **改前** 与 **改后** 各用 DSH agent 跑一次，记录关键指标并出对比图。
 任务与提示词见 [`TASK_PROMPT.md`](TASK_PROMPT.md)，两轮必须**逐字相同**。
 
+> **ECU Demo 用绝对路径启动**：DSH 工作区不是本仓库根目录（可能是 `D:\test`），提示词里用的是
+> `D:\evolution-computer-use\demo\desktop-demo.ps1`（demo/ 被 .gitignore 忽略，切换版本时不消失）。
+> 每轮开跑前先点「重置」，保证 点击=0、文本为空，两轮起点一致。
+
 - 改前：commit `6200a6b`（M0–M4 之前）
 - 改后：commit `eb7eadf`（M0–M4 + 审计实时缩略之后）
 
