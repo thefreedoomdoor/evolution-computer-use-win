@@ -1,10 +1,10 @@
 {
   "label": "改后 (eb7eadf)",
   "commit": "eb7eadf",
-  "completion": null,
-  "seconds": null,
-  "steps": null,
-  "screenshots": null,
-  "errors": null,
-  "notes": ""
+  "completion": "pass",
+  "seconds": 507,
+  "steps": 12,
+  "screenshots": 4,
+  "errors": 6,
+  "notes": "内层桌面阶段约331s；一次 uia select 约2分钟；uia 动作默认无附图（setValue/toggle/select/invoke/getText），仅 open×2、后台点击、desktop shot 共4次附图；步数为表内 desktop 动作，另有若干 uia list/inspect"
 }
