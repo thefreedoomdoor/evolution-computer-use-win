@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { decrypt, encrypt } from '../apps/crypto.ts';
 import type { Row } from '../browser/page.ts';
 import { substitute, type MessageMap } from './format.ts';
 import type { Args } from './run.ts';
@@ -45,17 +46,43 @@ export function messageRecords(procedure: string, map: MessageMap, rows: readonl
   return { records, skipped };
 }
 
+/** Above this size the log is rotated to `<file>.1` before the next append, so it cannot grow unbounded. */
+const ROTATE_BYTES = 16 * 1024 * 1024;
+
+/** One line back to a record: new lines are encrypted (base64); older plaintext lines still parse. */
+export function decodeMessageLine(line: string): MessageRecord | undefined {
+  if (!line.trim()) return undefined;
+  try { return JSON.parse(line) as MessageRecord; } catch { /* an encrypted line */ }
+  try { return JSON.parse(decrypt(Buffer.from(line, 'base64'))) as MessageRecord; } catch { return undefined; }
+}
+
+/** Best-effort rotation: a rename that fails must never break the write. */
+function rotate(file: string): void {
+  try {
+    if (!existsSync(file) || statSync(file).size < ROTATE_BYTES) return;
+    const backup = `${file}.1`;
+    try { rmSync(backup, { force: true }); } catch { /* locked: leave it */ }
+    renameSync(file, backup);
+  } catch { /* rotation is optional */ }
+}
+
 /**
- * Records appended to one JSONL file, each id once. The ids already there are read on first use, so an existing file
- * from an earlier run is never written twice; a line that does not parse is left as it is and skipped.
+ * Records appended to one JSONL file, each id once. A line is the record encrypted at rest (AES-GCM via apps/crypto),
+ * so message content is not readable in the file; older plaintext lines still decode. The ids already there (in the
+ * file and its one rotated copy) are read on first use, so an earlier run's records are never written twice. The file
+ * is rotated to `<file>.1` once it grows past ROTATE_BYTES.
  */
 export function createJsonlSink(file: string): MessageSink {
   let known: Set<string> | undefined;
   function ids(): Set<string> {
     if (known) return known;
     known = new Set();
-    if (existsSync(file)) for (const line of readFileSync(file, 'utf8').split('\n')) {
-      try { const id = (JSON.parse(line) as { id?: unknown }).id; if (typeof id === 'string') known.add(id); } catch { /* not a record */ }
+    for (const path of [file, `${file}.1`]) {
+      if (!existsSync(path)) continue;
+      for (const line of readFileSync(path, 'utf8').split('\n')) {
+        const id = decodeMessageLine(line)?.id;
+        if (typeof id === 'string') known.add(id);
+      }
     }
     return known;
   }
@@ -63,7 +90,11 @@ export function createJsonlSink(file: string): MessageSink {
     async record(records) {
       const seen = ids();
       const fresh = records.filter(record => !seen.has(record.id) && (seen.add(record.id), true));
-      if (fresh.length) { mkdirSync(dirname(file), { recursive: true }); appendFileSync(file, fresh.map(record => JSON.stringify(record) + '\n').join('')); }
+      if (fresh.length) {
+        mkdirSync(dirname(file), { recursive: true });
+        rotate(file);
+        appendFileSync(file, fresh.map(record => encrypt(JSON.stringify(record)).toString('base64') + '\n').join(''));
+      }
       return { written: fresh.length };
     },
   };

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Faults } from '../src/shared/faults.ts';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
+import { decodeMessageLine } from '../src/procedures/messages.ts';
 import type { Page } from '../src/browser/page.ts';
 
 const browser = () => ({ run: async () => '', scratch: async () => '', show: async () => {}, status: () => ({ state: 'stopped' as const, binary: 'msedge.exe' }), stop() {} });
@@ -48,8 +49,10 @@ test('what a procedure reads is filed once in messages.jsonl, unless filing is o
   await computer.call('procedure_save', { json });
   assert.match((await computer.call('procedure_run', { path: 'web/读' })).text, /新记进消息记录 1 条/);
   assert.match((await computer.call('procedure_run', { path: 'web/读' })).text, /新记进消息记录 0 条/, 'reading it again files nothing new');
-  const lines = readFileSync(join(dataDir, 'messages.jsonl'), 'utf8').trim().split('\n');
-  assert.deepEqual(lines.map(line => (JSON.parse(line) as { content: string }).content), ['你好']);
+  const raw = readFileSync(join(dataDir, 'messages.jsonl'), 'utf8');
+  const lines = raw.trim().split('\n');
+  assert.deepEqual(lines.map(line => decodeMessageLine(line)?.content), ['你好']);
+  assert.doesNotMatch(raw, /你好/, '消息内容加密落盘，不明文');
   const off = setup(t, { browser: reading as never, messages: false }).computer;
   await off.call('procedure_save', { json });
   assert.equal((await off.call('procedure_run', { path: 'web/读' })).text, '{"rows":[{"id":"m1","text":"你好"}]}');
