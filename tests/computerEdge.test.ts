@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { browserCandidates, findBrowser, launchArgs, launchBrowser, runningPort } from '../src/browser/edge.ts';
@@ -25,15 +25,22 @@ test('her browser runs on its own profile, with no origin allowed to the debuggi
   assert.ok(args.includes('--disable-sync'), 'the partner\'s bookmarks, autofill and extensions stay out of her browser');
 });
 
-test('a port file is trusted only while the browser answers on it', async t => {
+test('a port file is trusted only while the browser answers on it; a stale one is removed, a fresh one kept', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'computer-edge-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.equal(await runningPort(dir), 0);
-  writeFileSync(join(dir, 'DevToolsActivePort'), '9333\n/devtools/browser/x');
+  const file = join(dir, 'DevToolsActivePort');
+  writeFileSync(file, '9333\n/devtools/browser/x');
   const answering = (async () => new Response('{}')) as typeof fetch;
   assert.equal(await runningPort(dir, answering), 9333);
   const silent = (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch;
+  // 刚写的文件可能只是浏览器还没起来：留着，别删（删了会把正在启动的浏览器当死掉）。
   assert.equal(await runningPort(dir, silent), 0);
-  assert.equal(existsSync(join(dir, 'DevToolsActivePort')), false);
+  assert.equal(existsSync(file), true, 'fresh port file is left alone');
+  // 过了很久仍没人应答，才是真的死了：删掉。
+  const old = new Date(Date.now() - 3600_000);
+  utimesSync(file, old, old);
+  assert.equal(await runningPort(dir, silent), 0);
+  assert.equal(existsSync(file), false, 'stale port file is removed');
 });
 
 test('a browser that cannot be started is reported, not waited for', async t => {

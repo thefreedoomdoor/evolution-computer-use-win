@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -25,15 +25,23 @@ function readPort(profileDir: string): number {
   } catch { return 0; }
 }
 
-/** The port of a browser already running on this profile, or 0; a port file nobody answers on is removed. */
+/** A port file this young may belong to a browser that is still starting: no answers yet is not dead yet. */
+const STALE_PORT_MS = 30_000;
+const stalePort = (file: string): boolean => {
+  try { return Date.now() - statSync(file).mtimeMs > STALE_PORT_MS; } catch { return true; /* gone already */ }
+};
+
+/** The port of a browser already running on this profile, or 0. A stale port file nobody answers on is removed; a
+ * fresh one is left alone, so a browser that just wrote it is not mistaken for dead when it is only slow to start. */
 export async function runningPort(profileDir: string, fetchImpl: typeof fetch = fetch): Promise<number> {
-  if (!existsSync(portFile(profileDir))) return 0;
+  const file = portFile(profileDir);
+  if (!existsSync(file)) return 0;
   const port = readPort(profileDir);
   if (port) {
     try { if ((await fetchImpl(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })).ok) return port; }
-    catch { /* nobody answers: that browser is gone */ }
+    catch { /* nobody answers (yet): only a stale file means that browser is gone */ }
   }
-  rmSync(portFile(profileDir), { force: true });
+  if (stalePort(file)) rmSync(file, { force: true });
   return 0;
 }
 
