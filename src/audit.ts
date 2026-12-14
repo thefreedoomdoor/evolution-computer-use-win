@@ -81,6 +81,18 @@ function concealText(text: string | undefined): string {
   return `‹已隐去 ${[...text].length} 字›`;
 }
 
+/** Tools whose result is page/message content: the log keeps a marker instead of the text. */
+const CONTENT_TOOLS = new Set(['page_read', 'page_eval', 'inbox_read']);
+
+/** A read of a page, the inbox or the clipboard (and eval output) carries content; the audit keeps the fact, not it. */
+function concealResult(tool: string, action: string, result: string): string {
+  if (!result) return result;
+  if (CONTENT_TOOLS.has(tool) || (tool === 'desktop' && action === 'clipboard')) {
+    return `‹内容已隐去 ${[...result].length} 字，不入审计›`;
+  }
+  return result.length > RESULT_CHARS ? `${result.slice(0, RESULT_CHARS)}…` : result;
+}
+
 /** 本地打卡：HH:mm:ss。 */
 function clock(at: Date): string {
   return `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
@@ -375,7 +387,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
         const given = entry.reason?.trim();
         const reason = given ? given.replace(/\s+/g, ' ').trim().slice(0, REASON_CHARS) : reasoning();
         const shot = entry.image && settings.screenshots ? keep(at, entry.image) : '';
-        const result = entry.result.length > RESULT_CHARS ? `${entry.result.slice(0, RESULT_CHARS)}…` : entry.result;
+        const result = concealResult(entry.tool, entry.action, entry.result);
         const { session, turn } = identity();
         const line = {
           at: localIso(at), session, turn, tool: entry.tool, action: entry.action, app: entry.app,

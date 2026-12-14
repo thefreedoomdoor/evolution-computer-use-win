@@ -170,6 +170,21 @@ test('typed text is never persisted: the day file keeps a length marker, the liv
   audit.close();
 });
 
+test('page/inbox/clipboard reads are logged as a marker, not their content', () => {
+  const s = setup();
+  const audit = createAudit();
+  audit.record(entry({ tool: 'page_read', action: 'page_read https://x', result: '私信内容 ABC' }));
+  audit.record(entry({ tool: 'inbox_read', action: 'inbox_read', result: '微信：你有一条消息' }));
+  audit.record(entry({ tool: 'desktop', action: 'clipboard', result: '粘贴板里的密码' }));
+  audit.record(entry({ tool: 'desktop', action: 'click', result: '点了 (412,238)' }));
+  const rs = rows(join(s.root, dayName(NOON)));
+  const dumped = JSON.stringify(rs);
+  assert.doesNotMatch(dumped, /私信内容|你有一条消息|粘贴板里的密码/, '内容不进日文件');
+  for (const row of rs.slice(0, 3)) assert.match(String(row.result), /^‹内容已隐去 \d+ 字，不入审计›$/);
+  assert.equal(rs[3].result, '点了 (412,238)', '普通动作的结果照旧');
+  audit.close();
+});
+
 test('a screenshot is kept in shots/ while the policy allows it, and only the words are kept when it does not', () => {
   const s = setup();
   const audit = createAudit();
