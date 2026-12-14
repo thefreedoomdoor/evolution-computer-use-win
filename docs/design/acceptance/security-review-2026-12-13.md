@@ -51,7 +51,7 @@
 - **H3 残余（敏感数据）**：审计 `result` 已对页面/信箱/剪贴板内容脱敏，`messages.jsonl` 已逐行加密+轮转（见上）。仍**未**处理：`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning（这是思考浮窗的数据源，去掉 reasoning 会破坏该功能 → 需要的是收紧文件 ACL/退出清理，而非删除字段），以及 `src/procedures/library.ts` 的操作文件存 `type.text` 字面密码。说明：操作库**没有删除 API**（只有保存/版本），所以“删除时清理 `.v*`”暂无入口，属误报。建议：activity 收紧权限、保存操作时对疑似密钥脱敏。
 - **M4 `init` 自测触碰真实程序**（`src/selftest.ts`）：`selftest` 会打开真实 `notepad.exe`、用默认程序打开临时文档。多数动作针对专用 HUD 夹具窗口、`close` 关闭的是被 adopt 的窗口而非任意前台，但确实启动/关闭真实程序。建议：全程隔离夹具、`close` 前校验 hwnd 属于本测试、默认可关闭真实输入项。
 - **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS。**已加**：含 `outward` 步骤的 desktop/screen 回放必须 `confirm:true`（见上表）。**仍缺**：回放前校验目标窗口 exe/title/尺寸（需要给 `DesktopProcedure` 加指纹字段并改保存流程），以及 `script` 步骤限能力/签名。建议后续补窗口指纹。
-- **M6 浏览器 CDP 本地调试端口**（`src/browser/edge.ts`）：`--remote-debugging-port=0` 绑 `127.0.0.1` 无鉴权，本机同用户进程可读 `DevToolsActivePort` 控制该 profile；`runningPort` 在 `/json/version` 未应答时无条件删端口文件，存在“刚启动就被删、再启一个冲突”的竞态。建议：收紧 profile 目录 ACL、删前校验进程存活并退避重试、文档注明本地威胁模型。
+- **M6 浏览器 CDP 本地调试端口**（`src/browser/edge.ts`）：**已修竞态**——`runningPort` 不再无条件删除 `/json/version` 暂未应答的端口文件，只删除超过 30 秒的陈旧文件，避免把“刚启动、只是还没应答”的浏览器当死掉（`tests/computerEdge.test.ts`）。**仍存**：`--remote-debugging-port=0` 绑 `127.0.0.1` 无鉴权，本机同用户进程可读 `DevToolsActivePort` 控制该 profile（CDP 本身无鉴权，属本地威胁模型）；建议收紧 profile 目录 ACL 并在文档注明。
 - **M7 重复审计（已排除）**：`src/computer.ts` 的 `auditedTool` 开头 `if (name === 'desktop') return;`，桌面动作只由 `turns` 记一次；原先的“疑似重复”不成立。
 - **L2 `PostMessage` 返回值被忽略**（`src/desktop/win32.ps1` `Click`/`Type`）：对管理员/现代应用可能静默失败；已由截图 diff 提示（`src/desktop/desktop.ts` `shot()`“画面和上一步一模一样→可能没生效”）缓解，属启发式。
 - **L4 上传字体交给 GDI 解析**（`src/desktop/win32.ps1` `Uploaded()`；上传入口 `plugin/lib/routes.js`）：字体解析器是内存破坏面。**投递面已被本轮 CSRF 防护缩小**（跨站 POST 被拒）；仍建议在低权限/独立进程解析或更严校验。
