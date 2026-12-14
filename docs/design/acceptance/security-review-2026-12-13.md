@@ -91,7 +91,7 @@
   - **坑（重要）**：Windows PowerShell 5.1 按系统 ANSI 代码页读取无 BOM 的 `.ps1`，PS 层直接写 UTF-8 中文会变乱码甚至破坏解析（全角括号尤甚）。因此 `win32.ps1` 必须**纯 ASCII**，面向模型的中文一律放在 TypeScript 或 C# 的 `\uXXXX`。
 - **输入覆盖面（部分）**：DESKTOP_NOTE 明确"截图是缩放的、坐标用截图 0..宽-1、窗口变了要重新 shot"；只认真实输入的程序仍走"请用户切前台（一次 UAC）"的既有路径。未做自动切前台（需用户授权，不做隐式提权）。
 - **UIA 快照（已做）**：`uia list` 上限 300→500，向成熟 Snapshot 靠。
-- **工程化（部分）**：`EVOCU_IMAGE_EDGE`（256–2048，默认 1024）可调截屏长边以省 token；新增 GitHub Actions 门禁（typecheck+build 硬门，test 建议性）。**lazy tool schema 未做**：它改变"一次列出全部工具"的既有契约（`tests/mcp.test.ts` 依赖全量列表），需评估，暂缓。
+- **工程化（部分）**：`EVOCU_IMAGE_EDGE`（256–2048，默认 1024）可调截屏长边以省 token；新增 GitHub Actions 门禁（typecheck+build 硬门，test 建议性）。**lazy tool schema（已做）**：`tools/list` 首轮只出 `computer_use`/`desktop_mode`，调用 `computer_use` 后经 `notifications/tools/list_changed` 展开为全量（未加载时若 filter 为空则回退全量，绝不返回空表）；CLI `--lazy-tools`/`EVOCU_LAZY_TOOLS=1` 开启，DSH 桥默认开启（`config.lazyTools=false` 可关），普通 `serve` 仍默认全量以保持既有契约。
 - **护城河（已做）**：procedures 增加窗口指纹（见 M5），叠加审计与 `confirm` 门。
 
-对应提交：`feat(desktop): displays/registry/prockill/notify/waitfor`、`feat(desktop): configurable shot edge, uia list cap 500, CI gate`、`feat(procedures): replay guards on the saved window; clearer pixel note`。
+对应提交：`feat(desktop): displays/registry/prockill/notify/waitfor`、`feat(desktop): configurable shot edge, uia list cap 500, CI gate`、`feat(procedures): replay guards on the saved window; clearer pixel note`、`feat(mcp): lazy tool schema — small bootstrap list, expanded on demand`。
