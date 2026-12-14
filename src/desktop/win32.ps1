@@ -1719,6 +1719,95 @@ public static class Flash {
   return @{ flashes = @([Flash]::Take()) }
 }
 
+# --- Common primitives: monitors, registry read, process kill, user notification. PowerShell-level, no C# changes. ---
+# Keep this file ASCII-only: Windows PowerShell 5.1 reads a BOM-less .ps1 in the system ANSI code page, so a raw
+# UTF-8 Chinese literal is decoded into garbage. Model-facing Chinese lives in TypeScript or C# \uXXXX escapes.
+function Displays {
+  Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue | Out-Null
+  $out = @()
+  foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
+    $b = $s.Bounds; $w = $s.WorkingArea
+    $out += @{ device = [string]$s.DeviceName; primary = [bool]$s.Primary; x = [int]$b.X; y = [int]$b.Y; width = [int]$b.Width; height = [int]$b.Height; workingX = [int]$w.X; workingY = [int]$w.Y; workingWidth = [int]$w.Width; workingHeight = [int]$w.Height }
+  }
+  return $out
+}
+
+function RegistryRead($a) {
+  $hive = if ($a.hive) { ([string]$a.hive).ToUpper() } else { 'HKCU' }
+  switch ($hive) {
+    'HKCU' { $base = [Microsoft.Win32.Registry]::CurrentUser }
+    'HKLM' { $base = [Microsoft.Win32.Registry]::LocalMachine }
+    'HKCR' { $base = [Microsoft.Win32.Registry]::ClassesRoot }
+    'HKU'  { $base = [Microsoft.Win32.Registry]::Users }
+    default { throw 'unsupported hive' }
+  }
+  $path = [string]$a.path
+  if (-not $path) { throw 'path required' }
+  $key = $base.OpenSubKey($path, $false)
+  if ($null -eq $key) { return @{ found = $false } }
+  try {
+    $name = [string]$a.name
+    if ($name) {
+      $value = $key.GetValue($name, $null)
+      if ($null -eq $value) { return @{ found = $false } }
+      $kind = [string]$key.GetValueKind($name)
+      if ($value -is [byte[]]) { $value = [System.Convert]::ToBase64String($value) }
+      return @{ found = $true; value = [string]$value; kind = $kind }
+    }
+    return @{ found = $true; values = @($key.GetValueNames()); subkeys = @($key.GetSubKeyNames()) }
+  } finally { $key.Close() }
+}
+
+function KillProcess($a) {
+  # Refuse the processes whose death takes Windows down with them.
+  $critical = @('system','idle','csrss','wininit','winlogon','services','lsass','smss')
+  if ($a.pid) {
+    $procId = [int]$a.pid
+    $proc = Get-Process -Id $procId -ErrorAction Stop
+    if ($critical -contains $proc.ProcessName.ToLower()) { return @{ refused = $true; name = $proc.ProcessName } }
+    Stop-Process -Id $procId -Force -ErrorAction Stop
+    return @{ killed = 1; pid = $procId; name = $proc.ProcessName }
+  }
+  $name = [string]$a.name
+  if (-not $name) { throw 'pid or name required' }
+  $plain = $name -replace '\.exe$', ''
+  if ($critical -contains $plain.ToLower()) { return @{ refused = $true; name = $plain } }
+  $procs = @(Get-Process -Name $plain -ErrorAction SilentlyContinue)
+  if ($procs.Count -eq 0) { return @{ killed = 0; name = $plain } }
+  $procs | Stop-Process -Force -ErrorAction Stop
+  return @{ killed = $procs.Count; name = $plain }
+}
+
+function Notify($a) {
+  $title = if ($a.title) { [string]$a.title } else { 'AI' }
+  $message = [string]$a.text
+  if (-not $message) { throw 'text required' }
+  # A short-lived child shows the balloon, so the helper is not blocked for seconds; title/text go through the
+  # environment, never into a command line, so nothing here can be injected.
+  $ps = Join-Path ([System.IO.Path]::GetTempPath()) ('evocu-toast-' + [guid]::NewGuid().ToString('N') + '.ps1')
+  $child = @'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.BalloonTipTitle = $env:EVOCU_TOAST_TITLE
+$n.BalloonTipText = $env:EVOCU_TOAST_TEXT
+$n.Visible = $true
+$n.ShowBalloonTip(6000)
+Start-Sleep -Milliseconds 6500
+$n.Visible = $false
+$n.Dispose()
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+'@
+  [System.IO.File]::WriteAllText($ps, $child, (New-Object System.Text.UTF8Encoding($false)))
+  $env:EVOCU_TOAST_TITLE = $title
+  $env:EVOCU_TOAST_TEXT = $message
+  try {
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File', ('"' + $ps + '"')) -WindowStyle Hidden | Out-Null
+  } finally { Remove-Item Env:EVOCU_TOAST_TITLE, Env:EVOCU_TOAST_TEXT -ErrorAction SilentlyContinue }
+  return @{ shown = $true }
+}
+
 function UseCursor([long]$hwnd) {
   if (-not $script:signLoaded) { Sign @{ show = $false } | Out-Null }
   [Desk]::CursorHwnd = $hwnd
@@ -1786,6 +1875,10 @@ function Run($op, $a) {
     'sheet' { return [Desk]::Sheet([string[]]@($a.files), [string[]]@($a.labels), [string]$a.file, [int]$a.columns, [int]$a.tile) }
     'notifications' { return Notifications }
     'flashes' { return Flashes }
+    'displays' { return @{ displays = @(Displays) } }
+    'registry' { return RegistryRead $a }
+    'prockill' { return KillProcess $a }
+    'notify' { return Notify $a }
     default { throw "unknown op $op" }
   }
 }

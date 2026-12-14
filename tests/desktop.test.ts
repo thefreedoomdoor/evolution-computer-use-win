@@ -302,3 +302,21 @@ test('quiet skips the after-shot for a burst of sure actions, and a normal actio
 test('the settle wait is kept short for faster steps', () => {
   assert.equal(SETTLE_MS, 200, 'the repaint settle was lowered from 400ms to keep each step quick');
 });
+
+test('desktop primitives: displays, registry read, process kill, notify, waitfor', async () => {
+  const s = setup(undefined, {
+    displays: () => ({ displays: [{ device: '\\\\.\\DISPLAY1', primary: true, x: 0, y: 0, width: 1920, height: 1080, workingX: 0, workingY: 0, workingWidth: 1920, workingHeight: 1040 }] }),
+    registry: (args: Args) => args.name === 'Path' ? ({ found: true, value: 'C:\\x', kind: 'String' }) : ({ found: false }),
+    prockill: (args: Args) => args.name === 'svchost' ? ({ refused: true, name: 'svchost' }) : ({ killed: 2, name: String(args.name ?? '') }),
+    notify: () => ({ shown: true }),
+  });
+  assert.match((await s.desktop.act({ action: 'displays' })).text, /显示器 1 块/);
+  assert.match((await s.desktop.act({ action: 'registry', hive: 'HKCU', path: 'Environment', name: 'Path' })).text, /C:\\x/);
+  assert.match((await s.desktop.act({ action: 'registry', hive: 'HKCU', path: 'Environment', name: 'Missing' })).text, /没找到/);
+  assert.match((await s.desktop.act({ action: 'prockill', name: 'notepad' })).text, /已结束 2 个/);
+  await assert.rejects(s.desktop.act({ action: 'prockill', name: 'svchost' }), /拒绝结束系统关键进程/);
+  assert.match((await s.desktop.act({ action: 'notify', text: 'ok' })).text, /弹出通知/);
+  assert.match((await s.desktop.act({ action: 'waitfor', text: '微信', seconds: 1 })).text, /等到了/);
+  await assert.rejects(s.desktop.act({ action: 'waitfor', text: '不存在的东西', seconds: 0.5 }), /没有等到/);
+  await assert.rejects(s.desktop.act({ action: 'registry', hive: 'zzz', path: 'x' }), /hive/);
+});

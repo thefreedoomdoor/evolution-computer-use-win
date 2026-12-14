@@ -716,6 +716,65 @@ export function createDesktop(deps: {
       const text = `第 ${level} 级放大（整图 ${full.width}×${full.height}）。这块在整图上的左上角是 (${fxi},${fyi})，大小 ${fwi}×${fhi}；这张局部图 ${part.width}×${part.height}。要看这块里第 (px,py) 点对应整图哪里：整图 x = ${fxi} + px×${fwi}/${part.width}，整图 y = ${fyi} + py×${fhi}/${part.height}；再用 desktop click 传整图坐标。`;
       return { text, image: { data: part.data, mediaType: 'image/png' } };
     },
+    // Monitors: geometry, so the agent can reason about multi-screen layouts.
+    displays: async () => {
+      const data = await call('displays');
+      const screens = Array.isArray(data.displays) ? data.displays as Array<Record<string, unknown>> : [];
+      if (!screens.length) return { text: '没读到显示器信息。' };
+      const lines = screens.map((d, i) => `${d.primary === true ? '主屏' : `第 ${i + 1} 屏`} ${String(d.device ?? '')}：${Number(d.width)}×${Number(d.height)}，左上 (${Number(d.x)},${Number(d.y)})，可用区 ${Number(d.workingWidth)}×${Number(d.workingHeight)} @(${Number(d.workingX)},${Number(d.workingY)})`);
+      return { text: `显示器 ${screens.length} 块：\n${lines.join('\n')}` };
+    },
+    // Registry read (read-only): one value, or the value/subkey names under a key.
+    registry: async input => {
+      const hive = typeof input.hive === 'string' ? input.hive.trim().toUpperCase() : 'HKCU';
+      if (!['HKCU', 'HKLM', 'HKCR', 'HKU'].includes(hive)) throw new Error('registry 的 hive 只能是 HKCU、HKLM、HKCR、HKU');
+      const keyPath = typeof input.path === 'string' ? input.path.trim() : '';
+      if (!keyPath) throw new Error('registry 要给 path（hive 下面的子键路径，不带 hive 前缀）');
+      const valueName = typeof input.name === 'string' ? input.name : '';
+      const data = await call('registry', { hive, path: keyPath, name: valueName });
+      if (data.found !== true) return { text: `没找到 ${hive}\\${keyPath}${valueName ? ` 的「${valueName}」` : ''}。` };
+      if (valueName) return { text: `${hive}\\${keyPath} 的「${valueName}」= ${String(data.value ?? '')}（${String(data.kind ?? '')}）` };
+      const values = Array.isArray(data.values) ? data.values.map(String) : [];
+      const subkeys = Array.isArray(data.subkeys) ? data.subkeys.map(String) : [];
+      return { text: `${hive}\\${keyPath}：${values.length} 个值、${subkeys.length} 个子键。\n值：${values.join('、') || '（无）'}\n子键：${subkeys.join('、') || '（无）'}` };
+    },
+    // End a process by pid or exact executable name; system-critical processes are refused by the helper.
+    prockill: async input => {
+      const pid = typeof input.pid === 'number' && Number.isFinite(input.pid) ? Math.trunc(input.pid) : undefined;
+      const procName = typeof input.name === 'string' ? input.name.trim() : '';
+      if (pid === undefined && !procName) throw new Error('prockill 要给 pid 或 name');
+      const data = await call('prockill', pid !== undefined ? { pid } : { name: procName });
+      if (data.refused === true) throw new Error(`拒绝结束系统关键进程「${String(data.name ?? procName)}」`);
+      const killed = Number(data.killed ?? 0);
+      if (killed === 0) return { text: `没有正在运行的「${procName || pid}」（没结束任何进程）。` };
+      return { text: pid !== undefined ? `已结束进程 ${pid}。` : `已结束 ${killed} 个「${procName}」进程。` };
+    },
+    // Show the user a notification balloon; the helper spawns a short-lived child so it never blocks.
+    notify: async input => {
+      const text = typeof input.text === 'string' ? input.text : '';
+      if (!text.trim()) throw new Error('notify 要给 text（要弹出的内容）');
+      const title = typeof input.title === 'string' && input.title.trim() ? input.title.trim() : 'AI';
+      await call('notify', { text, title });
+      return { text: '已在系统托盘弹出通知。' };
+    },
+    // Wait until a window whose title contains `text` exists (optionally scoped by an app name / exe).
+    waitfor: async input => {
+      const want = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!want) throw new Error('waitfor 要给 text（等它出现在某个窗口标题里）');
+      const seconds = Math.max(0.5, Math.min(60, typeof input.seconds === 'number' && Number.isFinite(input.seconds) ? input.seconds : 10));
+      const scope = typeof input.app === 'string' && input.app.trim() ? input.app.trim().toLowerCase() : '';
+      const needle = want.toLowerCase(), until = Date.now() + seconds * 1000;
+      while (Date.now() < until) {
+        const { windows } = await list();
+        const hit = windows.find(entry => {
+          const title = (entry.title ?? '').toLowerCase(), exe = (entry.exe ?? '').toLowerCase();
+          return title.includes(needle) && (!scope || title.includes(scope) || exe.includes(scope));
+        });
+        if (hit) return { text: `等到了：窗口「${hit.title}」出现了。` };
+        await pause(300);
+      }
+      throw new Error(`等了 ${seconds} 秒，没有等到标题含「${want}」的窗口。`);
+    },
   };
 
   const turns = createTurns<DesktopInput>({
@@ -762,6 +821,10 @@ export interface DesktopInput {
   quiet?: boolean;
   /** For `uia`: also attach a picture (default is text-only). */
   shot?: boolean;
+  /** For `registry`: the hive (default HKCU) and the value name; `path` (above) is the subkey. For `prockill`: `pid` or `name`. */
+  hive?: string; name?: string; pid?: number;
+  /** For `notify`: the balloon title (defaults to the assistant's name). */
+  title?: string;
   /** 为什么做这一步：原样写进审计，用户看得见 agent 每一步的打算。 */
   reason?: string;
 }
