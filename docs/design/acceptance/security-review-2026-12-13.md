@@ -18,8 +18,9 @@
 | `page_eval` 描述误导（“碰不到电脑上的文件”） | `src/tools.ts` `page_eval` description | 改为如实说明：读不到本机文件，但可读页面 DOM/cookie/localStorage 并以已登录身份发请求，提示勿在此 profile 登录敏感账号。 |
 | 审计把页面/信箱/剪贴板内容写进日文件 | `src/audit.ts` `concealResult()`；`tests/audit.test.ts` | `page_read`/`page_eval`/`inbox_read` 与 desktop `clipboard` 的 result 只写 `‹内容已隐去 N 字，不入审计›`；普通动作结果照旧。 |
 | 回放盲点像素坐标、窗口变了可能点到别处 | `src/tools.ts` `runStored()` + `procedure_run` 的 `confirm` 参数；`tests/desktopProcedure.test.ts` | `where` 为 desktop/screen 且（含旧版本）有 `outward` 步骤时，必须带 `confirm:true` 才回放，否则拒绝并列出会外发的步骤、一步都不跑。 |
+| `messages.jsonl` 明文保存私聊内容 | `src/procedures/messages.ts`；`tests/messagesSink.test.ts`、`tests/computerModule.test.ts` | 每条记录用既有 AES-GCM（`src/apps/crypto.ts`，密钥按机器身份派生）逐行加密后落盘，旧明文行仍能读；超过 16MB 轮转到 `<file>.1`；同一 id 仍只记一次（含轮转副本）。 |
 
-对应提交：`fix(plugin): reject cross-site writes…`、`fix(desktop): reject click coordinates…`、`fix(audit): never persist what the agent typed`、`fix(audit): keep page/inbox/clipboard content out of the log`、`fix(procedures): require confirm before an outward desktop replay`。
+对应提交：`fix(plugin): reject cross-site writes…`、`fix(desktop): reject click coordinates…`、`fix(audit): never persist what the agent typed`、`fix(audit): keep page/inbox/clipboard content out of the log`、`fix(procedures): require confirm before an outward desktop replay`、`fix(messages): encrypt and rotate the message log`。
 
 ---
 
@@ -47,7 +48,7 @@
 
 ## 三、其余确认问题与后续建议
 
-- **H3 残余（敏感数据）**：审计 `result` 已对页面/信箱/剪贴板内容脱敏（见上）；仍**未**处理：`src/procedures/messages.ts` 的 `messages.jsonl` 明文、无加密/轮转/上限，`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning，`src/procedures/library.ts` 的操作文件存 `type.text` 字面密码。说明：库里**没有删除操作的 API**（只有保存/版本），所以“删除时清理 `.v*`”暂无入口，属误报；若以后加删除功能需一并清理历史版本。建议：messages 加密+轮转、activity 不落 reasoning、保存时对疑似密钥脱敏。
+- **H3 残余（敏感数据）**：审计 `result` 已对页面/信箱/剪贴板内容脱敏，`messages.jsonl` 已逐行加密+轮转（见上）。仍**未**处理：`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning（这是思考浮窗的数据源，去掉 reasoning 会破坏该功能 → 需要的是收紧文件 ACL/退出清理，而非删除字段），以及 `src/procedures/library.ts` 的操作文件存 `type.text` 字面密码。说明：操作库**没有删除 API**（只有保存/版本），所以“删除时清理 `.v*`”暂无入口，属误报。建议：activity 收紧权限、保存操作时对疑似密钥脱敏。
 - **M4 `init` 自测触碰真实程序**（`src/selftest.ts`）：`selftest` 会打开真实 `notepad.exe`、用默认程序打开临时文档。多数动作针对专用 HUD 夹具窗口、`close` 关闭的是被 adopt 的窗口而非任意前台，但确实启动/关闭真实程序。建议：全程隔离夹具、`close` 前校验 hwnd 属于本测试、默认可关闭真实输入项。
 - **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS。**已加**：含 `outward` 步骤的 desktop/screen 回放必须 `confirm:true`（见上表）。**仍缺**：回放前校验目标窗口 exe/title/尺寸（需要给 `DesktopProcedure` 加指纹字段并改保存流程），以及 `script` 步骤限能力/签名。建议后续补窗口指纹。
 - **M6 浏览器 CDP 本地调试端口**（`src/browser/edge.ts`）：`--remote-debugging-port=0` 绑 `127.0.0.1` 无鉴权，本机同用户进程可读 `DevToolsActivePort` 控制该 profile；`runningPort` 在 `/json/version` 未应答时无条件删端口文件，存在“刚启动就被删、再启一个冲突”的竞态。建议：收紧 profile 目录 ACL、删前校验进程存活并退避重试、文档注明本地威胁模型。
