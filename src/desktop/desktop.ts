@@ -28,8 +28,12 @@ export class WindowGone extends Error {
   }
 }
 
-/** The full-window shot's long edge; smaller means fewer vision tokens, and detail comes from zoom. */
-export const IMAGE_EDGE = 1024;
+/** Long edge of a full shot: smaller means fewer vision tokens. Override with EVOCU_IMAGE_EDGE (256–2048). */
+const shotEdge = (): number => {
+  const n = Number(process.env.EVOCU_IMAGE_EDGE);
+  return Number.isFinite(n) && n >= 256 && n <= 2048 ? Math.round(n) : 1024;
+};
+export const IMAGE_EDGE = shotEdge();
 /** A zoomed crop keeps this long edge so zooming stays sharp even though the full shot is smaller. */
 export const ZOOM_EDGE = 1280;
 /** A zoomed part is enlarged at most this many times, past which it only gets blurrier. */
@@ -752,7 +756,7 @@ export interface DesktopInput {
   ref?: string;
   /** For `uia setValue`: what to write into the control (a string, possibly empty). */
   value?: string;
-  /** For `uia list`: how many controls to list (default 120, at most 300). */
+  /** For `uia list`: how many controls to list (default 120, at most 500). */
   max?: number;
   /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
   quiet?: boolean;

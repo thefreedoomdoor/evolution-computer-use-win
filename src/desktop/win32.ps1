@@ -870,7 +870,7 @@ public static class Desk {
     if (root == null) throw new Exception("\u62FF\u4E0D\u5230\u8FD9\u4E2A\u7A97\u53E3\u7684\u754C\u9762\u5143\u7D20\uFF1B\u5148 desktop shot \u770B\u4E00\u773C");
     Dictionary<string, object> inner;
     if (op == "list") {
-      int limit = max <= 0 ? 120 : (max > 300 ? 300 : max);
+      int limit = max <= 0 ? 120 : (max > 500 ? 500 : max);
       var rows = new List<Dictionary<string, object>>();
       var truncated = new bool[] { false };
       string title = "";
