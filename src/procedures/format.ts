@@ -40,7 +40,7 @@ interface Common { name: string; category: string; description: string; params: 
 export interface PageProcedure extends Common { where?: undefined; steps: Step[]; onAlarm?: boolean; summary?: string; messages?: MessageMap }
 /** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input). */
 export type Computer = 'desktop' | 'screen';
-export interface DesktopProcedure extends Common { where: Computer; steps: DesktopStep[]; onAlarm?: undefined; summary?: undefined; messages?: undefined }
+export interface DesktopProcedure extends Common { where: Computer; steps: DesktopStep[]; onAlarm?: undefined; summary?: undefined; messages?: undefined; window?: { exe?: string; title?: string } }
 export type Procedure = PageProcedure | DesktopProcedure;
 
 export class ProcedureError extends Error { override name = 'ProcedureError'; }
@@ -276,20 +276,32 @@ export function entryName(value: unknown, path: string): string {
  * The agent's tool file, checked through: a mistake is refused with where it is, so nothing half-valid is ever saved or run.
  * `category` is the folder the file sits in, used when the file does not say.
  */
+/** The window a desktop operation was saved against: exe and/or title, checked before a blind replay. */
+function parseWindow(value: unknown): { exe?: string; title?: string } {
+  const obj = record(value, 'window');
+  only(obj, ['exe', 'title'], 'window');
+  const exe = obj.exe === undefined ? undefined : text(obj.exe, 'window.exe', 120);
+  const title = obj.title === undefined ? undefined : text(obj.title, 'window.title', 200);
+  if (exe === undefined && title === undefined) fail('window', '要写 exe 或 title（至少一个）');
+  return { ...(exe === undefined ? {} : { exe }), ...(title === undefined ? {} : { title }) };
+}
+
 export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   const input = record(value, '工具');
-  only(input, ['name', 'category', 'description', 'params', 'where', 'steps', 'onAlarm', 'summary', 'messages'], '工具');
+  only(input, ['name', 'category', 'description', 'params', 'where', 'steps', 'onAlarm', 'summary', 'messages', 'window'], '工具');
   const name = entryName(input.name, 'name');
   const own = input.category === undefined ? category : entryName(input.category, 'category');
   const declared = params(input.params);
   const known = new Set(Object.keys(declared));
   if (!Array.isArray(input.steps) || !input.steps.length || input.steps.length > MAX_STEPS) fail('steps', `要有 1 到 ${MAX_STEPS} 步`);
   if (input.where !== undefined && input.where !== 'desktop' && input.where !== 'screen') fail('where', '只能是 desktop（后台模式走通的）或 screen（前台模式走通的）；网页上的不写');
+  if (input.window !== undefined && input.where !== 'desktop' && input.where !== 'screen') fail('window', '只有桌面操作能写 window（保存时用于回放前校验是不是同一个程序）');
   if (input.where === 'desktop' || input.where === 'screen') {
     // Nothing on the desktop can be read back, and nothing there may run unseen as a routine.
     for (const key of ['onAlarm', 'summary', 'messages']) if (input[key] !== undefined) fail(key, '桌面上的操作不能用');
     const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known));
-    return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps };
+    const win = input.window === undefined ? undefined : parseWindow(input.window);
+    return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps, ...(win === undefined ? {} : { window: win }) };
   }
   const taken = new Set([...known, 'count']);
   const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken));

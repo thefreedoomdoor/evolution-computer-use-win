@@ -17,7 +17,7 @@ const REASON = { type: 'string' as const, description: '为什么做这一步，
 
 const POLICY_NOTE = '按应用设置的前后台策略优先于当前模式：策略要前台的程序会先申请管理员权限，用户拒绝时这一步失败；策略要后台的程序只把输入投给它的窗口。';
 
-const DESKTOP_NOTE = `操作用户的电脑（后台模式）：能读无障碍文字就先读文字——对可访问程序用 uia op=list 拿控件和 ref，再按 ref 用 invoke/setValue 等（纯文字、不附图）；没有可读控件、或要看视觉时，才 desktop shot 看截图、按像素 click/type。输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。管理员权限的程序（很多游戏）后台够不着，请用户切前台。action 取一种：open（app 写程序名，托盘里的会点开；path 写 exe；file 写文档；url 用 agent 自己的后台浏览器打开并截图，不碰用户的浏览器、不抢焦点；不写就列出窗口）｜shot｜click（x、y 是截图像素；double 双击、right 右键、hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住、right 右键）｜type（text；给 x、y 就先点那里；submit 回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（渐进放大：x、y 到 x2、y2 是**当前这张图**上的像素；第一次在整图上框，之后可在上一张放大图上继续框，逐级更清晰，最多 6 级。每次结果会说这是第几级、这块在整图的位置和大小、局部图尺寸，以及「局部像素 → 整图坐标」的换算公式；点击一律用整图坐标，不要用局部图的坐标去点）｜record（录 seconds 秒，最多 600；every 每帧秒数，默认 1；pause=false 录完不暂停）｜stop（停录）｜review（不带参数看全片，from、to 一段，at 某一秒）｜displays（列出显示器几何，多屏时用）｜registry（读注册表，只读：hive 给 HKCU/HKLM/HKCR/HKU、path 子键、name 值名；不给 name 就列值和子键）｜prockill（结束进程：给 pid 或 name）｜notify（给用户弹个通知：text，可给 title）｜waitfor（等标题含 text 的窗口出现，seconds 最多 60）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）：op=list 先列出窗口里的控件和编号 ref，可给 max（最多 500）；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（可为空）；op=getText 读文字/值；op=wait 等出现或消失（value="gone"），max 等待秒数（默认 5、最多 10）。uia 动作默认只回文字、不附图（要看再给 shot:true）；setValue/invoke 等会自动读回文字。不会自动切换、不抢前台）｜clipboard（op=get 读剪贴板里的文字；op=set 带 text 替换剪贴板内容，会改用户共享的剪贴板，理由里说明）｜paste（把剪贴板内容粘贴进当前窗口的输入框；可先给 x、y，submit 回车）｜offscreen（把本任务里用 open 打开、当前绑定的窗口移到屏幕外，不遮挡用户，仍可读可点）｜onscreen（把它放回原位置）｜finish（结束本次任务：把这次任务中用 open 新打开的窗口关掉，任务开始前就已存在的窗口保持不动；任务做完时调用一次）。省时间：读状态优先 uia op=list（纯文字、无图）；画面没变时不再附同一张图，要看就 desktop shot；连点/连输这类确定动作可加 quiet:true 跳过逐步截图，最后 desktop shot 确认一次。每步之后看结果确认，没反应就换办法、别重复同一下。后台消息动不了的程序（Java/AWT/Qt 等）先试 uia，不行再请用户同意切前台。浏览器（Edge/Chrome/Electron）里的网页内容用 agent 自己的 page_* 打开这个网址操作，别对浏览器窗口 uia list（只看得到外壳）；只有要操作用户已开的那个页面才谈前台。都别自行切前台、别改用命令行。每步可给 reason 写进审计。确定的一连串动作（填几格、连点、点完再输再回车）用 batch 一次发过来：前面不附图、最后一张截图校验，比一步一次调用省往返。换一个新程序，先用 inspect_window 看它该用 uia 文字还是截图。`;
+const DESKTOP_NOTE = `操作用户的电脑（后台模式）：能读无障碍文字就先读文字——对可访问程序用 uia op=list 拿控件和 ref，再按 ref 用 invoke/setValue 等（纯文字、不附图）；没有可读控件、或要看视觉时，才 desktop shot 看截图、按像素 click/type。输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。管理员权限的程序（很多游戏）后台够不着，请用户切前台。action 取一种：open（app 写程序名，托盘里的会点开；path 写 exe；file 写文档；url 用 agent 自己的后台浏览器打开并截图，不碰用户的浏览器、不抢焦点；不写就列出窗口）｜shot｜click（x、y 是截图像素，取值 0..宽-1、0..高-1；截图是缩放过的，窗口大小或位置变了要重新 shot，别用旧坐标；double 双击、right 右键、hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住、right 右键）｜type（text；给 x、y 就先点那里；submit 回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（渐进放大：x、y 到 x2、y2 是**当前这张图**上的像素；第一次在整图上框，之后可在上一张放大图上继续框，逐级更清晰，最多 6 级。每次结果会说这是第几级、这块在整图的位置和大小、局部图尺寸，以及「局部像素 → 整图坐标」的换算公式；点击一律用整图坐标，不要用局部图的坐标去点）｜record（录 seconds 秒，最多 600；every 每帧秒数，默认 1；pause=false 录完不暂停）｜stop（停录）｜review（不带参数看全片，from、to 一段，at 某一秒）｜displays（列出显示器几何，多屏时用）｜registry（读注册表，只读：hive 给 HKCU/HKLM/HKCR/HKU、path 子键、name 值名；不给 name 就列值和子键）｜prockill（结束进程：给 pid 或 name）｜notify（给用户弹个通知：text，可给 title）｜waitfor（等标题含 text 的窗口出现，seconds 最多 60）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）：op=list 先列出窗口里的控件和编号 ref，可给 max（最多 500）；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（可为空）；op=getText 读文字/值；op=wait 等出现或消失（value="gone"），max 等待秒数（默认 5、最多 10）。uia 动作默认只回文字、不附图（要看再给 shot:true）；setValue/invoke 等会自动读回文字。不会自动切换、不抢前台）｜clipboard（op=get 读剪贴板里的文字；op=set 带 text 替换剪贴板内容，会改用户共享的剪贴板，理由里说明）｜paste（把剪贴板内容粘贴进当前窗口的输入框；可先给 x、y，submit 回车）｜offscreen（把本任务里用 open 打开、当前绑定的窗口移到屏幕外，不遮挡用户，仍可读可点）｜onscreen（把它放回原位置）｜finish（结束本次任务：把这次任务中用 open 新打开的窗口关掉，任务开始前就已存在的窗口保持不动；任务做完时调用一次）。省时间：读状态优先 uia op=list（纯文字、无图）；画面没变时不再附同一张图，要看就 desktop shot；连点/连输这类确定动作可加 quiet:true 跳过逐步截图，最后 desktop shot 确认一次。每步之后看结果确认，没反应就换办法、别重复同一下。后台消息动不了的程序（Java/AWT/Qt 等）先试 uia，不行再请用户同意切前台。浏览器（Edge/Chrome/Electron）里的网页内容用 agent 自己的 page_* 打开这个网址操作，别对浏览器窗口 uia list（只看得到外壳）；只有要操作用户已开的那个页面才谈前台。都别自行切前台、别改用命令行。每步可给 reason 写进审计。确定的一连串动作（填几格、连点、点完再输再回车）用 batch 一次发过来：前面不附图、最后一张截图校验，比一步一次调用省往返。换一个新程序，先用 inspect_window 看它该用 uia 文字还是截图。`;
 /** Foreground mode: the same actions over the whole screen with the real mouse and keyboard. */
 const SCREEN_NOTE = `操作用户的电脑（前台模式）：用户把电脑交给了你。看整个屏幕的截图，用真的鼠标键盘按图上的像素操作，游戏和管理员程序也能用；用户的鼠标会跟着动。用户连按两下 Esc 或点屏幕顶上的「停下」就停。action 和后台模式一样：open（把程序放到最前面，没开的会启动；path 写 exe 启动它；file 写文档用默认程序打开；url 写网址交给浏览器打开；不写 app 就列出窗口）｜close（关闭当前窗口）｜move（x、y 只移动鼠标不点击）｜shot｜click（x、y，double、right，hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住几秒，right）｜type（text，可先给 x、y，submit）｜press（key：${DESKTOP_KEYS}；hold 按住几秒，比如游戏里按住 w 走路）｜scroll（direction，可加 x、y）｜zoom（x、y 到 x2、y2）｜record（seconds、every、pause）｜stop｜review（from、to 或 at）。走通的步骤可以 procedure_save 存成 where:"screen" 的操作，以后在前台模式下用 procedure_run 回放。每一步都可以给 reason（为什么做这一步），它会写进用户能看的审计。`;
 
@@ -28,9 +28,9 @@ export interface ToolsDeps {
   /** Where what procedures read as messages is filed; without one the rows are only returned. */
   messages?: MessageSink;
   /** Background mode: one window, posted input. */
-  desktop?: Pick<Desktop, 'act'>;
+  desktop?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
   /** Foreground mode is on: the desktop tool works the whole screen through these instead; saved operations still replay through `desktop`. */
-  screen?: Pick<Desktop, 'act'>;
+  screen?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
   /** Per-app policies: which mode this one step should run in; absent when the host has no policies. */
   pick?(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined>;
   /** The mode the user's computer is in now; absent when the host does not offer desktop control at all. */
@@ -151,6 +151,29 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS（可 return 一个能转成 JSON 的值），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
       execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000), true) }),
   ];
+  /** Best-effort fingerprint: when a desktop/screen operation's first step opens the program bound right now, record its exe/title. */
+  function withWindow(json: string): string {
+    try {
+      const value = JSON.parse(json) as Record<string, unknown>;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return json;
+      if (value.where !== 'desktop' && value.where !== 'screen') return json;
+      if (value.window !== undefined) return json;
+      const live = value.where === 'screen' ? deps.screen : deps.desktop;
+      const about = live?.about?.();
+      if (!about) return json;
+      const steps = Array.isArray(value.steps) ? value.steps : [];
+      const first = steps[0];
+      const target = first && typeof first === 'object' && 'open' in (first as Record<string, unknown>) ? String((first as Record<string, unknown>).open) : '';
+      if (!target) return json;
+      const low = target.toLowerCase();
+      if (low !== (about.app ?? '').toLowerCase() && low !== (about.title ?? '').toLowerCase()) return json;
+      const window = { ...(about.exe ? { exe: about.exe } : {}), ...(about.title ? { title: about.title } : {}) };
+      if (!window.exe && !window.title) return json;
+      value.window = window;
+      return JSON.stringify(value);
+    } catch { return json; }
+  }
+
   const procedures: ToolSpec[] = [
     ...(deps.init ? [defineTool({ name: 'init', description: '第一次使用，或用户要求重新检查时：扫描这台电脑里的软件位置（加密保存，之后打开程序不用用户再报路径）并自测电脑操作能不能完成，返回一份报告。平时不用调；每次启动会自动做增量检查。', parameters: { full: { type: 'boolean', description: '完整重新扫描（默认整合已有结果做增量）' }, selftest: { type: 'boolean', description: '顺便跑自测（默认跑）' }, reason: REASON },
       execute: async ({ full, selftest }) => deps.init!({ ...(full === undefined ? {} : { full }), ...(selftest === undefined ? {} : { selftest }) }) })] : []),
@@ -163,6 +186,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'procedure_save', description: `把用 page_* 或 desktop 走通的步骤存成一个操作，以后用 procedure_run 直接跑；同名覆盖、留下旧版本。文件在 ${deps.library.dir}，也可以直接改。json 是整份操作；第一次写或记不清格式，就不带 json 调一次，会给出完整的格式说明。`, parameters: { json: { type: 'string' }, reason: REASON },
       execute: async ({ json }) => {
         if (!json?.trim()) return `操作文件的格式：\n${FORMAT_NOTE}`;
+        json = withWindow(json);
         try {
           const { path, version } = deps.library.save(json);
           const advice = desktopAdvice(deps.library.get(path)!);
@@ -301,7 +325,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     }
     let outcome, last: DesktopResult['image'];
     // On the desktop every step answers with a picture; the last one is what the run is checked by.
-    const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; } };
+    const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; }, about: () => live.about?.() };
     try {
       outcome = procedure.where !== undefined
         ? await runVersions(procedure, kept, input, hands!, signal)

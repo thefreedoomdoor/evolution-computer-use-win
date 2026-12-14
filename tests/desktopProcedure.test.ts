@@ -136,3 +136,31 @@ test('procedure_run replays a whole-screen operation only in foreground mode, an
   assert.match((await make({ desktop: window, screen }).execute({ path: 'starrail/每日奖励', args: {} }, { signal })).text, /^做完了。/);
   assert.equal(screen.done.length, 6); assert.equal(window.done.length, 0);
 });
+
+test('a desktop operation parses an optional window fingerprint; a page operation rejects one', () => {
+  const parsed = parseProcedure({ ...POST, window: { exe: 'Weixin.exe' } });
+  assert.deepEqual(parsed.where === 'desktop' ? parsed.window : null, { exe: 'Weixin.exe' });
+  assert.throws(() => parseProcedure({ name: 'p', description: 'x', params: {}, steps: [{ open: 'https://x' }], window: { exe: 'a' } }), /只有桌面操作能写 window/);
+  assert.throws(() => parseProcedure({ ...POST, window: {} }), /window：要写 exe 或 title/);
+});
+
+test('a replay stops when the bound program is not the one the operation was saved on', async () => {
+  const proc = parseProcedure({ ...POST, window: { exe: 'Weixin.exe' } });
+  const wrong = { done: [] as DesktopInput[], act: async (input: DesktopInput) => { wrong.done.push(input); return { text: 'ok', image: picture }; }, about: () => ({ exe: 'Other.exe', title: '别的窗口' }) };
+  const bad = await runProcedure(proc, { text: '扒' }, wrong);
+  assert.equal(bad.ok, false);
+  assert.match(bad.ok ? '' : bad.error, /现在前台不是保存这个操作时的程序/);
+  assert.deepEqual(wrong.done.map(step => step.action), ['open'], '它第一步 open 之后就停下了，没有乱点');
+  const right = { done: [] as DesktopInput[], act: async (input: DesktopInput) => { right.done.push(input); return { text: 'ok', image: picture }; }, about: () => ({ exe: 'Weixin.exe', title: '微信' }) };
+  assert.equal((await runProcedure(proc, { text: '扒' }, right)).ok, true);
+});
+
+test('saving a desktop operation records the window it was made on, when the first step opens it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-procedure-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const library = createProcedureLibrary(dir);
+  const h = hands();
+  const desk = { act: h.act, about: () => ({ app: '微信', exe: 'Weixin.exe', title: '微信' }) };
+  await tool(library, 'procedure_save', { desktop: desk }).execute({ json: JSON.stringify(POST) }, { signal });
+  const saved = library.get('wechat/发朋友圈')!;
+  assert.deepEqual(saved.where === 'desktop' ? saved.window : null, { exe: 'Weixin.exe', title: '微信' });
+});

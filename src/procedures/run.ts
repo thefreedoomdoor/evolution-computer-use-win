@@ -17,7 +17,7 @@ export interface Driver {
   brief(): Promise<string>;
 }
 /** What replaying a desktop operation needs: the agent's `desktop` hands, each action answered with a fresh picture. */
-export interface Hands { act(input: DesktopInput): Promise<DesktopResult> }
+export interface Hands { act(input: DesktopInput): Promise<DesktopResult>; about?(): { exe?: string; title?: string } | undefined }
 export type Args = Record<string, string | number | boolean>;
 export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string };
 export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure;
@@ -145,8 +145,20 @@ function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, args: Args)
   if ('press' in step) return { action: 'press', key: step.press, ...(step.hold === undefined ? {} : { hold: step.hold }), ...reason };
   return { action: 'scroll', ...step.scroll, ...reason };
 }
-const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
-  const timer = setTimeout(resolve, ms);
+/** Before a blind replay continues, make sure we are on the program the operation was saved against. */
+function checkWindow(procedure: DesktopProcedure, hands: Hands): void {
+  const want = procedure.window;
+  if (!want) return;
+  const now = hands.about?.();
+  if (!now) return; // the caller does not report the bound window; do not block
+  const exeBad = want.exe !== undefined && now.exe !== undefined && want.exe.toLowerCase() !== now.exe.toLowerCase();
+  const titleBad = want.exe === undefined && want.title !== undefined && now.title !== undefined && want.title.toLowerCase() !== now.title.toLowerCase();
+  if (exeBad || titleBad) {
+    throw new Error(`现在前台不是保存这个操作时的程序（保存时 ${want.exe ?? ''}「${want.title ?? ''}」，现在是 ${now.exe ?? ''}「${now.title ?? ''}」）；照旧回放会点到别处，先把那个窗口切回来，或重新跑一遍再保存。`);
+  }
+}
+
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {  const timer = setTimeout(resolve, ms);
   signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
 });
 
@@ -163,7 +175,7 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
     const outward = 'outward' in step && step.outward === true;
     try {
       if ('wait' in step) await sleep(step.wait.seconds * 1000, signal);
-      else await hands.act(desktopInput(step, args));
+      else { await hands.act(desktopInput(step, args)); if ('open' in step) checkWindow(procedure, hands); }
       if (outward) outwardDone = true;
     } catch (error) {
       if (signal?.aborted) throw error;
