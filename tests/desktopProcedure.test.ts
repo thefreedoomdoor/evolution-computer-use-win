@@ -85,10 +85,23 @@ test('procedure_run replays a desktop operation and hands back the picture it en
   const dir = mkdtempSync(join(tmpdir(), 'desktop-procedure-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const library = createProcedureLibrary(dir);
   library.save(JSON.stringify(POST));
-  const result = await tool(library, 'procedure_run', { desktop: hands() }).execute({ path: 'wechat/发朋友圈', args: { text: '扒' } }, { signal });
+  const result = await tool(library, 'procedure_run', { desktop: hands() }).execute({ path: 'wechat/发朋友圈', args: { text: '扒' }, confirm: true }, { signal });
   assert.equal(result.text, '做完了。\n最后一张截图附在结果里，看看做成了没有。');
   assert.deepEqual(result.images?.map(image => image.caption), ['这是操作跑完时用户电脑上的截图。']);
   await assert.rejects(tool(library, 'procedure_run').execute({ path: 'wechat/发朋友圈', args: { text: '扒' } }, { signal }), /要用户先打开桌面控制/);
+});
+
+test('a desktop replay that sends something is refused until the caller confirms the screen', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-procedure-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const library = createProcedureLibrary(dir);
+  library.save(JSON.stringify(POST));
+  const h = hands();
+  // POST's last step is a click marked outward: without confirm:true nothing may run (the screen may have moved).
+  await assert.rejects(
+    tool(library, 'procedure_run', { desktop: h }).execute({ path: 'wechat/发朋友圈', args: { text: '扒' } }, { signal }),
+    /确认现在还是那个界面.*confirm:true/s,
+  );
+  assert.equal(h.done.length, 0, '没有确认就一步都没跑');
 });
 
 // Daily rewards in a game that only foreground mode can reach: a long press, a drag, a key held.

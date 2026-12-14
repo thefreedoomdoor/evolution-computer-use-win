@@ -7,7 +7,7 @@ import type { ProcedureLibrary } from './procedures/library.ts';
 import { catalogText } from './procedures/catalog.ts';
 import { messageRecords, type MessageSink } from './procedures/messages.ts';
 import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, runVersions, type Args } from './procedures/run.ts';
-import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap } from './procedures/format.ts';
+import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap, type Procedure } from './procedures/format.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { parseBatch, runBatch } from './desktop/batch.ts';
 import { DESKTOP_MODES, isDesktopMode, type DesktopMode } from './desktop/mode.ts';
@@ -157,8 +157,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'computer_use', description: '用电脑之前先说这次要用的程序或网站（target 只写对象，比如「微信」「B站」，不写要做的事），返回这一类的说明、学会的操作名和文件所在的文件夹；要看某个操作的参数和步骤就读它的文件。不说就列出现在能用的模块、学会的操作有哪些分类，以及哪里坏了。', parameters: { target: { type: 'string' }, reason: REASON },
       // Asked without naming anything, the agent is first told which modules it has right now, and what is broken.
       execute: async ({ target }) => target?.trim() ? catalogText(deps.library, target) : [modules(), catalogText(deps.library), health()].filter(Boolean).join('\n') }),
-    defineTool({ name: 'procedure_run', description: '跑一个学会的操作：path 写「分类/操作」，args 是它声明的参数。不调模型，直接回放；没跑通会说第几步、为什么。', parameters: { path: { type: 'string', required: true }, args: { type: 'object' }, reason: REASON },
-      execute: async ({ path, args }, context) => runStored(path, args ?? {}, context.signal) }),
+    defineTool({ name: 'procedure_run', description: '跑一个学会的操作：path 写「分类/操作」，args 是它声明的参数。不调模型，直接回放；没跑通会说第几步、为什么。后台/前台模式的操作（where 为 desktop/screen）如果含 outward 步骤（会真的点下去/发出去），要先确认界面没变，再带 confirm:true 重跑一次。', parameters: { path: { type: 'string', required: true }, args: { type: 'object' }, confirm: { type: 'boolean', description: '确认现在就是那个界面：含 outward 步骤的 desktop/screen 回放需要它为 true' }, reason: REASON },
+      execute: async ({ path, args, confirm }, context) => runStored(path, args ?? {}, context.signal, confirm === true) }),
     // The format is long and only needed when the agent writes one, so it is handed over on asking rather than sent with every step.
     defineTool({ name: 'procedure_save', description: `把用 page_* 或 desktop 走通的步骤存成一个操作，以后用 procedure_run 直接跑；同名覆盖、留下旧版本。文件在 ${deps.library.dir}，也可以直接改。json 是整份操作；第一次写或记不清格式，就不带 json 调一次，会给出完整的格式说明。`, parameters: { json: { type: 'string' }, reason: REASON },
       execute: async ({ json }) => {
@@ -266,8 +266,24 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     } catch (error) { return `\n（没能记进消息记录：${errorText(error)}）`; }
   }
 
+  /** The steps that really land: clicks/typing/keys marked outward, i.e. things that commit or send. */
+  function outwardOutline(procedure: Procedure): string[] {
+    if (procedure.where === undefined) return [];
+    const outline: string[] = [];
+    procedure.steps.forEach((step, index) => {
+      if (!('outward' in step) || step.outward !== true) return;
+      const at = `第 ${index + 1} 步`;
+      if ('click' in step) outline.push(`${at} 点击`);
+      else if ('type' in step) outline.push(`${at} 输入`);
+      else if ('press' in step) outline.push(`${at} 按键 ${step.press}`);
+      else if ('drag' in step) outline.push(`${at} 拖动`);
+      else outline.push(at);
+    });
+    return outline;
+  }
+
   /** A saved operation, newest version first, falling back to the ones it replaced. */
-  async function runStored(path: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+  async function runStored(path: string, input: Record<string, unknown>, signal: AbortSignal, confirm = false): Promise<ToolResult> {
     const procedure = deps.library.get(path);
     if (!procedure) throw new Error(`没有 ${path} 这个操作，先用 computer_use 看看有哪些`);
     checkArgs(procedure, input);
@@ -276,6 +292,12 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     const live = procedure.where === 'screen' ? deps.screen : procedure.where === 'desktop' ? deps.desktop : undefined;
     if (procedure.where === 'desktop' && !live) throw new Error(`${path} 是用户电脑上的操作（后台模式），要用户先打开桌面控制`);
     if (procedure.where === 'screen' && !live) throw new Error(`${path} 是在整个屏幕上做的操作（前台模式），要请用户把桌面控制切到前台模式`);
+    // A replay is blind: it clicks stored pixel coordinates. If it can send/commit, the caller must confirm the screen
+    // is still the one it was saved on — otherwise a moved/resized window would click somewhere it never chose.
+    if (procedure.where !== undefined && !confirm) {
+      const outline = [procedure, ...kept.map(version => version.procedure)].flatMap(outwardOutline);
+      if (outline.length) throw new Error(`${path} 回放会把东西真的点下去/发出去（${outline.join('；')}）。回放照着存下来的像素坐标盲点，窗口位置或大小变了就可能点到别处；确认现在还是那个界面、就是要这么做，带 confirm:true 再跑一次。`);
+    }
     let outcome, last: DesktopResult['image'];
     // On the desktop every step answers with a picture; the last one is what the run is checked by.
     const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; } };
