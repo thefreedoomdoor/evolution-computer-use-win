@@ -16,8 +16,10 @@
 | 审计日文件明文持久化键入内容（可能是密码/私聊） | `src/audit.ts` `concealText()` + `record()` 的 `text` 字段；测试 `tests/audit.test.ts` | 落盘改写字数提示 `‹已隐去 N 字›`，不写字符；`detailOf`（审计窗）仍只显示“输入 N 个字”，与既有 `recent()`“只记做了什么、不记打了什么”的原则一致。 |
 | 点击坐标边界差一像素 | `src/desktop/desktop.ts` `onWindow()`；测试 `tests/desktop.test.ts` | `x > width` 改 `x >= width`（像素下标 0..宽-1），`y` 同。 |
 | `page_eval` 描述误导（“碰不到电脑上的文件”） | `src/tools.ts` `page_eval` description | 改为如实说明：读不到本机文件，但可读页面 DOM/cookie/localStorage 并以已登录身份发请求，提示勿在此 profile 登录敏感账号。 |
+| 审计把页面/信箱/剪贴板内容写进日文件 | `src/audit.ts` `concealResult()`；`tests/audit.test.ts` | `page_read`/`page_eval`/`inbox_read` 与 desktop `clipboard` 的 result 只写 `‹内容已隐去 N 字，不入审计›`；普通动作结果照旧。 |
+| 回放盲点像素坐标、窗口变了可能点到别处 | `src/tools.ts` `runStored()` + `procedure_run` 的 `confirm` 参数；`tests/desktopProcedure.test.ts` | `where` 为 desktop/screen 且（含旧版本）有 `outward` 步骤时，必须带 `confirm:true` 才回放，否则拒绝并列出会外发的步骤、一步都不跑。 |
 
-对应提交：`fix(plugin): reject cross-site writes…`、`fix(desktop): reject click coordinates…`、`fix(audit): never persist what the agent typed`。
+对应提交：`fix(plugin): reject cross-site writes…`、`fix(desktop): reject click coordinates…`、`fix(audit): never persist what the agent typed`、`fix(audit): keep page/inbox/clipboard content out of the log`、`fix(procedures): require confirm before an outward desktop replay`。
 
 ---
 
@@ -45,11 +47,11 @@
 
 ## 三、其余确认问题与后续建议
 
-- **H3 残余（敏感数据）**：审计的 `result` 字段仍按 1000 字截断但不脱敏（`clipboard get`、`page_read`、`inbox_read` 的内容会进日文件）；`src/procedures/messages.ts` 的 `messages.jsonl` 明文、无加密/轮转/上限；`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning；`src/procedures/library.ts` 的操作文件会存 `type.text` 字面密码，且删除操作**不清理** `<name>.v*.json` 旧版本。建议：对 result 做敏感模式过滤/加密、messages 轮转+加密、activity 不落 reasoning、删除时连带清理历史版本。**未在本轮强行改动**：这些改动会牵动审计契约、inbox、浮窗与操作库的既有测试与行为，需单独评估。
+- **H3 残余（敏感数据）**：审计 `result` 已对页面/信箱/剪贴板内容脱敏（见上）；仍**未**处理：`src/procedures/messages.ts` 的 `messages.jsonl` 明文、无加密/轮转/上限，`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning，`src/procedures/library.ts` 的操作文件存 `type.text` 字面密码。说明：库里**没有删除操作的 API**（只有保存/版本），所以“删除时清理 `.v*`”暂无入口，属误报；若以后加删除功能需一并清理历史版本。建议：messages 加密+轮转、activity 不落 reasoning、保存时对疑似密钥脱敏。
 - **M4 `init` 自测触碰真实程序**（`src/selftest.ts`）：`selftest` 会打开真实 `notepad.exe`、用默认程序打开临时文档。多数动作针对专用 HUD 夹具窗口、`close` 关闭的是被 adopt 的窗口而非任意前台，但确实启动/关闭真实程序。建议：全程隔离夹具、`close` 前校验 hwnd 属于本测试、默认可关闭真实输入项。
-- **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS；`screen/desktop` 回放按存盘坐标盲点盲打、无窗口身份/尺寸校验。建议：回放前校验目标窗口 exe/title/尺寸，敏感步骤加确认，`script` 步骤限能力或签名。
+- **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS。**已加**：含 `outward` 步骤的 desktop/screen 回放必须 `confirm:true`（见上表）。**仍缺**：回放前校验目标窗口 exe/title/尺寸（需要给 `DesktopProcedure` 加指纹字段并改保存流程），以及 `script` 步骤限能力/签名。建议后续补窗口指纹。
 - **M6 浏览器 CDP 本地调试端口**（`src/browser/edge.ts`）：`--remote-debugging-port=0` 绑 `127.0.0.1` 无鉴权，本机同用户进程可读 `DevToolsActivePort` 控制该 profile；`runningPort` 在 `/json/version` 未应答时无条件删端口文件，存在“刚启动就被删、再启一个冲突”的竞态。建议：收紧 profile 目录 ACL、删前校验进程存活并退避重试、文档注明本地威胁模型。
-- **M7 疑似重复审计**：桌面动作经 `turns` 与工具层 `auditedTool` 各记一次（`src/computer.ts`）。建议确认是否重复并去重；未改动以免影响审计计数类测试。
+- **M7 重复审计（已排除）**：`src/computer.ts` 的 `auditedTool` 开头 `if (name === 'desktop') return;`，桌面动作只由 `turns` 记一次；原先的“疑似重复”不成立。
 - **L2 `PostMessage` 返回值被忽略**（`src/desktop/win32.ps1` `Click`/`Type`）：对管理员/现代应用可能静默失败；已由截图 diff 提示（`src/desktop/desktop.ts` `shot()`“画面和上一步一模一样→可能没生效”）缓解，属启发式。
 - **L4 上传字体交给 GDI 解析**（`src/desktop/win32.ps1` `Uploaded()`；上传入口 `plugin/lib/routes.js`）：字体解析器是内存破坏面。**投递面已被本轮 CSRF 防护缩小**（跨站 POST 被拒）；仍建议在低权限/独立进程解析或更严校验。
 - **L6 `batch` 最多 25 步无逐步校验**（`src/desktop/batch.ts`）：设计取舍，建议文档强调只放“确定”步骤、避开破坏性操作。
