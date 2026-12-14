@@ -41,6 +41,8 @@ export const inject = ['tools'];
 export interface PluginConfig {
   desktopMode?: 'off' | 'background' | 'foreground';
   overlayEnabled?: boolean;
+  /** Lazy tool schema: list only computer_use/desktop_mode until the agent loads the catalog. Default on; set false to list everything up front. */
+  lazyTools?: boolean;
   [key: string]: unknown;
 }
 
@@ -66,6 +68,8 @@ export function bridgeConfig(config: PluginConfig = {}, runtime: Record<string, 
     env: {
       ELECTRON_RUN_AS_NODE: '1',
       ...(config.desktopMode ? { EVOLUTION_DESKTOP_MODE: config.desktopMode } : {}),
+      // Lazy tool schema by default: a small first list, expanded after the agent calls computer_use (list_changed).
+      ...(config.lazyTools === false ? {} : { EVOCU_LAZY_TOOLS: '1' }),
     },
     toolCallTimeoutMs: 90000,
     failOnStartupError: false,

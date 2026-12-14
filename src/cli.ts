@@ -30,13 +30,14 @@ const HELP = `evolution-computer-use-win：会自己进化的电脑操作插件�
   --no-inbox            桌面控制开着时也不看任务栏
   --no-messages         操作读到的消息不记进 <数据目录>/messages.jsonl
   --no-overlay          不启动右上角的思考/步骤浮窗（默认开，随 DSH 插件设置）
+  --lazy-tools          工具分两批：先只出 computer_use/desktop_mode，调用 computer_use 后再加载全部（省每轮 token）
   --skip-selftest       init 时只扫描，不跑自测
   --network             init 自测允许访问外网（默认只用本地测试页）
   --json                init 结果以 JSON 打印
   -h, --help            显示这段说明`;
 
 const STOP_FILE = 'desktop-stopped';
-type Options = { data: string; procedures?: string; profile?: string; desktop: string; name?: string; inbox: boolean; ignore: string[]; messages: boolean; overlay: boolean; selftest: boolean; network: boolean; json: boolean };
+type Options = { data: string; procedures?: string; profile?: string; desktop: string; name?: string; inbox: boolean; ignore: string[]; messages: boolean; overlay: boolean; selftest: boolean; network: boolean; json: boolean; lazy: boolean };
 
 function parse(argv: string[]): { command: string; options: Options } {
   const { values, positionals } = parseArgs({
@@ -45,7 +46,7 @@ function parse(argv: string[]): { command: string; options: Options } {
       data: { type: 'string' }, procedures: { type: 'string' }, profile: { type: 'string' }, desktop: { type: 'string' }, name: { type: 'string' },
       'inbox-ignore': { type: 'string' }, 'no-inbox': { type: 'boolean' }, 'no-messages': { type: 'boolean' },
       'no-overlay': { type: 'boolean' }, 'skip-selftest': { type: 'boolean' },
-      network: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      network: { type: 'boolean' }, json: { type: 'boolean' }, 'lazy-tools': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     },
   });
   if (values.help) { process.stdout.write(`${HELP}\n`); process.exit(0); }
@@ -60,6 +61,7 @@ function parse(argv: string[]): { command: string; options: Options } {
       ...(values.procedures ? { procedures: resolve(values.procedures) } : {}), ...(values.profile ? { profile: resolve(values.profile) } : {}),
       desktop, ...(values.name ? { name: values.name } : {}), inbox: !values['no-inbox'], messages: !values['no-messages'],
       overlay: !values['no-overlay'],
+      lazy: Boolean(values['lazy-tools']) || /^(1|true|yes)$/i.test(process.env.EVOCU_LAZY_TOOLS ?? ''),
       selftest: !values['skip-selftest'], network: Boolean(values.network), json: Boolean(values.json),
       ignore: (values['inbox-ignore'] ?? '').split(/[,，]/).map(name => name.trim()).filter(Boolean),
     },
@@ -99,7 +101,9 @@ async function serve(options: Options): Promise<void> {
       try { return await computer.call(name, args, signal); }
       catch (error) { throw new Error(errorText(error).includes(STOPPED) ? `${errorText(error)}${resumeHint}` : errorText(error), { cause: error }); }
     },
-  }, { input: process.stdin, output: process.stdout, log }, { name: 'evolution-computer-use-win', version: version(), instructions: INSTRUCTIONS });
+  }, { input: process.stdin, output: process.stdout, log },
+    { name: 'evolution-computer-use-win', version: version(), instructions: options.lazy ? `${INSTRUCTIONS}\n\n（工具分两批：先用 computer_use 说明要操作的程序或网站，加载全部工具——page_*、procedure_*、desktop；加载后会通知你重新列举。）` : INSTRUCTIONS },
+    options.lazy ? { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use'] } } : undefined);
 
   const mode = options.desktop as DesktopMode;
   if (mode !== 'off') {

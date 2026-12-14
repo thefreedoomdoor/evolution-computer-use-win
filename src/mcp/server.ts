@@ -29,12 +29,29 @@ export function toContent(result: ToolResult): Content[] {
  * so everything else the plugin says goes to `log` (stderr). Each tool call can be cancelled by the client, and
  * `toolsChanged` tells the client to list again when the user turned desktop control on or off.
  */
-export function serveMcp(server: McpTools, io: { input: Readable; output: Writable; log?(text: string): void }, info: { name: string; version: string; instructions: string }) {
+export function serveMcp(server: McpTools, io: { input: Readable; output: Writable; log?(text: string): void }, info: { name: string; version: string; instructions: string }, opts?: { lazy?: { bootstrap: string[]; expandOn?: string[] } }) {
   const running = new Map<string | number, AbortController>();
   let initialized = false;
+  let expanded = false;
+  const lazy = opts?.lazy;
   const send = (message: unknown) => { io.output.write(`${JSON.stringify(message)}\n`); };
   const reply = (id: Request['id'], result: unknown) => { if (id !== undefined && id !== null) send({ jsonrpc: '2.0', id, result }); };
   const fail = (id: Request['id'], code: number, message: string) => send({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
+
+  /** Lazy schema: until the agent loads the catalog, list only the bootstrap tools; afterwards, everything. */
+  const listedTools = (): ToolSpec[] => {
+    const all = server.tools();
+    if (!lazy || expanded) return all;
+    const bootstrap = all.filter(tool => lazy.bootstrap.includes(tool.name));
+    return bootstrap.length ? bootstrap : all; // never hand back an empty list
+  };
+  /** Loading the catalog (computer_use) — or touching any other tool — means the agent now needs the full list. */
+  function expandFor(name: string): void {
+    if (!lazy || expanded) return;
+    if (!(name === 'computer_use' || (lazy.expandOn ?? []).includes(name) || !lazy.bootstrap.includes(name))) return;
+    expanded = true;
+    if (initialized) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+  }
 
   async function toolCall(id: string | number, params: Record<string, unknown> | undefined): Promise<void> {
     const name = params?.name;
@@ -43,7 +60,7 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
     running.set(id, controller);
     try {
       const result = await server.call(name, params?.arguments ?? {}, controller.signal);
-      if (!controller.signal.aborted) reply(id, { content: toContent(result) });
+      if (!controller.signal.aborted) { expandFor(name); reply(id, { content: toContent(result) }); }
     } catch (error) {
       // A cancelled request gets no answer; any other failure is the agent's to read, as a tool error.
       if (!controller.signal.aborted) reply(id, { content: [{ type: 'text', text: errorText(error) }], isError: true });
@@ -66,7 +83,7 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
       case 'notifications/initialized': initialized = true; return;
       case 'notifications/cancelled': { const target = params?.requestId; if (typeof target === 'string' || typeof target === 'number') running.get(target)?.abort(); return; }
       case 'ping': return reply(id, {});
-      case 'tools/list': return reply(id, { tools: server.tools().map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+      case 'tools/list': return reply(id, { tools: listedTools().map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
       case 'tools/call':
         if (id === undefined || id === null) return;
         void toolCall(id, params);

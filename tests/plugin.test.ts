@@ -35,3 +35,8 @@ test('bridgeConfig passes desktopMode through to the MCP server', () => {
   const background = bridgeConfig({ desktopMode: 'background' });
   assert.deepEqual(background.args.slice(-3), ['serve', '--desktop', 'background']);
 });
+
+test('bridgeConfig turns lazy tools on by default, and off when asked', () => {
+  assert.equal((bridgeConfig().env as Record<string, unknown>).EVOCU_LAZY_TOOLS, '1');
+  assert.equal((bridgeConfig({ lazyTools: false }).env as Record<string, unknown>).EVOCU_LAZY_TOOLS, undefined);
+});

@@ -30,11 +30,13 @@ function client(output: NodeJS.ReadableStream, input: NodeJS.WritableStream) {
   };
 }
 
-function inProcess(tools: McpTools) {
+function inProcess(tools: McpTools, opts?: { lazy?: { bootstrap: string[]; expandOn?: string[] } }) {
   const input = new PassThrough(), output = new PassThrough();
-  const server = serveMcp(tools, { input, output }, { name: 'test', version: '0.0.0', instructions: '说明' });
+  const server = serveMcp(tools, { input, output }, { name: 'test', version: '0.0.0', instructions: '说明' }, opts);
   return { server, client: client(output, input), input };
 }
+const schema = { type: 'object' as const, properties: {}, additionalProperties: false as const };
+const tool = (name: string) => ({ name, description: 'd', inputSchema: schema, execute: async () => ({ text: '' }) });
 const echo: McpTools = {
   tools: () => [{ name: 'echo', description: 'd', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => ({ text: '' }) }],
   async call(name, args, signal) {
@@ -129,4 +131,35 @@ test('resume removes the stop the user pressed, and says so when there is none',
   assert.equal(existsSync(join(data, 'desktop-stopped')), false);
   const bad = await run(['nonsense']);
   assert.equal(bad.code, 1);
+});
+
+test('lazy tools: bootstrap first, then everything after computer_use (via list_changed)', async t => {
+  const many: McpTools = {
+    tools: () => [tool('computer_use'), tool('desktop_mode'), tool('page_open')],
+    async call(name) { return { text: `ran ${name}` }; },
+  };
+  const { client: c, input } = inProcess(many, { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use'] } });
+  t.after(() => input.end());
+  await c.request('initialize', { protocolVersion: '2025-03-26' });
+  c.notify('notifications/initialized');
+  const namesOf = async () => ((await c.request('tools/list')).result as { tools: { name: string }[] }).tools.map(x => x.name);
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode'], 'lazy: only the bootstrap first');
+  await c.request('tools/call', { name: 'computer_use', arguments: {} });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(c.notes.some(note => note.method === 'notifications/tools/list_changed'), 'asked the client to re-list');
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode', 'page_open'], 'after loading, everything');
+});
+
+test('--lazy-tools: the CLI lists the bootstrap first and everything after computer_use', async t => {
+  const data = mkdtempSync(join(tmpdir(), 'ecu-cli-lazy-')); t.after(() => rmSync(data, { recursive: true, force: true }));
+  const child = node(['--data', data, '--lazy-tools']); t.after(() => child.kill());
+  const c = client(child.stdout, child.stdin);
+  await c.request('initialize', { protocolVersion: '2025-03-26' });
+  c.notify('notifications/initialized');
+  const namesOf = async () => ((await c.request('tools/list')).result as { tools: { name: string }[] }).tools.map(x => x.name);
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode']);
+  await c.request('tools/call', { name: 'computer_use', arguments: {} });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const after = await namesOf();
+  assert.ok(after.includes('page_open') && after.includes('procedure_run') && after.includes('desktop_mode'), 'full list after load');
 });
