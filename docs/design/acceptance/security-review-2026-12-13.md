@@ -50,7 +50,7 @@
 
 - **H3 残余（敏感数据）**：审计 `result` 已对页面/信箱/剪贴板内容脱敏，`messages.jsonl` 已逐行加密+轮转（见上）。仍**未**处理：`plugin/lib/activity.mjs` 的 `activity.json` 明文含 reasoning（这是思考浮窗的数据源，去掉 reasoning 会破坏该功能 → 需要的是收紧文件 ACL/退出清理，而非删除字段），以及 `src/procedures/library.ts` 的操作文件存 `type.text` 字面密码。说明：操作库**没有删除 API**（只有保存/版本），所以“删除时清理 `.v*`”暂无入口，属误报。建议：activity 收紧权限、保存操作时对疑似密钥脱敏。
 - **M4 `init` 自测触碰真实程序**（`src/selftest.ts`）：`selftest` 会打开真实 `notepad.exe`、用默认程序打开临时文档。多数动作针对专用 HUD 夹具窗口、`close` 关闭的是被 adopt 的窗口而非任意前台，但确实启动/关闭真实程序。建议：全程隔离夹具、`close` 前校验 hwnd 属于本测试、默认可关闭真实输入项。
-- **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS。**已加**：含 `outward` 步骤的 desktop/screen 回放必须 `confirm:true`（见上表）。**仍缺**：回放前校验目标窗口 exe/title/尺寸（需要给 `DesktopProcedure` 加指纹字段并改保存流程），以及 `script` 步骤限能力/签名。建议后续补窗口指纹。
+- **M5 过程回放**（`src/procedures/run.ts`）：`script` 步骤可执行任意 JS。**已加**：含 `outward` 步骤的 desktop/screen 回放必须 `confirm:true`；`DesktopProcedure` 新增可选 `window{exe,title}` 指纹，保存时按首步 `open` 匹配保守采集，回放 `open` 后校验、程序不符就拒绝（见 2026-12-14 升级）。**仍缺**：窗口尺寸指纹、`script` 步骤限能力/签名。
 - **M6 浏览器 CDP 本地调试端口**（`src/browser/edge.ts`）：**已修竞态**——`runningPort` 不再无条件删除 `/json/version` 暂未应答的端口文件，只删除超过 30 秒的陈旧文件，避免把“刚启动、只是还没应答”的浏览器当死掉（`tests/computerEdge.test.ts`）。**仍存**：`--remote-debugging-port=0` 绑 `127.0.0.1` 无鉴权，本机同用户进程可读 `DevToolsActivePort` 控制该 profile（CDP 本身无鉴权，属本地威胁模型）；建议收紧 profile 目录 ACL 并在文档注明。
 - **M7 重复审计（已排除）**：`src/computer.ts` 的 `auditedTool` 开头 `if (name === 'desktop') return;`，桌面动作只由 `turns` 记一次；原先的“疑似重复”不成立。
 - **L2 `PostMessage` 返回值被忽略**（`src/desktop/win32.ps1` `Click`/`Type`）：对管理员/现代应用可能静默失败；已由截图 diff 提示（`src/desktop/desktop.ts` `shot()`“画面和上一步一模一样→可能没生效”）缓解，属启发式。
@@ -80,3 +80,18 @@
 - `git diff --check`：无空白错误。
 
 > 本文件是审查与例外记录，不是声称“所有问题已消除”。第二、三节列出的项在后续迭代中仍需按建议处理。
+
+---
+
+## 六、对照官方 dsh-windows-mcp 的能力升级（2026-12-14）
+
+对照官方插件（bridge → CursorTouch/Windows-MCP），按性价比补齐：
+
+- **常用原语（已做）**：`desktop` 新增 `displays`（显示器几何）、`registry`（只读：hive/path/name）、`prockill`（pid 或 name，拒绝 csrss/winlogon/lsass 等关键进程）、`notify`（托盘气泡，短命子进程不阻塞；标题/正文走环境变量，不进命令行）、`waitfor`（等标题含 text 的窗口出现）。均 PowerShell 层实现，未动 C#；单测见 `tests/desktop.test.ts`。
+  - **坑（重要）**：Windows PowerShell 5.1 按系统 ANSI 代码页读取无 BOM 的 `.ps1`，PS 层直接写 UTF-8 中文会变乱码甚至破坏解析（全角括号尤甚）。因此 `win32.ps1` 必须**纯 ASCII**，面向模型的中文一律放在 TypeScript 或 C# 的 `\uXXXX`。
+- **输入覆盖面（部分）**：DESKTOP_NOTE 明确"截图是缩放的、坐标用截图 0..宽-1、窗口变了要重新 shot"；只认真实输入的程序仍走"请用户切前台（一次 UAC）"的既有路径。未做自动切前台（需用户授权，不做隐式提权）。
+- **UIA 快照（已做）**：`uia list` 上限 300→500，向成熟 Snapshot 靠。
+- **工程化（部分）**：`EVOCU_IMAGE_EDGE`（256–2048，默认 1024）可调截屏长边以省 token；新增 GitHub Actions 门禁（typecheck+build 硬门，test 建议性）。**lazy tool schema 未做**：它改变"一次列出全部工具"的既有契约（`tests/mcp.test.ts` 依赖全量列表），需评估，暂缓。
+- **护城河（已做）**：procedures 增加窗口指纹（见 M5），叠加审计与 `confirm` 门。
+
+对应提交：`feat(desktop): displays/registry/prockill/notify/waitfor`、`feat(desktop): configurable shot edge, uia list cap 500, CI gate`、`feat(procedures): replay guards on the saved window; clearer pixel note`。
