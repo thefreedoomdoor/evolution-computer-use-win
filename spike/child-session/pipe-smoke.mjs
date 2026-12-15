@@ -55,6 +55,8 @@ const key = crypto.randomBytes(24).toString('hex');
 
 function spawnHelper() {
   if (launcher) {
+    // launch-in-session.ps1 runs as Administrator: it creates a one-shot SYSTEM task that starts
+    // `helper -Pipe <pipe> -Key <key>` inside the child session. No-space paths avoid schtasks /TR quirks.
     const scriptArgs = `-Pipe ${pipeName} -Key ${key}`;
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.resolve(launcher),
       '-SessionId', String(sessionId), '-ScriptPath', helper, '-ScriptArgs', scriptArgs];

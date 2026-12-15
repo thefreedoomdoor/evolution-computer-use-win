@@ -125,6 +125,32 @@
    断开 RDP；测不连预览时是否仍能渲染/截图（DWM/渲染节流）。
 4. 以上通过后，再定义 `session` 放置、策略/UX/凭据流程，并另开实现分支。
 
+## 8.5 本机实测结果（2026-12-15，真机非 VM）
+
+在目标机上实际跑通了前半程（**改了系统状态，均可回滚**）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `WTSEnableChildSessions(TRUE)` + 重启 | ✅ `Child sessions enabled: True` |
+| RDP 被禁（`fDenyTSConnections=1`）→ 改 0 + 放行 3389 | ✅ 侦听器启动、连接到达 |
+| 微软账户“仅 Hello/无密码”（`DevicePasswordLessBuildVersion=2`）→ 改 0，用**密码**登录 | ✅ `LastLoggedOnProvider=PasswordProvider` |
+| 回环 RDP 子会话 | ✅ **用当前登录令牌（无需输入密码）即可连上**，`childSessionId=4`、会话 Active；显式 `MicrosoftAccount\邮箱`+密码反而走失败路径（本机是微软账户+Hello 环境） |
+| 把进程投进子会话 | ✅ `CreateProcessAsUser` + 复制会话内令牌，`OK pid=... via=dup`，落点 `WinSta0\Default`、`sessionId=4` |
+| 子会话桌面是否可用 | ✅ 投进去的进程报告 `visibleWindows=16`；真 `win32.ps1` 以 stdin 方式在会话 4 跑 `windows`，**正确枚举**：`Child Session Spike`（测试窗口）、QQ、微信、Everything，`foreground` 正确 |
+| DWM cloaked / DPI 影响 | ✅ 测试窗口 `cloaked=False`；`SetProcessDpiAwarenessContext` 前后枚举数不变（6→6），不影响 |
+| 跨会话命名管道（`-Pipe`） | ⚠️ **未通**：helper 经 `launch.ps1` 投进会话 4 后，主会话里 node 起的 `\\.\pipe\...` 收不到 hello（跨会话/跨令牌的命名管道访问受限）。`driver.ts` 的 `startElevated` 管道协议需要**放宽 pipe ACL 或改用共享内存/回连**才能跨会话。 |
+
+**结论（实测）**：隔离桌面本身完全可用——子会话能建、能投进程、能读窗口、DPI/DWM 正常。**唯一未打通的是“主进程 ↔ 会话内 helper 的 IPC”**（跨会话命名管道被拒）。这条打通后，`shot/click/type` 只落在子会话、主会话指针不动，即可验证完整链路。
+
+**修复 IPC 的候选**（下一轮 spike）：
+1. 创建命名管道时显式放宽 DACL（允许 `SESSION`/`ANONYMOUS`/目标用户），或让 helper 作为**客户端**回连主进程监听的高权限 pipe；
+2. 改用 **共享内存帧缓冲 + 本地 socket**（ok-manager 的 `ChildSessionFrameBuffer` 做法），避开跨会话管道限制；
+3. 或用 `WTSQueryUserToken(主会话)` 让主进程以同一令牌访问，绕开会话 ACL 差异。
+
+> 以上为真机实测，已启用子会话 / 改了 `fDenyTSConnections` 与 `DevicePasswordLessBuildVersion`（都可回滚：
+> `enable-child-session.ps1 -Disable`；把两个 DWORD 改回原值）。`spike/child-session/` 工具包与 `scripts/probe-child-session.ps1`
+> 均已在本机实际运行。
+
 ## 9. 参考实现映射（ok-manager → 本项目）
 
 | ok-manager | 作用 | 本项目对应 |

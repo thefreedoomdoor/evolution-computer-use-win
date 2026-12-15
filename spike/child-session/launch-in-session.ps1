@@ -157,57 +157,37 @@ if (-not $ResultFile) {
   $ResultFile = Join-Path $env:TEMP ('ecu-session-launch-' + [guid]::NewGuid().ToString('N') + '.txt')
 }
 $taskName = 'ECU-ChildSession-Spike-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-$xmlPath = Join-Path $env:TEMP ($taskName + '.xml')
 
-$argParts = @(
-  '-AsSystem',
-  '-SessionId', [string]$SessionId,
-  '-ScriptPath', ('"' + $ScriptPath + '"'),
-  '-ResultFile', ('"' + $ResultFile + '"')
-)
-if ($ScriptArgs) { $argParts += @('-ScriptArgs', ('"' + ($ScriptArgs -replace '"', '\"') + '"')) }
-$taskArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" ' + ($argParts -join ' ')
-$escaped = [System.Security.SecurityElement]::Escape($taskArgs)
-
-$template = @'
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>ECU child-session spike one-shot launcher (delete after use)</Description></RegistrationInfo>
-  <Triggers />
-  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
-  </Settings>
-  <Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>{0}</Arguments></Exec></Actions>
-</Task>
-'@
-$xml = $template -f $escaped
-[System.IO.File]::WriteAllText($xmlPath, $xml, [System.Text.Encoding]::Unicode)
+# Everything on the /TR line must be a no-space path: quoting inside /TR is what breaks. So stage this
+# script and the target under C:\ecuspy (no spaces), and pass only unquoted values.
+$stage = 'C:\ecuspy'
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+$stagedSelf = Join-Path $stage 'launch.ps1'
+Copy-Item -LiteralPath $PSCommandPath -Destination $stagedSelf -Force
+$stagedTarget = Join-Path $stage (Split-Path -Leaf $ScriptPath)
+if ($ScriptPath -ne $stagedTarget) { Copy-Item -LiteralPath $ScriptPath -Destination $stagedTarget -Force }
+$stagedResult = Join-Path $stage ('res-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+Remove-Item -LiteralPath $stagedResult -Force -ErrorAction SilentlyContinue
+$scriptArgsForCmd = if ($ScriptArgs) { ' -ScriptArgs ' + $ScriptArgs } else { '' }
+$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + $stagedSelf + ' -AsSystem -SessionId ' + $SessionId + ' -ScriptPath ' + $stagedTarget + ' -ResultFile ' + $stagedResult + $scriptArgsForCmd
 
 try {
-  & schtasks.exe /Create /TN $taskName /XML $xmlPath /F 2>&1 | Out-Null
+  # /RU SYSTEM (/SC ONCE) creates the SYSTEM principal reliably; the XML LogonType=ServiceAccount form is
+  # rejected on some builds ("task XML contains a value which is incorrectly formatted or out of range").
+  & schtasks.exe /Create /TN $taskName /TR $tr /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Error ("schtasks /Create failed (" + $LASTEXITCODE + ")"); exit 1 }
   & schtasks.exe /Run /TN $taskName 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Error ("schtasks /Run failed (" + $LASTEXITCODE + ")"); exit 1 }
   $deadline = (Get-Date).AddSeconds($WaitSeconds)
-  while (-not (Test-Path -LiteralPath $ResultFile) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
-  if (-not (Test-Path -LiteralPath $ResultFile)) {
+  while (-not (Test-Path -LiteralPath $stagedResult) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+  if (-not (Test-Path -LiteralPath $stagedResult)) {
     Write-Error ("timed out after " + $WaitSeconds + "s waiting for the SYSTEM launcher result")
     exit 1
   }
-  $result = Get-Content -LiteralPath $ResultFile -Raw -Encoding UTF8
+  $result = Get-Content -LiteralPath $stagedResult -Raw -Encoding UTF8
   Write-Output $result
   if ($result -and $result.StartsWith('OK')) { exit 0 } else { exit 1 }
 } finally {
   & schtasks.exe /Delete /TN $taskName /F 2>&1 | Out-Null
-  Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue
-  if (Test-Path -LiteralPath $ResultFile) { Remove-Item -LiteralPath $ResultFile -Force -ErrorAction SilentlyContinue }
+  Remove-Item -LiteralPath $stagedResult -Force -ErrorAction SilentlyContinue
 }
