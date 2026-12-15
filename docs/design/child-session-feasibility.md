@@ -132,7 +132,7 @@
 | `SessionCursor.cs` / `ChildSessionTaskbar.cs` | 会话内光标/任务栏 | 可选；本项目暂不需要 |
 | `docs/child-session.md` / `queue.md` | 运行位置/超时/凭据 | `policies.ts`、`tools.ts`、`desktop_mode` 的放置与提示 |
 
-## 9. 本机只读探测结果（2026-12-15，未改任何设置）
+## 10. 本机只读探测结果（2026-12-15，未改任何设置）
 
 在本机运行 `scripts/probe-child-session.ps1`（只读）得到：
 
@@ -147,7 +147,7 @@
 结论：**OS 层具备条件**；真正的准备项是账户密码、启动 TermService、管理员/SYSTEM 令牌路径，以及显式启用子会话
 （会改系统状态并通常需要重启）。本轮没有执行以上任何一步。
 
-## 10. 明确不在本轮范围
+## 11. 明确不在本轮范围
 
 - 不新增 `session` 模式、不改 `mode.ts`/`driver.ts`/`screen.ts`/`turns.ts`/`computer.ts` 等生产代码。
 - 不调用 `WTSEnableChildSessions`、不连接 RDP、不创建计划任务、不复制令牌、不发送任何输入。
