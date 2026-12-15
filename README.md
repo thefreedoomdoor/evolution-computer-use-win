@@ -12,7 +12,7 @@
 - 网页操作，以及在 Windows 上的后台桌面操作。
 - `init` 生成的软件位置表：每个程序装在哪，加密保存，每次启动刷新，说「打开微信」不再需要你给路径。
 - 学会的操作是普通 JSON 文件：有版本、可修补、多个 Agent 之间可共享。
-- 一次安装 DSH 插件，同时装上 MCP 服务与设置界面，一个 Node 进程、零运行时依赖。
+- 一次安装 DSH 插件，同时装上 MCP 服务与设置界面；MCP 经官方连接器管理器（`@deepseek-ai/dsh-mcp-manager/server`）注册，会出现在 DSH「连接器 → 自定义 MCP 服务器」。一个 Node 进程、零第三方运行时依赖。
 
 ## 目录
 
@@ -31,6 +31,7 @@
 - [安全与风险](#安全与风险)
 - [多个 Agent](#多个-agent)
 - [开发](#开发)
+- [更新记录](#更新记录)
 - [设计说明](#设计说明)
 - [许可与致谢](#许可与致谢)
 
@@ -39,14 +40,16 @@
 | 能力 | 说明 |
 | --- | --- |
 | **学一次，之后重放** | 一次成功的操作流程被存成操作文件；下次直接执行，修补时更新同一个文件。 |
-| **网页操作** | 9 个 `page_*` 工具驱动独立配置下的 Edge 或 Chrome，Agent 用自己的登录态，不碰你的浏览器。 |
+| **网页操作** | 11 个 `page_*` 工具驱动独立配置下的 Edge 或 Chrome，Agent 用自己的登录态，不碰你的浏览器。 |
 | **后台桌面操作** | Agent 只看一个窗口的截图，输入直接投给那个窗口。你的鼠标、焦点、剪贴板都不受影响；被其它窗口遮住的窗口照样能读、能点。 |
 | **工作时看得见** | Agent 在这台电脑上操作期间，屏幕顶部有一条横幅写着「DSH正在操作{app}」并带「停下」按钮。文字、大小、位置、颜色、字体、排版都可以改。 |
 | **每个动作都有理由** | 思考浮窗左边还有一块审计浮窗，逐条列出点击、滚动、双击、右键、键盘组合、开关程序与截图，后面跟着 Agent 给这一步的理由；同样的记录还会按天写进审计文件。 |
 | **按应用的前后台策略** | 可以只让某个程序走前台，其余仍留在后台。窗口选择器帮你填好规则，后台规则还能让这个程序不再需要整屏截图。 |
 | **知道你程序在哪** | `init` 扫开始菜单、App Paths、卸载表与 Program Files，结果加密存进 `apps-index.enc`，每次 DSH 启动刷新。`打开微信` 不再需要你提供路径。 |
 | **第一次启动就自测** | 第一次启动会先用浏览器工具跑一个本地页面，再在一块科幻 HUD 上做 13 项动作诊断：左键、双击、右键、滚动、拖动、无点击移动、流式与非流式输入、键盘快捷键、打开/关闭应用、打开/关闭文档。随后写下 `init-report.json` 和一份带逐项矩阵与截图的 `.md`。随时可以 `evolution-computer-use-win init` 重跑。 |
-| **一次安装，两半都有** | 装 DSH 插件时同时注册 stdio MCP 服务与设置界面，不需要再装配套插件。 |
+| **一次安装，两半都有** | 装 DSH 插件时同时注册 stdio MCP 服务与设置界面，不需要再装配套插件；MCP 经 `@deepseek-ai/dsh-mcp-manager/server` 声明，因此会出现在 DSH「连接器 → 自定义 MCP 服务器」。 |
+| **常用桌面原语齐全** | 除截图/点击/输入外，后台 `desktop` 还提供：`uia`（读控件、invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait）、`inspect` / `inspect_window`、`clipboard` / `paste`、`displays`（显示器几何）、`registry`（只读注册表）、`prockill`（结束进程，拒绝系统关键进程）、`notify`（系统通知）、`waitfor`（等窗口出现），以及 `batch` 一次调用多步。 |
+| **省 token 的可调项** | 截屏长边可用 `EVOCU_IMAGE_EDGE`（256–2048，默认 1024）调整；`uia list` 最多列 500 个控件；`--lazy-tools` / `EVOCU_LAZY_TOOLS=1` 让工具清单先只出 `computer_use` 与 `desktop_mode`，调用后再展开全部（DSH 插件默认开启）。 |
 | **会自愈的修补** | 重放失败时退回最近两个保存过的版本；结果会做检查，失效的选择器会当场报错，而不是显示「已完成」。 |
 | **可审计** | 每个操作都是可读的文件，每次改动都留下旧版本，每个桌面动作都经过一条可见、可停的通道。 |
 
@@ -70,7 +73,7 @@
 npm install evolution-computer-use-win
 ```
 
-然后把 `node_modules/evolution-computer-use-win` 作为 DSH 插件包装上：打开 **设置 → 插件 → 从文件夹安装**，选择这个目录。在 Agent 会话里，也可以用 `plugin_manager` 的 `action: "install_bundle"` 并传绝对路径。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。
+然后把 `node_modules/evolution-computer-use-win` 作为 DSH 插件包装上：打开 **设置 → 插件 → 从文件夹安装**，选择这个目录。在 Agent 会话里，也可以用 `plugin_manager` 的 `action: "install_bundle"` 并传绝对路径。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
 
 如果想改源码，先编译一份 checkout，再选择 checkout 目录：
 
@@ -128,12 +131,13 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `--no-inbox` | 关 | 不监视任务栏与通知。 |
 | `--no-messages` | 关 | 不写 `messages.jsonl`。 |
 | `--no-overlay` | 关 | 完全不启动浮窗助手。 |
+| `--lazy-tools` | 关 | 工具分两批：先只列 `computer_use` 与 `desktop_mode`，调用 `computer_use` 后发送 `tools/list_changed` 展开全部（省每轮 schema token）。也可用 `EVOCU_LAZY_TOOLS=1`。 |
 | `--skip-selftest` | 关 | `init` 时只扫描，不跑自测。 |
 | `--network` | 关 | `init` 自测允许访问外网；默认只用本地页面。 |
 | `--json` | 关 | `init` 以 JSON 打印结果。 |
 | `-h`、`--help` | | 打印用法。 |
 
-`EVOLUTION_CU_NO_AUTO_INIT=1` 会跳过服务启动时的自动扫描与自测；宿主想自己管理 `init` 时用。
+`EVOLUTION_CU_NO_AUTO_INIT=1` 会跳过服务启动时的自动扫描与自测；宿主想自己管理 `init` 时用。`EVOCU_IMAGE_EDGE`（256–2048）调全窗截图长边；`EVOCU_LAZY_TOOLS=1` 等同 `--lazy-tools`。
 
 首次运行后的数据目录：
 
@@ -144,7 +148,7 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 │  ├─ bilibili/看未读.json
 │  ├─ bilibili/看未读.v2.json   保留的上一版
 │  └─ bilibili/目录.md          该分类的说明，≤ 1000 字符
-├─ messages.jsonl            抽取出的消息，一行一条
+├─ messages.jsonl            抽取出的消息，一行一条；逐行加密（AES-256-GCM），超过 16 MB 轮转到 messages.jsonl.1
 ├─ apps-index.enc            加密的软件位置表
 ├─ init-report.json          最近一次完整 init 报告（另有 init-report.md）
 ├─ startup-report.json       最近一次启动扫描与自测结果
@@ -174,17 +178,21 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | | `page_wait` | 等某段文字或某个元素出现。 |
 | | `page_shot` | 截取页面。 |
 | | `page_eval` | 在页面里跑一小段脚本并返回 JSON。 |
-| 桌面 | `desktop` | 操作用户的电脑：`open`、`shot`、`click`、`drag`、`type`、`press`、`scroll`、`zoom`、`record` / `stop` / `review`。仅在桌面控制开启时可用。可选的 `reason` 会作为这次调用的理由显示在审计浮窗与审计记录里。 |
+| | `page_tabs` | 列出浏览器里开着的标签页（按窗口分组，标出当前操作的那个）。 |
+| | `page_switch` | 切换当前操作的标签页；`index` 是 `page_tabs` 列出的序号（从 1 开始）。 |
+| 桌面 | `desktop` | 操作用户的电脑：`open`（app/url/path/file）、`shot`、`click`、`drag`、`move`、`type`、`press`、`scroll`、`zoom`、`uia`（list/invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait）、`inspect`、`clipboard`、`paste`、`close`、`offscreen` / `onscreen`、`finish`、`record` / `stop` / `review`；后台模式另有 `displays`、`registry`（只读）、`prockill`、`notify`、`waitfor`。仅在桌面控制开启时可用。可选的 `reason` 会作为这次调用的理由显示在审计浮窗与审计记录里。 |
 | | `desktop_mode` | 运行时在 `off`、`background`、`foreground` 之间切换。始终存在，因此可以用它打开桌面控制；切前台需要 `confirm: true`。 |
+| | `inspect_window` | 只读判断一个窗口该用哪条路：无障碍文字（uia）/ 截图 / 网页 CDP；不点不动、不抢焦点。 |
+| | `batch` | 一次调用按顺序做多步桌面输入动作（最多 25 步：click/drag/move/type/press/scroll/uia/paste/wait），只最后一步附截图。 |
 | 操作 | `computer_use` | 说明这次要用哪个程序或网站，返回该分类的说明、操作名和目录；不带参数时列出可用模块、分类和故障。 |
-| | `procedure_run` | 重放学会的操作；`path` 为 `分类/操作`。 |
+| | `procedure_run` | 重放学会的操作；`path` 为 `分类/操作`。后台/前台的桌面操作若含 `outward` 步骤，需要显式带 `confirm: true` 才会回放。 |
 | | `procedure_save` | 把跑通的步骤存成操作；不带 `json` 时返回完整格式说明。 |
 | | `procedure_note` | 写某个分类的说明：对应哪个程序或网站、网址与别称、注意事项。 |
 | | `procedure_routines` | 把每个 `onAlarm` 网页操作各跑一次，各用单独的标签页。 |
 | 初始化 | `init` | 扫描软件位置进加密表，并跑电脑操作自测，返回报告。第一次启动时自动运行。 |
 | 信箱 | `inbox_read` | 报告有什么在等着：任务栏闪烁与系统通知。仅在信箱开启时可用。 |
 
-工具清单在服务启动后固定，只有一个例外：切换桌面模式会让 `desktop` 工具出现或消失，此时服务发 `notifications/tools/list_changed`。`inbox_read` 是否存在由启动时的 `--no-inbox` 决定。学会新操作不会改变清单，因此存操作不会让宿主的 prompt cache 失效。
+工具清单默认在服务启动后固定：切换桌面模式会让 `desktop` 工具出现或消失，此时服务发 `notifications/tools/list_changed`；`inbox_read` 是否存在由启动时的 `--no-inbox` 决定；学会新操作不会改变清单，因此存操作不会让宿主的 prompt cache 失效。开启懒加载（`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`，DSH 插件默认）时，`tools/list` 先只返回 `computer_use` 与 `desktop_mode`，调用 `computer_use`（或任何非引导工具）后发送 `list_changed` 展开为全量。
 
 ## 操作
 
@@ -266,6 +274,8 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 
 前台模式在整个会话里接管真实鼠标键盘，并把它操作的程序带到最前，回合结束后那个窗口仍在最前；只适合不接受其它方式的程序。
 
+**常用桌面原语（后台 `desktop`）。** `displays` 列出各显示器几何与可用区；`registry` 只读读取注册表（`hive` 取 HKCU/HKLM/HKCR/HKU，`path` 子键、`name` 值名，不给 `name` 时列出值与子键）；`prockill` 按 `pid` 或 `name` 结束进程（`csrss`、`winlogon`、`lsass`、`services` 等系统关键进程会被拒绝）；`notify` 在系统托盘弹一条通知（正文 `text`、可选标题 `title`，由短命子进程显示，不阻塞助手）；`waitfor` 等到标题包含 `text` 的窗口出现（`seconds`，默认 10、最多 60）。`uia` 默认只回文字不附图（给 `shot: true` 才附图），`uia list` 默认 120 个控件、最多 500 个，`uia op=wait` 可等控件出现或消失（`value="gone"`）。这些动作都走同一条停止/审计通道。
+
 **停止。** 在半秒内连按两下 Esc，或点 Agent 工作时屏幕上横幅里的「停下」按钮。之后数据目录里会留下 `desktop-stopped` 文件，所有桌面操作都被拒绝，直到执行 `evolution-computer-use-win resume` 才恢复。运行中的调用被叫停后，会在下一步生效。
 
 ### 按应用策略
@@ -283,6 +293,8 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 设置页会用缩略图列出可见窗口，像 OBS 的窗口捕捉那样：点一个窗口，规则里就填好它的 `exe:` 名（文档窗口则用 `title:`）。
 
 已保存的操作按它记录时的 `where` 重放（`"desktop"` 是后台、`"screen"` 是前台），按应用策略不会改变操作的重放方式。
+
+**回放保护。** `where` 为 `desktop`/`screen` 的操作若包含 `outward` 步骤，`procedure_run` 必须带 `confirm: true` 才会回放，否则拒绝并列出会外发/点击的步骤；保存这类操作时若首步 `open` 与当前绑定的程序一致，会记录 `window: {exe, title}`，回放 `open` 之后若前台程序不符会拒绝继续（避免窗口变了点到别处）。`app-policies.json` 还支持可选 `perception`（`uia`、`screen` 或 `browser`），`inspect_window` 会把它作为读这个程序的建议。
 
 ## 浮窗与外观
 
@@ -310,7 +322,7 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 
 ### 审计记录
 
-每个桌面动作还会往 `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl` 追加一行 JSON：`at`、`session`、`turn`、`tool`、`action`、`app`、`exe`、`title`、坐标、各类标志、按键与修饰键、文本、方向、秒数、`ok` 与结果、理由，以及截图的相对路径。理由优先用工具调用或操作步骤里的 `reason`；没给就用 `activity.json` 里 Agent 最后一段思考，截到 500 字。
+每个桌面动作还会往 `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl` 追加一行 JSON：`at`、`session`、`turn`、`tool`、`action`、`app`、`exe`、`title`、坐标、各类标志、按键与修饰键、文本、方向、秒数、`ok` 与结果、理由，以及截图的相对路径。**键入的文本不会明文落盘**：`text` 只写 `‹已隐去 N 字›`；`page_read`、`page_eval`、`inbox_read` 以及 desktop `clipboard` 的 `result` 也只写 `‹内容已隐去 N 字，不入审计›`。理由优先用工具调用或操作步骤里的 `reason`；没给就用 `activity.json` 里 Agent 最后一段思考，截到 500 字。
 
 保留策略默认 7 天、截图最多 500 MB、最多 5,000 条；截图可以关掉。服务器停着的时候，整个目录随时可以删。
 
@@ -329,7 +341,7 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 
 ## 消息记录
 
-操作里声明了 `messages` 映射时，抽取到的每一行会变成 `messages.jsonl` 里的一条记录。映射写明每个位置取哪一行的字段或模板：`accountId`、`conversationId`、`messageId`、`content` 必须有，`speakerId` 在 `outgoing` 为真时不需要，`speakerName`、`conversationName`、`occurredAt` 可选；`channel` 与 `conversationType`（`private` 或 `group`）直接写在映射上。缺身份字段、或值不是单行纯文本的行会被跳过并计数；`content` 会截断，`occurredAt` 解析不了时记为当前时间。记录按渠道、会话与平台消息编号去重，包括文件里已有的编号；写入失败不影响操作本身；定时运行不记录。`--no-messages` 关闭该记录。
+操作里声明了 `messages` 映射时，抽取到的每一行会变成 `messages.jsonl` 里的一条记录。映射写明每个位置取哪一行的字段或模板：`accountId`、`conversationId`、`messageId`、`content` 必须有，`speakerId` 在 `outgoing` 为真时不需要，`speakerName`、`conversationName`、`occurredAt` 可选；`channel` 与 `conversationType`（`private` 或 `group`）直接写在映射上。缺身份字段、或值不是单行纯文本的行会被跳过并计数；`content` 会截断，`occurredAt` 解析不了时记为当前时间。记录按渠道、会话与平台消息编号去重，包括文件里已有的编号；写入失败不影响操作本身；定时运行不记录。`--no-messages` 关闭该记录。记录在文件中逐行加密（AES-256-GCM，密钥按本机身份派生；旧版本留下的明文行仍可读），文件超过 16 MB 时轮转到 `messages.jsonl.1`，去重也会看轮转副本。
 
 ## 文件
 
@@ -337,7 +349,7 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 | --- | --- |
 | `<data>/browser/` | 浏览器配置，含 Agent 的登录态。不要共享、同步或提交。 |
 | `<data>/procedures/` | 学会的操作与分类说明。 |
-| `<data>/messages.jsonl` | 抽取出的消息。 |
+| `<data>/messages.jsonl` | 抽取出的消息；逐行加密（AES-256-GCM），超过 16 MB 轮转到 `messages.jsonl.1`。 |
 | `<data>/apps-index.enc` | 加密的软件位置表（`apps-index.enc` 文件头，AES-256-GCM）。文件被删或损坏时，下次扫描会重建。 |
 | `<data>/init-report.json` / `.md` | 最近一次完整 `init` 的报告。 |
 | `<data>/startup-report.json` | 最近一次自动启动扫描与自测的结果。 |
@@ -361,7 +373,11 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 - **桌面控制看得见屏幕。** 开启期间，Agent 能读它打开的任意窗口，也能用这台电脑上已登录的账号。关掉并重启即可收回。
 - **浏览器配置就是凭据库。** 本机任何能读到 `<data>/browser/DevToolsActivePort` 的程序都能驱动已登录的浏览器。不要以同一个 Windows 用户运行不可信的程序。
 - **操作文件与代码相邻。** `script` 步骤在页面源下、以 Agent 的会话执行。跑别人分享的操作之前，先读一遍。
-- **审计记录会留下痕迹。** `audit/` 记下 Agent 动了哪个程序、点了哪里、输入了什么，默认保留 7 天。不想留截图就在设置里关掉；服务器停着的时候可以直接删掉整个目录。
+- **审计记录会留下痕迹，但不记键入内容。** `audit/` 记下 Agent 动了哪个程序、点了哪里、给了什么理由与结果；键入的文本只写 `‹已隐去 N 字›`，`page_read`/`page_eval`/`inbox_read` 与 desktop `clipboard` 的结果只写 `‹内容已隐去 N 字，不入审计›`。默认保留 7 天；不想留截图就在设置里关掉；服务器停着的时候可以直接删掉整个目录。
+- **本机设置接口拒绝跨站写请求。** 设置页的写接口会检查 `Sec-Fetch-Site`/`Origin`，跨站 POST/DELETE（例如别的网页偷偷切桌面模式、传字体、删字体）一律 403。
+- **消息记录加密保存。** `messages.jsonl` 每行用本机身份派生的 AES-256-GCM 密钥加密（旧明文行仍可读），超过 16 MB 轮转到 `messages.jsonl.1`。
+- **新原语同样有副作用。** `registry` 只读；`prockill` 会真的结束进程（系统关键进程会被拒绝）；`notify` 会弹通知；`waitfor` 只读等窗口。它们都在桌面控制的停止/审计通道内。
+- **浏览器调试端口文件只删陈旧文件。** 只有在 `DevToolsActivePort` 超过 30 秒仍未应答时才会删除它，避免误删刚启动浏览器写下的文件。
 
 ## 多个 Agent
 
@@ -379,7 +395,11 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 221 个用例（219 通过、2 跳过），覆盖 MCP 协议、操作格式与操作库、外观与策略解析、审计记录，以及用假 shell 测的桌面驱动。`npm run prepack` 会在发布前跑类型检查与构建。
+测试共 402 个用例（400 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语，以及用假 helper 测的桌面驱动。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+
+## 更新记录
+
+**0.5.0**：新增后台桌面原语 `displays` / `registry` / `prockill` / `notify` / `waitfor`；`uia list` 上限 500、`uia` 文字优先；`EVOCU_IMAGE_EDGE` 可调截屏长边；懒加载工具 schema（`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`，DSH 插件默认）；回放保护（`outward` 需 `confirm: true`、`window` 指纹校验）；隐私加固（审计键入/页面/信箱/剪贴板脱敏、`messages.jsonl` 加密与轮转）；设置接口跨站防护；浏览器端口文件只删陈旧文件；MCP 经 `@deepseek-ai/dsh-mcp-manager/server` 注册（可见于 DSH 连接器）；`peerDependencies` 覆盖预发布版本。
 
 ## 设计说明
 

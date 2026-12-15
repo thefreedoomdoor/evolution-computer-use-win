@@ -12,7 +12,7 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 - Browser control and, on Windows, background desktop control.
 - A software index built by `init`: where every program lives, stored encrypted, refreshed on every start, so "open WeChat" never needs a pasted path.
 - Learned procedures are plain JSON files: versioned, repairable, shareable between agents.
-- One DSH plugin installs both halves — the MCP server and the settings UI — on one Node process with zero runtime dependencies.
+- One DSH plugin installs both halves — the MCP server and the settings UI — on one Node process with zero third-party runtime dependencies; the MCP is declared through the official connector manager (`@deepseek-ai/dsh-mcp-manager/server`), so it appears under DSH Connectors → Custom MCP servers.
 
 ## Contents
 
@@ -31,6 +31,7 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 - [Security and risks](#security-and-risks)
 - [Multiple agents](#multiple-agents)
 - [Development](#development)
+- [Update notes](#update-notes)
 - [Design notes](#design-notes)
 - [License and credits](#license-and-credits)
 
@@ -39,14 +40,16 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 | Capability | What you get |
 | --- | --- |
 | **Learn once, replay forever** | A working session is saved as a procedure; the next run executes it directly, and a repair updates the same file in place. |
-| **Browser control** | Nine `page_*` tools drive Edge or Chrome on a dedicated profile, so the agent's logins stay its own and your browser is never touched. |
+| **Browser control** | Eleven `page_*` tools drive Edge or Chrome on a dedicated profile, so the agent's logins stay its own and your browser is never touched. |
 | **Background desktop control** | The agent sees one window's screenshots and posts input straight to that window. Your mouse pointer, focus and clipboard stay yours; a covered window can still be read and clicked. |
 | **Visible while it works** | A banner at the top of the screen says `DSH正在操作{app}` and carries a stop button for as long as the agent operates this computer. Wording, size, position, colors, fonts and spacing are yours to set. |
 | **Actions with reasons** | A second panel beside the thought panel lists every click, scroll, double or right click, key combination, program open or close and screenshot, each with the reason the agent gave. The same rows are kept in daily audit files. |
 | **Per-app foreground rules** | One program can be sent to foreground while everything else stays in background. A window picker fills the rule, and a background rule avoids whole-screen captures for that program. |
 | **Knows where your programs are** | `init` scans the Start menu, App Paths, uninstall entries and Program Files, keeps the result in an encrypted `apps-index.enc`, and refreshes it on every DSH start. `open WeChat` no longer needs a path from you. |
 | **Tested on first run** | The first start drives a local page through the browser tools, then runs a 13-action diagnostic on a sci-fi HUD: left click, double click, right click, scroll, drag, move without clicking, streaming and plain typing, a keyboard shortcut, opening and closing a program, and opening and closing a document. It writes `init-report.json` and a readable `.md` with the per-action matrix and screenshots. Run it again any time with `evolution-computer-use-win init`. |
-| **One install, both halves** | Installing the DSH bundle registers the stdio MCP server and the settings UI together; there is no separate companion plugin. |
+| **One install, both halves** | Installing the DSH bundle registers the stdio MCP server and the settings UI together; there is no separate companion plugin. The MCP is declared through `@deepseek-ai/dsh-mcp-manager/server`, so it appears under DSH Connectors → Custom MCP servers. |
+| **Everyday desktop primitives** | Besides screenshots, clicks and typing, background `desktop` offers `uia` (read controls; invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait), `inspect` / `inspect_window`, `clipboard` / `paste`, `displays` (monitor geometry), `registry` (read-only), `prockill` (end a process; system-critical ones refused), `notify` (system notification), `waitfor` (wait for a window), and `batch` (several steps in one call). |
+| **Tunable token use** | The shot long edge is configurable with `EVOCU_IMAGE_EDGE` (256–2048, default 1024); `uia list` returns up to 500 controls; `--lazy-tools` / `EVOCU_LAZY_TOOLS=1` lists only `computer_use` and `desktop_mode` first and expands the rest after loading (on by default in the DSH plugin). |
 | **Self-repair that keeps working** | Failed replays fall back to the last two saved versions, and results are checked so a broken selector fails loudly instead of reporting "done". |
 | **Auditable by design** | Every operation is a readable file, every change leaves an old version behind, and every desktop action passes through one visible, stoppable channel. |
 
@@ -70,7 +73,7 @@ Install the published package into a folder:
 npm install evolution-computer-use-win
 ```
 
-Then install `node_modules/evolution-computer-use-win` as a DSH plugin bundle: open **Settings → Plugins → Install from folder** and choose that folder. From an agent session, `plugin_manager` with `action: "install_bundle"` and the absolute folder does the same. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin.
+Then install `node_modules/evolution-computer-use-win` as a DSH plugin bundle: open **Settings → Plugins → Install from folder** and choose that folder. From an agent session, `plugin_manager` with `action: "install_bundle"` and the absolute folder does the same. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to the older `@deepseek-ai/dsh-mcp-client` bridge if the host has no manager), so it shows under Connectors → Custom MCP servers.
 
 To work from source instead, build the checkout once and choose the checkout folder:
 
@@ -128,12 +131,13 @@ evolution-computer-use-win [init|serve|resume|routines|status] [options]
 | `--no-inbox` | off | Do not watch the taskbar or notifications. |
 | `--no-messages` | off | Do not write `messages.jsonl`. |
 | `--no-overlay` | off | Do not start the overlay helper at all. |
+| `--lazy-tools` | off | Two-phase tool list: only `computer_use` and `desktop_mode` first; after `computer_use` the server sends `tools/list_changed` and lists everything (saves schema tokens). Equivalent to `EVOCU_LAZY_TOOLS=1`. |
 | `--skip-selftest` | off | With `init`, scan only. |
 | `--network` | off | With `init`, let the self-test reach the internet; the default uses local pages only. |
 | `--json` | off | With `init`, print the report as JSON. |
 | `-h`, `--help` | | Print usage. |
 
-`EVOLUTION_CU_NO_AUTO_INIT=1` skips the automatic scan and self-test on server start, for hosts that want to run `init` themselves.
+`EVOLUTION_CU_NO_AUTO_INIT=1` skips the automatic scan and self-test on server start, for hosts that want to run `init` themselves. `EVOCU_IMAGE_EDGE` (256–2048) sets the full-shot long edge; `EVOCU_LAZY_TOOLS=1` equals `--lazy-tools`.
 
 The data folder after a first run:
 
@@ -144,7 +148,7 @@ The data folder after a first run:
 │  ├─ bilibili/看未读.json
 │  ├─ bilibili/看未读.v2.json   kept previous version
 │  └─ bilibili/目录.md          notes for the category, ≤ 1000 chars
-├─ messages.jsonl            extracted messages, one record per line
+├─ messages.jsonl            extracted messages, one encrypted record per line; rotates to messages.jsonl.1 past 16 MB
 ├─ apps-index.enc            encrypted program-location index
 ├─ init-report.json          last full init report (plus init-report.md)
 ├─ startup-report.json       last startup scan/self-test result
@@ -174,17 +178,21 @@ The plugin-written paths — `desktop-mode.json`, `activity.json`, `activity-set
 | | `page_wait` | Waits for text or an element. |
 | | `page_shot` | Screenshots the page. |
 | | `page_eval` | Runs a short script in the page and returns JSON. |
-| Desktop | `desktop` | Acts on the user's computer: `open`, `shot`, `click`, `drag`, `type`, `press`, `scroll`, `zoom`, `record` / `stop` / `review`. Only while desktop control is on. An optional `reason` is what the audit panel and log show for the call. |
+| | `page_tabs` | Lists the browser's open tabs grouped by window, marking the active one. |
+| | `page_switch` | Switches the active tab; `index` is the number `page_tabs` returned (from 1). |
+| Desktop | `desktop` | Acts on the user's computer: `open` (app/url/path/file), `shot`, `click`, `drag`, `move`, `type`, `press`, `scroll`, `zoom`, `uia` (list/invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait), `inspect`, `clipboard`, `paste`, `close`, `offscreen` / `onscreen`, `finish`, `record` / `stop` / `review`; background mode also has `displays`, `registry` (read-only), `prockill`, `notify`, `waitfor`. Only while desktop control is on. An optional `reason` is what the audit panel and log show for the call. |
 | | `desktop_mode` | Switches between `off`, `background` and `foreground` at runtime. Always present, so it can turn control on; foreground needs `confirm: true`. |
+| | `inspect_window` | Read-only check of which path fits a window: accessibility text (uia), screenshots, or web CDP; never clicks, moves or steals focus. |
+| | `batch` | Runs several desktop input steps in one call (up to 25: click/drag/move/type/press/scroll/uia/paste/wait), with one screenshot at the end. |
 | Procedures | `computer_use` | Names the program or site about to be used and returns its notes, procedure names and folder. Without arguments, lists modules, categories and faults. |
-| | `procedure_run` | Runs a learned procedure; `path` is `category/name`. |
+| | `procedure_run` | Runs a learned procedure; `path` is `category/name`. A desktop/screen procedure with `outward` steps needs an explicit `confirm: true`. |
 | | `procedure_save` | Saves working steps as a procedure; without `json` it returns the full format description. |
 | | `procedure_note` | Writes a category's notes: the program or site, its addresses and aliases, caveats. |
 | | `procedure_routines` | Runs every `onAlarm` web procedure once, each in its own tab. |
 | Setup | `init` | Scans program locations into the encrypted index and runs the computer-use self-test; returns the report. Runs automatically on first start. |
 | Inbox | `inbox_read` | Reports what is waiting: taskbar flashes and notifications. Only while the inbox is on. |
 
-The tool set is fixed once the server starts, with one exception: switching the desktop mode adds or removes the `desktop` tool, and the server then sends `notifications/tools/list_changed`. Whether `inbox_read` exists is decided at startup by `--no-inbox`. Learning a procedure never changes the list, so saving one cannot invalidate the host's prompt cache.
+The tool set is fixed once the server starts by default: switching the desktop mode adds or removes the `desktop` tool, and the server then sends `notifications/tools/list_changed`; whether `inbox_read` exists is decided at startup by `--no-inbox`; learning a procedure never changes the list. With lazy loading on (`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`, the default in the DSH plugin), `tools/list` first returns only `computer_use` and `desktop_mode`, and calling `computer_use` (or any non-bootstrap tool) sends `list_changed` to expand the full list.
 
 ## Procedures
 
@@ -266,6 +274,8 @@ Background mode in detail:
 
 Foreground mode takes the real mouse and keyboard for the whole session and brings the program it works in to the front; that window stays in front afterwards. It is meant for programs that refuse anything else.
 
+**Everyday primitives (background `desktop`).** `displays` lists monitor geometry and work areas; `registry` reads the registry (read-only; `hive` is HKCU/HKLM/HKCR/HKU, `path` the subkey, `name` the value, or omit `name` to list values and subkeys); `prockill` ends processes by `pid` or `name` (system-critical ones such as `csrss`, `winlogon`, `lsass`, `services` are refused); `notify` shows a tray notification (body `text`, optional `title`, shown by a short-lived child so the helper never blocks); `waitfor` waits until a window whose title contains `text` appears (`seconds`, default 10, max 60). `uia` returns text only unless `shot: true`; `uia list` defaults to 120 controls and caps at 500; `uia op=wait` waits for a control to appear or disappear (`value="gone"`). All of these go through the same stop/audit channel.
+
 **Stopping.** Press Esc twice within half a second, or click the stop button on the banner the agent shows while it works. The `desktop-stopped` file then stays in the data folder, every desktop operation is refused, and nothing resumes until `evolution-computer-use-win resume` clears it. A stop during a running call takes effect at the next step.
 
 ### Per-app policies
@@ -283,6 +293,8 @@ The first matching rule wins; programs without a rule follow the global mode. `m
 The settings page lists visible windows with thumbnails, OBS-style: pick one and the rule is filled with its `exe:` name (or `title:` for a document window).
 
 A saved procedure replays in the mode it was recorded with (`where: "desktop"` is background, `"screen"` is foreground); per-app rules do not reroute procedure runs.
+
+**Replay guards.** A `where`-desktop/screen procedure that contains `outward` steps needs `confirm: true` on `procedure_run`; otherwise it is refused and the steps that would send or click are listed. When such a procedure is saved and its first `open` matches the currently bound program, `window: {exe, title}` is recorded; a replay verifies it right after the `open` step and refuses to continue if a different program is in front. `app-policies.json` also accepts an optional `perception` (`uia`, `screen` or `browser`), which `inspect_window` surfaces as advice for that program.
 
 ## Overlays and appearance
 
@@ -310,7 +322,7 @@ Settings: on/off; position (`left-of-thought` by default, four corners or custom
 
 ### Audit log
 
-Every desktop action appends one JSON line to `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl`: `at`, `session`, `turn`, `tool`, `action`, `app`, `exe`, `title`, coordinates, flags, key and modifiers, text, direction, seconds, `ok` and result, the reason, and the relative screenshot path. The reason is the `reason` parameter of the tool call or procedure step; without one, the last paragraph of the agent's thinking in `activity.json` is used, cut at 500 characters.
+Every desktop action appends one JSON line to `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl`: `at`, `session`, `turn`, `tool`, `action`, `app`, `exe`, `title`, coordinates, flags, key and modifiers, text, direction, seconds, `ok` and result, the reason, and the relative screenshot path. **Typed text is never stored in clear**: `text` holds only `‹已隐去 N 字›`, and `page_read`, `page_eval`, `inbox_read` and desktop `clipboard` results hold only `‹内容已隐去 N 字，不入审计›`. The reason is the `reason` parameter of the tool call or procedure step; without one, the last paragraph of the agent's thinking in `activity.json` is used, cut at 500 characters.
 
 Retention defaults: 7 days, 500 MB of screenshots, 5,000 entries. Screenshots can be switched off. The folder can be deleted at any time while the server is stopped.
 
@@ -329,7 +341,7 @@ Every two seconds the server checks for flashing taskbar buttons and notificatio
 
 ## Message log
 
-When a procedure declares a `messages` mapping, every extracted row becomes one record in `messages.jsonl`. The mapping names, for each slot, the row field or template that fills it: `accountId`, `conversationId`, `messageId` and `content` are always needed, `speakerId` except when `outgoing` is true, and `speakerName`, `conversationName` and `occurredAt` are optional; `channel` and `conversationType` (`private` or `group`) are fixed on the mapping itself. A row missing an identity field, or holding a value that is not a plain single line, is skipped and counted; `content` is truncated, and an `occurredAt` that does not parse becomes the current time. Records are de-duplicated by channel, conversation and platform message id, including ids already in the file; a failed write never fails the procedure, and routine runs are not logged. `--no-messages` turns the log off.
+When a procedure declares a `messages` mapping, every extracted row becomes one record in `messages.jsonl`. The mapping names, for each slot, the row field or template that fills it: `accountId`, `conversationId`, `messageId` and `content` are always needed, `speakerId` except when `outgoing` is true, and `speakerName`, `conversationName` and `occurredAt` are optional; `channel` and `conversationType` (`private` or `group`) are fixed on the mapping itself. A row missing an identity field, or holding a value that is not a plain single line, is skipped and counted; `content` is truncated, and an `occurredAt` that does not parse becomes the current time. Records are de-duplicated by channel, conversation and platform message id, including ids already in the file; a failed write never fails the procedure, and routine runs are not logged. `--no-messages` turns the log off. Records are encrypted line by line with AES-256-GCM (key derived from this machine's identity; older plaintext lines still decode), and the file rotates to `messages.jsonl.1` past 16 MB; de-duplication also looks at the rotated copy.
 
 ## Files
 
@@ -337,7 +349,7 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 | --- | --- |
 | `<data>/browser/` | Browser profile, including the agent's logins. Never share, sync or commit it. |
 | `<data>/procedures/` | Learned procedures and category notes. |
-| `<data>/messages.jsonl` | Extracted messages. |
+| `<data>/messages.jsonl` | Extracted messages, encrypted line by line (AES-256-GCM); rotates to `messages.jsonl.1` past 16 MB. |
 | `<data>/apps-index.enc` | Encrypted program-location index (`apps-index.enc` header, AES-256-GCM). Deleted or corrupt files are rebuilt on the next scan. |
 | `<data>/init-report.json` / `.md` | The last full `init` report. |
 | `<data>/startup-report.json` | The last automatic startup scan and self-test result. |
@@ -359,7 +371,11 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 - **Platform rules still apply.** Automation can trip risk controls or violate a site's terms. Use a dedicated account where that matters, and do not assume a learned procedure cannot be detected.
 - **An account's permissions are the procedure's permissions.** A procedure can send messages or comments if the account can. Put those limits in the agent's instructions, and mark sending steps `outward`.
 - **Desktop control sees what is on screen.** While it is on, the agent can read any window it opens and use accounts already signed in on this PC. Turning it off and restarting withdraws that.
-- **The audit log records what the agent did and typed.** `~/.evolution-computer-use/audit/` keeps JSONL entries and screenshots for up to 7 days by default. Screenshots can be turned off in the settings, and the whole folder can be deleted while the server is stopped.
+- **The audit log leaves a trace, but not what was typed.** `audit/` records which program the agent touched, where it clicked, and the reason and result; typed text is stored only as `‹已隐去 N 字›`, and page/inbox/clipboard results as `‹内容已隐去 N 字，不入审计›`. Entries default to 7 days; screenshots can be turned off in the settings, and the whole folder can be deleted while the server is stopped.
+- **The local settings API refuses cross-site writes.** Its write routes check `Sec-Fetch-Site`/`Origin`; cross-site POST/DELETE (for example another page silently switching desktop mode, uploading or deleting fonts) gets a 403.
+- **The message log is encrypted at rest.** Each line of `messages.jsonl` is encrypted with AES-256-GCM from a machine-derived key (older plaintext lines still decode) and rotates to `messages.jsonl.1` past 16 MB.
+- **The new primitives have real effects.** `registry` is read-only; `prockill` really ends processes (system-critical ones are refused); `notify` shows a notification; `waitfor` only watches windows. All run inside the desktop stop/audit channel.
+- **The browser debug-port file is only removed once stale.** `DevToolsActivePort` is deleted only when it has gone unanswered for more than 30 seconds, so a freshly started browser's file is not mistaken for a dead one.
 - **The browser profile is a credential store.** Any local program that can read `<data>/browser/DevToolsActivePort` can drive the signed-in browser. Do not run untrusted programs as the same Windows user.
 - **A procedure is code-adjacent.** `script` steps run in the page's origin with the agent's session. Read a shared procedure before running it.
 
@@ -379,7 +395,11 @@ npm test             # node --test
 npm run build        # emit lib/
 ```
 
-The test suite has 221 cases (219 pass, 2 skipped) and covers the MCP protocol, the procedure format and library, appearance and policy parsing, the audit log, and the desktop driver against a fake shell. `npm run prepack` runs typecheck and build before publishing.
+The test suite has 402 cases (400 pass, 2 skipped) and covers the MCP protocol and lazy tools, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, and the desktop driver against a fake helper. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
+
+## Update notes
+
+**0.5.0**: new background desktop primitives `displays` / `registry` / `prockill` / `notify` / `waitfor`; `uia list` cap 500 and text-first `uia`; `EVOCU_IMAGE_EDGE` to tune the shot long edge; lazy tool schema (`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`, on by default in the DSH plugin); replay guards (`outward` needs `confirm: true`, `window` fingerprint check); privacy hardening (audit redaction for typed/page/inbox/clipboard content, encrypted and rotated `messages.jsonl`); cross-site guard on the settings API; stale-only removal of the browser port file; MCP registered via `@deepseek-ai/dsh-mcp-manager/server` (visible in DSH Connectors); `peerDependencies` cover prerelease versions.
 
 ## Design notes
 
