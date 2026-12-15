@@ -16,6 +16,7 @@ public static class WtsProbe {
   [DllImport("kernel32")] public static extern uint GetCurrentProcessId();
   [DllImport("kernel32")] public static extern bool ProcessIdToSessionId(uint pid, out uint sid);
   [DllImport("wtsapi32", SetLastError=true)] public static extern bool WTSGetChildSessionId(out uint id);
+  [DllImport("wtsapi32", SetLastError=true)] public static extern bool WTSIsChildSessionsEnabled(out bool enabled);
 }
 '@
 
@@ -28,6 +29,7 @@ $wts = [WtsProbe]::LoadLibrary('wtsapi32.dll')
 $hasChildApi = HasExport $wts 'WTSGetChildSessionId'
 $hasEnableApi = HasExport $wts 'WTSEnableChildSessions'
 $hasQueryTokenApi = HasExport $wts 'WTSQueryUserToken'
+$hasIsEnabledApi = HasExport $wts 'WTSIsChildSessionsEnabled'
 
 $os = [Environment]::OSVersion.Version
 $is64 = [Environment]::Is64BitOperatingSystem
@@ -67,6 +69,14 @@ if ($hasChildApi) {
   } catch { $childSessionId = 'error' }
 }
 
+$childEnabled = $null
+if ($hasIsEnabledApi) {
+  try {
+    $enabled = $false
+    if ([WtsProbe]::WTSIsChildSessionsEnabled([ref]$enabled)) { $childEnabled = $enabled }
+  } catch { $childEnabled = 'error' }
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -87,12 +97,14 @@ $report = [ordered]@{
     WTSGetChildSessionId = $hasChildApi
     WTSEnableChildSessions = $hasEnableApi
     WTSQueryUserToken = $hasQueryTokenApi
+    WTSIsChildSessionsEnabled = $hasIsEnabledApi
   }
   services = $services
   policies = $policies
   mstscaxPresent = $mstscax
   currentSessionId = $sessionId
   childSessionId = $childSessionId
+  childSessionsEnabled = $childEnabled
   elevated = $elevated
   osSupported = $osSupported
   notes = @(
@@ -129,6 +141,7 @@ if ($policies.Count -gt 0) {
 Write-Output ("mstscax.dll present   : {0}" -f $report.mstscaxPresent)
 Write-Output ("Current session id    : {0}" -f $report.currentSessionId)
 Write-Output ("Child session id      : {0}" -f $(if ($null -eq $report.childSessionId) { 'none / not available' } else { [string]$report.childSessionId }))
+Write-Output ("Child sessions enabled: {0}" -f $(if ($null -eq $report.childSessionsEnabled) { 'unknown / API missing' } else { [string]$report.childSessionsEnabled }))
 Write-Output ("Running elevated      : {0}" -f $report.elevated)
 Write-Output ("OS-level support      : {0}" -f $(if ($osSupported) { 'yes (still needs password, services, policy and an admin token path)' } else { 'NO - needs 64-bit Windows 8+ with WTSGetChildSessionId' }))
 Write-Output ''
