@@ -1,6 +1,6 @@
 {
   "name": "evolution-computer-use-win",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Self-evolving computer use for DeepSeek Harness: its own browser, the user's Windows desktop with a thought/step overlay, and a library of learned procedures it replays and repairs. Merges evolution-computer-use with dsh-computer-use-win. MCP server and JS library.",
   "license": "MIT",
   "mcpName": "io.github.thefreedoomdoor/evolution-computer-use-win",
@@ -82,7 +82,13 @@
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-mcp-client": ">=0.1.0-rc.2 || >=0.2.0-rc.2",
-    "@deepseek-ai/schemastery": ">=3.18.1"
+    "@deepseek-ai/dsh-mcp-client": ">=0.1.0-rc.2 || >=0.2.0-rc.2 || >=0.2.2-rc.1 || >=0.3.0-rc.1",
+    "@deepseek-ai/dsh-mcp-manager": ">=0.1.0-rc.2 || >=0.2.0-rc.2 || >=0.2.2-rc.1 || >=0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.1 || 3.18.5-alpha.2 || >=3.20.0-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-mcp-manager": {
+      "optional": true
+    }
   }
 }
