@@ -151,6 +151,29 @@
 > `enable-child-session.ps1 -Disable`；把两个 DWORD 改回原值）。`spike/child-session/` 工具包与 `scripts/probe-child-session.ps1`
 > 均已在本机实际运行。
 
+## 8.6 跨会话 IPC 已解决 + 端到端验证成功（2026-12-15）
+
+上一轮“跨会话命名管道连不上”的根因：**主进程 node 曾以管理员（High IL）运行**（为了建 SYSTEM 任务），它创建的
+命名管道默认 High IL；子会话里的 helper 是 medium IL，被 Windows 完整性策略拒连。
+
+修法：**把管道服务器放在普通权限（medium IL）的 node 进程里**；提权步骤只负责用一次性 SYSTEM 任务把 helper 投进子会话
+（`launch.ps1`，`CreateProcessAsUser` + 会话内令牌复制）。两边同用户、同 medium IL → 跨会话命名管道可以连接。
+
+实测结果（2026-12-15，真机）：
+
+- `OK: helper hello over pipe (child session, medium IPC)`（跨会话管道 + 一次性 key 校验通过）
+- `windows` 枚举 5 个窗口，`foreground` 正确
+- `shot` 成功（404×181）
+- `click` / `type` 调用成功；前后截图对比：子会话测试窗口的输入框由 `spike-ok` → `spike-okspike-ok`，**新输入确实落在子会话**
+  （证据：`docs/design/acceptance/evidence/child-session/`）
+- 主会话光标无法作为判据：当时用户正在动鼠标，对照组同样大幅跳动（`1606,729 → 1526,1255`）；且子会话是独立会话/桌面，
+  其中的输入（尤其 `click` 走 PostMessage）不会改变主会话指针。要严格证明可在无人动鼠标时重测。
+- 备注：`click`（后台 PostMessage）在 WinForms 测试窗口的点击计数未增加（0）——与现有 background 模式对部分控件
+  PostMessage 点击不生效的已知限制一致；真实输入应走 `rclick/rtype/rkey`（SendInput，在子会话内执行）。
+
+**结论**：隔离桌面（子会话）+ 会话内 helper 投递 + 跨会话管道 + 截图 + 文本输入 已端到端跑通。剩余产品化工作：
+预览帧通道、主进程停止（halt + 结束 helper + 断开 RDP）、凭据/权限与 UX。
+
 ## 9. 参考实现映射（ok-manager → 本项目）
 
 | ok-manager | 作用 | 本项目对应 |

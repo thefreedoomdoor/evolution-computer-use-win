@@ -115,10 +115,18 @@ powershell -ExecutionPolicy Bypass -File spike\child-session\enable-child-sessio
 
 ## 已知限制 / 风险
 
-- 本机非管理员、无 Windows VM、无账户密码：**步骤 1-2 与 `launch-in-session.ps1` 的 SYSTEM/令牌路径未在本机
-  实际运行**（已做 PowerShell 语法解析校验，逻辑参照 ok-manager `ChildSessionProcessLauncher.cs`）。请务必在 VM 快照里跑。
+- **已在本机真机验证通过**（2026-12-15，非 VM，改动可回滚）：启用子会话 → 用当前登录令牌连上回环 RDP（`childSessionId=4`）
+  → 投递测试窗口与 helper 到子会话 → 跨会话命名管道握手 → `windows/shot/click/type`。要点：
+  1. 微软账户/Hello 设备需把 `DevicePasswordLessBuildVersion` 改为 `0` 并用密码登录一次，否则 RDP 会被拒（与密码正确性无关）；
+  2. **命名管道服务器要跑在普通权限（medium IL）的进程里**。若为了建 SYSTEM 任务而让管道服务器以管理员运行，
+     它创建的管道是 High IL，子会话里 medium IL 的 helper 会被完整性策略拒连（表现为子会话 helper 收不到 hello）。
+     正确分工：管道服务器 = 普通权限 node；提权只用于创建/运行一次性 SYSTEM 任务把 helper 投进子会话。
+  3. 投递要用 `CreateProcessAsUser` + 会话内令牌复制、`lpDesktop=winsta0\default`（脚本已这样做）；`schtasks /TR` 里不要有带引号的
+     路径，全部用无空格路径 staging（如 `C:\ecuspy\`）或用 `/RU SYSTEM` 方式建任务。
 - `launch-in-session.ps1` 会临时注册一次性 SYSTEM 计划任务并在结束时删除；若被安全软件拦截，可改用 ok-manager
   自带的启动方式，或用 PsExec `-i <child-id>` 直接启动 helper。
 - 别把 `--session` 传成主会话 id：那样 `click/type` 会作用在主会话（`--input-ok` 前先核对 `probe` 的当前会话 id）。
+- `click`/`type` 走的是后台 PostMessage；在 WinForms 测试窗口里 `type` 生效（输入框追加了文本），`click` 的点击计数未增加——
+  与现有 background 模式对部分控件 PostMessage 点击不生效一致。真实输入用 `rclick/rtype/rkey`（SendInput，在子会话内执行）。
 - 模拟器类程序 / 需要控制台会话 / 音频 / USB / 反作弊敏感的程序可能不适用于子会话（ok-manager 自己也排除多项）。
 - 通过后（步骤 4）再定义 `session` 放置/策略/UX 并另开实现分支，见 `docs/design/child-session-feasibility.md`。
