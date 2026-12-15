@@ -77,10 +77,48 @@ export function bridgeConfig(config: PluginConfig = {}, runtime: Record<string, 
 }
 
 /**
- * DSH 插件生命周期入口：动态加载宿主提供的 @deepseek-ai/dsh-mcp-client，并注册 MCP 服务器。
- * 用变量 specifier 是为了：1) 仓库自身不依赖该包（只在 DSH 宿主内可用）；2) 缺失时给出清晰错误而不是顶层 import 失败。
+ * The same server, declared through the new official MCP-connector manager (`@deepseek-ai/dsh-mcp-manager/server`).
+ * This is what makes it show up under 连接器 → 自定义 MCP 服务器 as a connected MCP server, while the plugin keeps
+ * working. `injectionMode: session` mirrors the other managed servers (godot/calc/novel-film).
+ */
+export function managerConfig(config: PluginConfig = {}) {
+  return {
+    serverName: 'evolution-computer-use',
+    transport: 'stdio' as const,
+    command: process.execPath,
+    args: [
+      fileURLToPath(new URL('./cli.js', import.meta.url)),
+      'serve',
+      ...(config.desktopMode ? ['--desktop', config.desktopMode] : []),
+    ],
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      ...(config.desktopMode ? { EVOLUTION_DESKTOP_MODE: config.desktopMode } : {}),
+      ...(config.lazyTools === false ? {} : { EVOCU_LAZY_TOOLS: '1' }),
+    },
+    toolCallTimeoutMs: 90000,
+    startupTimeoutMs: 180000,
+    injectionMode: 'session' as const,
+    failOnStartupError: false,
+  };
+}
+
+/** Import a host module, or undefined if the host does not ship it (so we can fall back to the older bridge). */
+async function hostModule(specifier: string): Promise<any | undefined> {
+  try { return await importFromHost(specifier); } catch { return undefined; }
+}
+
+/**
+ * DSH 插件生命周期入口。先用新版官方连接器管理器（`@deepseek-ai/dsh-mcp-manager/server`）声明 MCP 服务器——这样它会
+ * 出现在「连接器 → 自定义 MCP 服务器」里；宿主没有这个 manager 时，回退到旧的 `@deepseek-ai/dsh-mcp-client` 桥（行为不变）。
+ * 用变量 specifier 是为了：1) 仓库自身不依赖这些包（只在 DSH 宿主内可用）；2) 缺失时给出清晰错误而不是顶层 import 失败。
  */
 export async function apply(ctx: any, config: PluginConfig = {}): Promise<void> {
+  const manager = await hostModule('@deepseek-ai/dsh-mcp-manager/server');
+  if (manager) {
+    try { await ctx.plugin(manager, managerConfig(config)); return; }
+    catch { /* the manager rejected the config or is unavailable at runtime: fall back to the old bridge */ }
+  }
   const mcpClientSpecifier: string = '@deepseek-ai/dsh-mcp-client';
   let bridge: any;
   try {
@@ -88,14 +126,11 @@ export async function apply(ctx: any, config: PluginConfig = {}): Promise<void> 
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      '[evolution-computer-use] 无法加载 @deepseek-ai/dsh-mcp-client：' +
+      '[evolution-computer-use] 无法加载 MCP 宿主模块（dsh-mcp-manager/server 与 dsh-mcp-client 都不可用）：' +
         detail +
-        '。该模块由 DeepSeek Harness 提供，请确认本插件运行在 DSH 环境中，或先在宿主里安装 @deepseek-ai/dsh-mcp-client。',
+        '。该模块由 DeepSeek Harness 提供，请确认本插件运行在 DSH 环境中。',
     );
   }
   // 与上游 dsh-computer-use-win 一致：等待 MCP 桥接插件注册完成（failOnStartupError=false，服务器起不来不会让宿主启动失败）。
-  const connection = ctx.plugin(bridge, bridgeConfig(config));
-  await connection;
-  // 每次 DSH 启动的增量扫描由 MCP 服务器自己（lib/cli.js serve 的 autoInit）完成：
-  // 它和这本插件用同一个数据目录，扫描和首次自测都在那边做，这里不再重复扫一遍。
+  await ctx.plugin(bridge, bridgeConfig(config));
 }

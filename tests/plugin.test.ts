@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bridgeConfig, inject, name } from '../src/plugin.ts';
+import { bridgeConfig, managerConfig, inject, name } from '../src/plugin.ts';
 
 test('exposes the DSH plugin identity', () => {
   assert.equal(name, 'evolution-computer-use');
@@ -39,4 +39,14 @@ test('bridgeConfig passes desktopMode through to the MCP server', () => {
 test('bridgeConfig turns lazy tools on by default, and off when asked', () => {
   assert.equal((bridgeConfig().env as Record<string, unknown>).EVOCU_LAZY_TOOLS, '1');
   assert.equal((bridgeConfig({ lazyTools: false }).env as Record<string, unknown>).EVOCU_LAZY_TOOLS, undefined);
+});
+
+test('managerConfig declares the MCP server for the new connector registry', () => {
+  const config = managerConfig({ desktopMode: 'background' });
+  assert.equal(config.serverName, 'evolution-computer-use');
+  assert.equal(config.transport, 'stdio');
+  assert.equal(config.command, process.execPath);
+  assert.deepEqual(config.args.slice(-3), ['serve', '--desktop', 'background']);
+  assert.equal(config.env.EVOCU_LAZY_TOOLS, '1');
+  assert.equal(managerConfig({ lazyTools: false }).env.EVOCU_LAZY_TOOLS, undefined);
 });
