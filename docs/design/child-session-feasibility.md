@@ -114,6 +114,11 @@
    脚本不启用子会话、不改注册表/服务、不启动 RDP、不发输入。
 1. **一次性 VM spike**（推荐在可回滚的虚拟机）：显式启用子会话（`WTSEnableChildSessions(TRUE)` + 重启），
    回环 RDP 连入，起一个记事本/WinForms 测试程序；确认“截图 + SendInput 只影响子会话”，主会话指针不动。
+
+> 本分支已带上 spike 工具包 `spike/child-session/`：`README.md`（VM 操作手册）、`pipe-smoke.mjs`（命名管道握手；
+> 本机只读模式已实际跑通）、`enable-child-session.ps1`（提权启用/禁用）、`launch-in-session.ps1`（一次性 SYSTEM 任务
+> 把脚本投进子会话）、`spike-target.ps1`（子会话测试窗口）。受限于本机无 Windows VM、未提权、无账户密码，
+> 需提权/改系统/真实输入的步骤只能在 VM 里执行；脚本已做 PowerShell 语法解析与 ASCII 检查，尚未在 VM 实跑。
 2. **helper 管道 spike**：用令牌复制把现有 `win32.ps1 -Pipe -Key` 投进子会话，用现有 `driver.ts` 握手连接；
    验证 `windows/shot/click/type` 与失连/超时语义；测 RDP 保活与重连。
 3. **预览/停止 spike**：会话内 helper 取帧（BitBlt/PrintWindow）→ 主进程预览；主进程停止 = halt + 结束 helper +
