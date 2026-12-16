@@ -1,31 +1,64 @@
 # spike/child-session/launch-in-session.ps1
-# Spike helper: start a PowerShell script (for example win32.ps1 -Pipe <name> -Key <key>) inside a
-# Windows child session, using a one-shot Task Scheduler task running as SYSTEM.
+# Spike helper: start a PowerShell script (for example win32.ps1 -Pipe <name> -Key <key>, or a wrapper script
+# from pipe-smoke.mjs) inside a Windows child session, using a one-shot SYSTEM scheduled task.
 #
 # Why SYSTEM: CreateProcessAsUser / WTSQueryUserToken need SeTcbPrivilege / SeAssignPrimaryToken,
-# which a normal elevated Administrator token does not hold. The one-shot SYSTEM task hands it
-# to this same script with -AsSystem, which then launches the target script into the session.
+# which a normal elevated Administrator token does not hold. The one-shot SYSTEM task runs this
+# script with -AsSystem -StagedJob <json>, which then launches the target script into the session.
 #
-# REQUIRES an elevated (Administrator) PowerShell to start. Intended for a disposable VM only.
-# Usage:
+# Why -JobFile / -StagedJob:
+# 1) Keep the pipe server in a NON-elevated (medium IL) Node process so a medium-IL helper inside the
+#    child session can connect to the named pipe; run this launcher separately in an elevated shell.
+# 2) Passing -StagedJob (a no-space JSON path under StageDir) avoids schtasks /TR quoting bugs,
+#    the 261-char /TR length limit, PowerShell -ScriptArgs splitting, and putting keys in task XML.
+#
+# Usage (elevated PowerShell):
 #   powershell -ExecutionPolicy Bypass -File spike\child-session\launch-in-session.ps1 `
-#       -SessionId 2 -ScriptPath D:\evolution-computer-use\spike\child-session\spike-target.ps1
+#       -JobFile C:\Users\...\Temp\ecu-child-session-job.json
 #   powershell -ExecutionPolicy Bypass -File spike\child-session\launch-in-session.ps1 `
-#       -SessionId 2 -ScriptPath D:\evolution-computer-use\src\desktop\win32.ps1 `
-#       -ScriptArgs "-Pipe evolution-cu-spike-... -Key ..."
+#       -SessionId 4 -ScriptPath D:\evolution-computer-use\spike\child-session\spike-target.ps1
 param(
-  [Parameter(Mandatory=$true)][int]$SessionId,
-  [Parameter(Mandatory=$true)][string]$ScriptPath,
+  [int]$SessionId = 0,
+  [string]$ScriptPath = '',
   [string]$ScriptArgs = '',
+  [string]$JobFile = '',
+  [string]$WorkDir = '',
+  [string]$StageDir = 'C:\ecuspy',
   [switch]$AsSystem,
+  [string]$StagedJob = '',
   [string]$ResultFile = '',
   [int]$WaitSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
 
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+  [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Invoke-Schtasks([string[]]$SchArgs) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = (& schtasks.exe @SchArgs 2>&1 | Out-String)
+    return @{ code = $LASTEXITCODE; text = $out.Trim() }
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
 if ($AsSystem) {
+  if ($StagedJob) {
+    $spec = Get-Content -LiteralPath $StagedJob -Raw -Encoding UTF8 | ConvertFrom-Json
+    $SessionId = [int]$spec.sessionId
+    $ScriptPath = [string]$spec.scriptPath
+    $ScriptArgs = if ($null -ne $spec.scriptArgs) { [string]$spec.scriptArgs } else { '' }
+    $WorkDir = if ($null -ne $spec.workDir) { [string]$spec.workDir } else { '' }
+    $ResultFile = if ($null -ne $spec.resultFile) { [string]$spec.resultFile } else { $ResultFile }
+  }
   if (-not $ResultFile) { $ResultFile = Join-Path $env:TEMP 'ecu-session-launch-result.txt' }
   try {
+    if ($SessionId -le 0) { throw 'SessionId must be a positive integer.' }
+    if (-not $ScriptPath) { throw 'ScriptPath is required.' }
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -58,7 +91,7 @@ public static class SessionLaunchNative {
   [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string host, string name, out LUID luid);
-  [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES newState, int len, IntPtr prev, IntPtr retLen);
+  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES newState, int len, IntPtr prev, IntPtr retLen);
 
   static void EnablePrivilege(string name) {
     IntPtr tok;
@@ -140,54 +173,79 @@ public static class SessionLaunchNative {
     if (-not (Test-Path $psExe)) { $psExe = 'powershell.exe' }
     $cmd = '"' + $psExe + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $ScriptPath + '"'
     if ($ScriptArgs) { $cmd = $cmd + ' ' + $ScriptArgs }
-    $workDir = Split-Path -Parent $ScriptPath
-    $result = [SessionLaunchNative]::Launch([uint32]$SessionId, $cmd, $workDir)
+    if (-not $WorkDir) { $WorkDir = Split-Path -Parent $ScriptPath }
+    $result = [SessionLaunchNative]::Launch([uint32]$SessionId, $cmd, $WorkDir)
   } catch {
     $result = 'FAIL: ' + $_.Exception.Message
   }
-  [System.IO.File]::WriteAllText($ResultFile, $result, [System.Text.Encoding]::UTF8)
+  Write-Utf8NoBom $ResultFile $result
   if ($result.StartsWith('OK')) { exit 0 } else { exit 1 }
 }
 
-# --- elevated (Administrator) caller path: make a one-shot SYSTEM task that runs this script with -AsSystem ---
+# --- Elevated (Administrator) caller path: stage a no-space job JSON and trigger a one-shot SYSTEM task ---
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Error 'Run this from an elevated PowerShell (Administrator).'; exit 1 }
-$ScriptPath = (Resolve-Path -LiteralPath $ScriptPath).Path
-if (-not $ResultFile) {
-  $ResultFile = Join-Path $env:TEMP ('ecu-session-launch-' + [guid]::NewGuid().ToString('N') + '.txt')
-}
-$taskName = 'ECU-ChildSession-Spike-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 
-# Everything on the /TR line must be a no-space path: quoting inside /TR is what breaks. So stage this
-# script and the target under C:\ecuspy (no spaces), and pass only unquoted values.
-$stage = 'C:\ecuspy'
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-$stagedSelf = Join-Path $stage 'launch.ps1'
-Copy-Item -LiteralPath $PSCommandPath -Destination $stagedSelf -Force
-$stagedTarget = Join-Path $stage (Split-Path -Leaf $ScriptPath)
-if ($ScriptPath -ne $stagedTarget) { Copy-Item -LiteralPath $ScriptPath -Destination $stagedTarget -Force }
-$stagedResult = Join-Path $stage ('res-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
-Remove-Item -LiteralPath $stagedResult -Force -ErrorAction SilentlyContinue
-$scriptArgsForCmd = if ($ScriptArgs) { ' -ScriptArgs ' + $ScriptArgs } else { '' }
-$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + $stagedSelf + ' -AsSystem -SessionId ' + $SessionId + ' -ScriptPath ' + $stagedTarget + ' -ResultFile ' + $stagedResult + $scriptArgsForCmd
+if ($JobFile) {
+  $JobFile = (Resolve-Path -LiteralPath $JobFile).Path
+  $job = Get-Content -LiteralPath $JobFile -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($SessionId -le 0 -and $null -ne $job.sessionId) { $SessionId = [int]$job.sessionId }
+  if (-not $ScriptPath) {
+    if ($job.wrapper) { $ScriptPath = [string]$job.wrapper }
+    elseif ($job.scriptPath) { $ScriptPath = [string]$job.scriptPath }
+  }
+  if (-not $ScriptArgs -and $null -ne $job.scriptArgs) { $ScriptArgs = [string]$job.scriptArgs }
+  if (-not $WorkDir -and $job.workDir) { $WorkDir = [string]$job.workDir }
+}
+
+if ($SessionId -le 0) { Write-Error 'Provide a positive -SessionId (or -JobFile with sessionId > 0).'; exit 1 }
+if (-not $ScriptPath) { Write-Error 'Provide -ScriptPath (or -JobFile with wrapper/scriptPath).'; exit 1 }
+if ($StageDir -match '\s') { Write-Error ('StageDir must not contain whitespace: ' + $StageDir); exit 1 }
+
+$ScriptPath = (Resolve-Path -LiteralPath $ScriptPath).Path
+if (-not $WorkDir) { $WorkDir = Split-Path -Parent $ScriptPath }
+
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+$stagedSelf = Join-Path $StageDir 'launch.ps1'
+if ($PSCommandPath -ne $stagedSelf) { Copy-Item -LiteralPath $PSCommandPath -Destination $stagedSelf -Force }
+
+$runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
+$taskName = 'ECU-ChildSession-Spike-' + $runId
+$stagedResult = Join-Path $StageDir ('res-' + $runId + '.txt')
+$stagedJobPath = Join-Path $StageDir ('job-' + $runId + '.json')
+Remove-Item -LiteralPath $stagedResult, $stagedJobPath -Force -ErrorAction SilentlyContinue
+
+$jobPayload = @{
+  sessionId = $SessionId
+  scriptPath = $ScriptPath
+  scriptArgs = $ScriptArgs
+  workDir = $WorkDir
+  resultFile = $stagedResult
+} | ConvertTo-Json -Compress
+Write-Utf8NoBom $stagedJobPath $jobPayload
+
+# No quotes and no spaces on /TR: schtasks /TR is kept short (~135 chars) and free of secret arguments.
+$tr = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + $stagedSelf + ' -AsSystem -StagedJob ' + $stagedJobPath
 
 try {
   # /RU SYSTEM (/SC ONCE) creates the SYSTEM principal reliably; the XML LogonType=ServiceAccount form is
   # rejected on some builds ("task XML contains a value which is incorrectly formatted or out of range").
-  & schtasks.exe /Create /TN $taskName /TR $tr /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Error ("schtasks /Create failed (" + $LASTEXITCODE + ")"); exit 1 }
-  & schtasks.exe /Run /TN $taskName 2>&1 | Out-Null
-  if ($LASTEXITCODE -ne 0) { Write-Error ("schtasks /Run failed (" + $LASTEXITCODE + ")"); exit 1 }
+  $c = Invoke-Schtasks @('/Create', '/TN', $taskName, '/TR', $tr, '/SC', 'ONCE', '/ST', '23:59', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F')
+  if ($c.code -ne 0) { Write-Error ('schtasks /Create failed (' + $c.code + '): ' + $c.text); exit 1 }
+  $r = Invoke-Schtasks @('/Run', '/TN', $taskName)
+  if ($r.code -ne 0) { Write-Error ('schtasks /Run failed (' + $r.code + '): ' + $r.text); exit 1 }
+
   $deadline = (Get-Date).AddSeconds($WaitSeconds)
-  while (-not (Test-Path -LiteralPath $stagedResult) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+  while (-not (Test-Path -LiteralPath $stagedResult) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
   if (-not (Test-Path -LiteralPath $stagedResult)) {
-    Write-Error ("timed out after " + $WaitSeconds + "s waiting for the SYSTEM launcher result")
+    Write-Error ('timed out after ' + $WaitSeconds + 's waiting for the SYSTEM launcher result')
     exit 1
   }
-  $result = Get-Content -LiteralPath $stagedResult -Raw -Encoding UTF8
+  $result = (Get-Content -LiteralPath $stagedResult -Raw -Encoding UTF8).Trim()
+  if ($ResultFile) { Write-Utf8NoBom $ResultFile $result }
   Write-Output $result
   if ($result -and $result.StartsWith('OK')) { exit 0 } else { exit 1 }
 } finally {
-  & schtasks.exe /Delete /TN $taskName /F 2>&1 | Out-Null
-  Remove-Item -LiteralPath $stagedResult -Force -ErrorAction SilentlyContinue
+  [void](Invoke-Schtasks @('/Delete', '/TN', $taskName, '/F'))
+  Remove-Item -LiteralPath $stagedResult, $stagedJobPath -Force -ErrorAction SilentlyContinue
 }
