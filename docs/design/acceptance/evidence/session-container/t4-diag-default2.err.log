@@ -1,0 +1,7 @@
+使用“1”个参数调用“GetCurrentPattern”时发生异常:“不支持的模式。”
+所在位置 D:\evolution-computer-use\docs\design\acceptance\evidence\session-container\t4-toggle-diag.ps1:158 字符: 1
++ $toggle = $box.GetCurrentPattern([System.Windows.Automation.TogglePat ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : InvalidOperationException
+ 

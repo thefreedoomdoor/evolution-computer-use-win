@@ -1,0 +1,68 @@
+DIAG label=default-direct pid=40364 tid=45620
+STATION name=WinSta0 flags=0x1
+DESKTOP name=Default flags=0x0 handle=180
+INPUT_DESKTOP name=Default handle=2676
+BEFORE fg=9110898 fgClass=WindowsForms10.Window.8.app.0.20d8cf3_r8_ad1 active=0 focus=0
+FORM hwnd=3866756 visible=True enabled=True iconic=False style=0x16CF0000 rect=40,40,360,220
+CHECK hwnd=12454334 class=WindowsForms10.BUTTON.app.0.246d478_r8_ad1 visible=True enabled=True parent=2558838 style=0x5601000B rect=61,84,261,108
+AFTER_SHOW fg=3866756 fgIsForm=True fgClass=WindowsForms10.Window.8.app.0.246d478_r8_ad1 active=0 focus=0
+--- OUT-OF-PROCESS UIA PROBE (before) ---
+PROBE: PROBE pid=6184 hwnd=12454334 name=UIA Check action=toggle
+PROBE: PROBE_ROOT name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.246d478_r8_ad1 framework=WinForm enabled=True offscreen=False hwnd=12454334
+PROBE: PROBE_DESCENDANTS count=0
+PROBE: PROBE_TARGET=notfound
+PROBE: PROBE_DONE
+AFTER_PROBE1 sync.checked=False events=0 title=T4 Toggle Diag
+MSAA hr=0x00000000 got=True
+MSAA_CAST EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=Cannot convert the "System.__ComObject" value of type "System.__ComObject#{618736e0-3c3d-11cf-810c-00aa00389b71}" to type "Accessibility.IAccessible".
+MSAA_CAST   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_CAST   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_CAST   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_CAST   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_CAST EX[1] type=System.Management.Automation.PSInvalidCastException hresult=0x80004002 msg=Cannot convert the "System.__ComObject" value of type "System.__ComObject#{618736e0-3c3d-11cf-810c-00aa00389b71}" to type "Accessibility.IAccessible".
+MSAA_CAST   at at System.Management.Automation.LanguagePrimitives.ThrowInvalidCastException(Object valueToConvert, Type resultType)
+MSAA_CAST   at at System.Management.Automation.LanguagePrimitives.ConvertNoConversion(Object valueToConvert, Type resultType, Boolean recurse, PSObject originalValueToConvert, IFormatProvider formatProvider, TypeTable backupTable)
+MSAA_CAST   at at CallSite.Target(Closure , CallSite , Object )
+MSAA_CAST   at at System.Dynamic.UpdateDelegates.UpdateAndExecute1[T0,TRet](CallSite site, T0 arg0)
+MSAA_CAST   at at CallSite.Target(Closure , CallSite , Type , Object )
+MSAA accName failed
+MSAA_NAME EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=You cannot call a method on a null-valued expression.
+MSAA_NAME   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_NAME   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_NAME   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_NAME   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA accRole failed
+MSAA_ROLE EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=You cannot call a method on a null-valued expression.
+MSAA_ROLE   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_ROLE   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_ROLE   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_ROLE   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA accState failed
+MSAA_STATE EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=You cannot call a method on a null-valued expression.
+MSAA_STATE   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_STATE   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_STATE   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_STATE   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA accDefaultAction failed
+MSAA_DA EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=You cannot call a method on a null-valued expression.
+MSAA_DA   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_DA   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_DA   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_DA   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_DODEFAULT=FAIL
+MSAA_DO EX[0] type=System.Management.Automation.RuntimeException hresult=0x80131501 msg=You cannot call a method on a null-valued expression.
+MSAA_DO   at at System.Management.Automation.ExceptionHandlingOps.CheckActionPreference(FunctionContext funcContext, Exception exception)
+MSAA_DO   at at System.Management.Automation.Interpreter.ActionCallInstruction`2.Run(InterpretedFrame frame)
+MSAA_DO   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+MSAA_DO   at at System.Management.Automation.Interpreter.EnterTryCatchFinallyInstruction.Run(InterpretedFrame frame)
+AFTER_MSAA sync.checked=False events=0 title=T4 Toggle Diag
+BM_CLICK_SEND ret=0
+AFTER_BM_CLICK sync.checked=True events=1 title=T4 Toggle Diag
+--- OUT-OF-PROCESS UIA PROBE (after) ---
+PROBE: PROBE pid=47508 hwnd=12454334 name=UIA Check action=toggle
+PROBE: PROBE_ROOT name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.246d478_r8_ad1 framework=WinForm enabled=True offscreen=False hwnd=12454334
+PROBE: PROBE_DESCENDANTS count=0
+PROBE: PROBE_TARGET=notfound
+PROBE: PROBE_DONE
+AFTER_PROBE2 sync.checked=True events=1 title=T4 Toggle Diag
+DIAG_DONE label=default-direct

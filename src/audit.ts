@@ -1,11 +1,31 @@
 // src/audit.ts
 // 审计落盘：一天一个 audit-YYYY-MM-DD.jsonl（一行一个 JSON 对象）、审计窗每步读的 audit-live.tsv、
 // 以及按策略保留的截图。契约见 docs/design/appearance.md：三个窗口读的同一批文件就在这里。
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { auditDir, readAppearance, sharedDataDir } from './appearance.ts';
 import { errorText } from './shared/faults.ts';
+import { ARCHIVE_BYTES_LIMIT, ARCHIVE_STEPS_LIMIT, archiveDueSegments, archiveTraceSegment, localDayKey, readTraceFile } from './trace/archive.ts';
+import { gcVisualBlobs, storeVisualBlob } from './trace/cas.ts';
+import { createTraceEncoder, encodeTrace } from './trace/codec.ts';
+import type { AuditRecord, TraceEncoder } from './trace/codec.ts';
+import { buildVisualDiff, persistVisualDiff, verifyVisualDiff, visualizeDiffManifest } from './trace/visualDiff.ts';
+import type { StoredVisualDiffBlob, VisualDiffManifest, VisualDiffTimeline, VisualFrame } from './trace/visualDiff.ts';
+
+/** 视觉差分（trace visual）的共用入口：构建 → 全量校验 → 可选 CAS 持久化 → 纯 JSON 清单。 */
+export interface VisualDiffRecord {
+  timeline: VisualDiffTimeline;
+  manifest: VisualDiffManifest;
+  stored: StoredVisualDiffBlob[];
+}
+export function recordVisualDiff(auditRoot: string, frames: readonly VisualFrame[], options: { keyframeInterval?: number; persist?: boolean } = {}): VisualDiffRecord {
+  const timeline = buildVisualDiff(frames, options.keyframeInterval === undefined ? {} : { keyframeInterval: options.keyframeInterval });
+  verifyVisualDiff(timeline, frames);
+  const stored = options.persist ? persistVisualDiff(timeline, auditRoot) : [];
+  return { timeline, manifest: visualizeDiffManifest(timeline), stored };
+}
 
 /** 审计里的一条：桌面一动作、或者一次工具调用。字段和 docs/design/appearance.md 里的 JSONL 一致。 */
 export interface AuditEntry {
@@ -21,6 +41,10 @@ export interface AuditEntry {
   reason?: string;
   /** 这一步的截图；落不落盘由 appearance.auditLog.screenshots 决定。审计自己会把它存下来。 */
   image?: Buffer;
+  /** 执行通道（如 'session' 表示在子会话容器里执行）；不写就是主桌面/后台。 */
+  mode?: string;
+  /** 子会话容器的会话号（mode 为 'session' 时有值）。 */
+  sessionId?: number | string;
 }
 
 export interface AuditOptions {
@@ -62,12 +86,13 @@ const SHOT_DIR = 'shots';
 
 const DAY_NAME = /^audit-(\d{4})-(\d{2})-(\d{2})\.jsonl$/;
 const SHOT_NAME = /^(\d{4})(\d{2})(\d{2})-\d{6}-\d{3}-\d+\.png$/;
+const TRACE_NAME = /^trace-(\d{4}-\d{2}-\d{2})\.(\d+)\.trc(?:\.gz)?$/;
 
 /** activity.json 的读取视图：写侧是宿主插件，字段都可能缺失。 */
 type Activity = { sessionId?: string; turn?: number | string; progress?: { reasoning?: string } };
 
 /** audit-live.tsv 的一行。 */
-interface LiveRow { at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string; hwnd: string }
+interface LiveRow { at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string; hwnd: string; mode: string }
 
 const two = (value: number) => String(value).padStart(2, '0');
 const three = (value: number) => String(value).padStart(3, '0');
@@ -187,10 +212,10 @@ export function createAudit(options: AuditOptions = {}): Audit {
   const activityFile = options.activityFile?.trim() || process.env.EVOCU_ACTIVITY_FILE?.trim() || join(sharedDataDir(), 'activity.json');
   const livePath = join(root, LIVE_FILE);
   let live: LiveRow[] = [];
-  let shots = 0;
   let lastClean = 0;
   let closed = false;
   let activity: { at: number; value: Activity | undefined } = { at: 0, value: undefined };
+  let traceState: { day: string; seq: number; encoder: TraceEncoder; bytes: number } | null = null;
 
   /** 审计目录得在；建不出来就说一句，这一次不写。 */
   function ensure(): boolean {
@@ -231,16 +256,56 @@ export function createAudit(options: AuditOptions = {}): Audit {
     return { session, turn };
   }
 
-  /** 截图落到 shots/ 里，返回审计目录下的相对路径；存不下就空着，这一步照记。 */
-  function keep(at: Date, image: Buffer): string {
+  /** 截图按内容寻址落到 shots/blobs/<sha256-16>.png（同一张图只存一份）；存不下就空着，这一步照记。 */
+  function keep(_at: Date, image: Buffer): string {
     try {
-      const dir = join(root, SHOT_DIR);
-      mkdirSync(dir, { recursive: true });
-      let name = `${stamp(at)}-${++shots}.png`;
-      while (existsSync(join(dir, name))) name = `${stamp(at)}-${++shots}.png`;
-      writeFileSync(join(dir, name), image);
-      return `${SHOT_DIR}/${name}`;
+      return storeVisualBlob(root, image).shotRef;
     } catch (error) { log(`截图没存下来：${errorText(error)}`); return ''; }
+  }
+
+  /** 扫描审计目录里的轨迹段（.trc / .trc.gz），按日期、段序号排。 */
+  function traceSegments(): Array<{ name: string; file: string; day: string; seq: number; size: number }> {
+    const out: Array<{ name: string; file: string; day: string; seq: number; size: number }> = [];
+    for (const name of list(root)) {
+      const match = TRACE_NAME.exec(name);
+      if (!match) continue;
+      const file = join(root, name);
+      let size = 0;
+      try { size = statSync(file).size; } catch { /* 刚被删掉 */ }
+      out.push({ name, file, day: match[1], seq: Number(match[2]), size });
+    }
+    return out.sort((left, right) => left.day === right.day ? left.seq - right.seq : (left.day < right.day ? -1 : 1));
+  }
+
+  function nextTraceSeq(day: string): number {
+    let max = 0;
+    for (const name of list(root)) {
+      const match = TRACE_NAME.exec(name);
+      if (match && match[1] === day) max = Math.max(max, Number(match[2]));
+    }
+    return max + 1;
+  }
+
+  /** 把一条记录写进当天最新热段；一段到了 512KB / 2048 步就冷归档成 .trc.gz。 */
+  function writeTrace(record: AuditRecord, at: Date): void {
+    const day = localDayKey(at);
+    if (!traceState || traceState.day !== day) {
+      if (traceState) closeTraceSegment();
+      traceState = { day, seq: nextTraceSeq(day), encoder: createTraceEncoder({ redact: null }), bytes: 0 };
+    }
+    const text = traceState.encoder.encode(record);
+    appendFileSync(join(root, `trace-${day}.${traceState.seq}.trc`), text, 'utf8');
+    traceState.bytes += Buffer.byteLength(text, 'utf8');
+    if (traceState.bytes > ARCHIVE_BYTES_LIMIT || traceState.encoder.count >= ARCHIVE_STEPS_LIMIT) closeTraceSegment();
+  }
+
+  /** 当前热段封口：压成 .trc.gz，校验读出后删原段。失败只记日志（原段还在）。 */
+  function closeTraceSegment(): void {
+    if (!traceState) return;
+    const state = traceState;
+    traceState = null;
+    try { archiveTraceSegment(join(root, `trace-${state.day}.${state.seq}.trc`)); }
+    catch (error) { log(`轨迹段没归档：${errorText(error)}`); }
   }
 
   /** 字段里不能有 tab 和换行，审计窗按 tab 分列。 */
@@ -249,7 +314,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
   /** 先写 .tmp 再 rename：审计窗永远读不到半行。 */
   function flush(): void {
     const tmp = `${livePath}.${process.pid}.tmp`;
-    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot, row.hwnd].map(cell).join('\t')).join('\n');
+    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot, row.hwnd, row.mode].map(cell).join('\t')).join('\n');
     try {
       writeFileSync(tmp, body ? `${body}\n` : '', 'utf8');
       renameSync(tmp, livePath);
@@ -264,9 +329,9 @@ export function createAudit(options: AuditOptions = {}): Audit {
     try {
       live = readFileSync(livePath, 'utf8').split(/\r?\n/).filter(line => line.trim()).map(line => {
         const cells = line.split('\t');
-        while (cells.length < 8) cells.push('');
-        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = '', hwnd = ''] = cells;
-        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot, hwnd };
+        while (cells.length < 9) cells.push('');
+        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = '', hwnd = '', mode = ''] = cells;
+        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot, hwnd, mode };
       }).slice(-LIVE_ROWS);
     } catch { live = []; }
   }
@@ -285,28 +350,42 @@ export function createAudit(options: AuditOptions = {}): Audit {
     if (!(days > 0)) return;
     const cutoff = dayStart(new Date()) - (days - 1) * DAY_MS;
     for (const name of list(root)) {
-      const match = DAY_NAME.exec(name);
-      if (!match) continue;
-      const at = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+      const legacy = DAY_NAME.exec(name);
+      const trace = TRACE_NAME.exec(name);
+      let at = 0;
+      if (legacy) at = new Date(Number(legacy[1]), Number(legacy[2]) - 1, Number(legacy[3])).getTime();
+      else if (trace) { const [year, month, date] = trace[1].split('-').map(Number); at = new Date(year, month - 1, date).getTime(); }
+      else continue;
       if (at < cutoff) drop(join(root, name));
     }
     const dir = join(root, SHOT_DIR);
     for (const name of list(dir)) {
       const file = join(dir, name);
+      try { if (!statSync(file).isFile()) continue; } catch { continue; }
       if (shotWhen(file, name) < cutoff) drop(file);
     }
+  }
+
+  /** 所有截图（旧的 shots/ 顶层 + 新的 shots/blobs/<sha>.png）。 */
+  function shotFiles(): Array<{ file: string; size: number; at: number }> {
+    const out: Array<{ file: string; size: number; at: number }> = [];
+    const dir = join(root, SHOT_DIR);
+    for (const name of list(dir)) {
+      const file = join(dir, name);
+      try { const stat = statSync(file); if (stat.isFile()) out.push({ file, size: stat.size, at: shotWhen(file, name) }); } catch { /* 刚被删掉 */ }
+    }
+    const blobs = join(dir, 'blobs');
+    for (const name of list(blobs)) {
+      const file = join(blobs, name);
+      try { const stat = statSync(file); if (stat.isFile()) out.push({ file, size: stat.size, at: shotWhen(file, name) }); } catch { /* 刚被删掉 */ }
+    }
+    return out;
   }
 
   /** maxScreenshotsMB：超了就从最旧的截图删。 */
   function pruneShots(megabytes: number): void {
     if (!(megabytes > 0)) return;
-    const dir = join(root, SHOT_DIR);
-    const files = list(dir).map(name => {
-      const file = join(dir, name);
-      let size = 0;
-      try { size = statSync(file).size; } catch { /* 刚被删掉 */ }
-      return { file, size, at: shotWhen(file, name) };
-    }).sort((left, right) => left.at - right.at);
+    const files = shotFiles().sort((left, right) => left.at - right.at);
     let total = files.reduce((sum, file) => sum + file.size, 0);
     const limit = megabytes * 1024 * 1024;
     while (total > limit && files.length) {
@@ -316,25 +395,84 @@ export function createAudit(options: AuditOptions = {}): Audit {
     }
   }
 
-  /** maxEntries：一天的行数超了就把最旧的丢掉，留最近的那些（先写 .tmp 再换上去）。 */
+  /** 逐块读文本文件只留最近 kept 条非空行（不把整个文件读进内存）；真砍了才 .tmp 换回。 */
+  function trimJsonlTail(file: string, kept: number): void {
+    const fd = openSync(file, 'r');
+    const decoder = new StringDecoder('utf8');
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const ring: string[] = [];
+    let carry = '';
+    let total = 0;
+    const push = (line: string) => {
+      const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (!clean.trim()) return;
+      ring.push(clean);
+      total += 1;
+      if (ring.length > kept) ring.shift();
+    };
+    try {
+      for (;;) {
+        const read = readSync(fd, buffer, 0, buffer.length, null);
+        if (read <= 0) break;
+        carry += decoder.write(buffer.subarray(0, read));
+        let cut = carry.indexOf('\n');
+        while (cut >= 0) {
+          push(carry.slice(0, cut));
+          carry = carry.slice(cut + 1);
+          cut = carry.indexOf('\n');
+        }
+      }
+      carry += decoder.end();
+      if (carry) push(carry);
+    } finally { closeSync(fd); }
+    if (total <= kept) return;
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, `${ring.join('\n')}\n`, 'utf8');
+      renameSync(tmp, file);
+    } catch (error) {
+      try { rmSync(tmp, { force: true }); } catch { /* 同上 */ }
+      log(`旧审计行没删掉：${errorText(error)}`);
+    }
+  }
+
+  /** maxEntries：一天的行数超了就把最旧的丢掉，留最近的那些。旧 JSONL 走流式读；轨迹段按步数整段/尾段裁。 */
   function pruneEntries(kept: number): void {
     if (!(kept > 0)) return;
+    let changed = false;
     for (const name of list(root)) {
       if (!DAY_NAME.test(name)) continue;
-      const file = join(root, name);
-      let text: string;
-      try { text = readFileSync(file, 'utf8'); } catch { continue; }
-      const lines = text.split(/\r?\n/).filter(line => line.trim());
-      if (lines.length <= kept) continue;
-      const tmp = `${file}.${process.pid}.tmp`;
-      try {
-        writeFileSync(tmp, `${lines.slice(-kept).join('\n')}\n`, 'utf8');
-        renameSync(tmp, file);
-      } catch (error) {
-        try { rmSync(tmp, { force: true }); } catch { /* 同上 */ }
-        log(`旧审计行没删掉：${errorText(error)}`);
+      try { trimJsonlTail(join(root, name), kept); } catch (error) { log(`旧审计行没删掉：${errorText(error)}`); }
+    }
+    const segments = traceSegments();
+    const days = [...new Set(segments.map(segment => segment.day))].sort();
+    for (const day of days) {
+      const inDay = segments.filter(segment => segment.day === day);
+      const counts = inDay.map(segment => { try { return readTraceFile(segment.file).length; } catch { return 0; } });
+      const total = counts.reduce((sum, count) => sum + count, 0);
+      let excess = total - kept;
+      if (excess <= 0) continue;
+      for (let index = 0; index < inDay.length && excess > 0; index += 1) {
+        const steps = counts[index];
+        if (steps <= excess) {
+          drop(inDay[index].file);
+          excess -= steps;
+          changed = true;
+          continue;
+        }
+        try {
+          const records = readTraceFile(inDay[index].file);
+          const keepTail = records.slice(steps - excess);
+          const target = inDay[index].file.endsWith('.gz') ? inDay[index].file.slice(0, -3) : inDay[index].file;
+          writeFileSync(target, encodeTrace(keepTail, { redact: null }), 'utf8');
+          if (target !== inDay[index].file) drop(inDay[index].file);
+          changed = true;
+        } catch (error) { log(`旧审计行没删掉：${errorText(error)}`); }
+        excess = 0;
       }
     }
+    // A trimmed segment may be the one traceState is still encoding into; start a fresh segment on the next write.
+    if (changed) traceState = null;
   }
 
   /**
@@ -343,20 +481,41 @@ export function createAudit(options: AuditOptions = {}): Audit {
    */
   function pruneTotal(megabytes: number): void {
     if (!(megabytes > 0)) return;
-    const today = dayFile(new Date());
-    const days = list(root).filter(name => DAY_NAME.test(name) && name !== today).map(name => {
+    const today = localDayKey(new Date());
+    const byDay = new Map<string, { files: string[]; size: number }>();
+    for (const name of list(root)) {
+      const legacy = DAY_NAME.exec(name);
+      const trace = TRACE_NAME.exec(name);
+      const day = legacy ? `${legacy[1]}-${legacy[2]}-${legacy[3]}` : trace ? trace[1] : '';
+      if (!day || day === today) continue;
       const file = join(root, name);
       let size = 0;
       try { size = statSync(file).size; } catch { /* 刚被删掉 */ }
-      return { file, name, size };
-    }).sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-    let total = days.reduce((sum, day) => sum + day.size, 0);
-    const limit = megabytes * 1024 * 1024;
-    while (total > limit && days.length) {
-      const oldest = days.shift()!;
-      drop(oldest.file);
-      total -= oldest.size;
+      const group = byDay.get(day) ?? { files: [], size: 0 };
+      group.files.push(file);
+      group.size += size;
+      byDay.set(day, group);
     }
+    const days = [...byDay.entries()].sort((left, right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
+    let total = days.reduce((sum, [, group]) => sum + group.size, 0);
+    const limit = megabytes * 1024 * 1024;
+    for (const [, group] of days) {
+      if (total <= limit) break;
+      for (const file of group.files) drop(file);
+      total -= group.size;
+    }
+  }
+
+  /** 只留仍被存活轨迹段引用的 CAS 截图（shots/blobs/<sha>.png）。 */
+  function sweepBlobs(): void {
+    try {
+      const refs: string[] = [];
+      for (const segment of traceSegments()) {
+        try { for (const record of readTraceFile(segment.file)) if (record.shot) refs.push(record.shot); }
+        catch { /* 坏段不拖累清理 */ }
+      }
+      gcVisualBlobs(root, refs);
+    } catch (error) { log(`旧截图没清掉：${errorText(error)}`); }
   }
 
   /** 保留策略：启动一次，之后最多每分钟一次。 */
@@ -366,8 +525,11 @@ export function createAudit(options: AuditOptions = {}): Audit {
       const settings = readAppearance().auditLog;
       pruneDays(settings.retentionDays);
       pruneShots(settings.maxScreenshotsMB);
+      try { archiveDueSegments(root); } catch (error) { log(`轨迹段没归档：${errorText(error)}`); }
+      if (traceState && !existsSync(join(root, `trace-${traceState.day}.${traceState.seq}.trc`))) traceState = null;
       pruneEntries(settings.maxEntries);
       pruneTotal(settings.maxLogMB);
+      sweepBlobs();
     } catch (error) { log(`审计清理没做完：${errorText(error)}`); }
   }
 
@@ -389,7 +551,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
         const shot = entry.image && settings.screenshots ? keep(at, entry.image) : '';
         const result = concealResult(entry.tool, entry.action, entry.result);
         const { session, turn } = identity();
-        const line = {
+        const record: AuditRecord = {
           at: localIso(at), session, turn, tool: entry.tool, action: entry.action, app: entry.app,
           exe: entry.exe ?? '', title: entry.title ?? '',
           x: entry.x ?? null, y: entry.y ?? null, x2: entry.x2 ?? null, y2: entry.y2 ?? null,
@@ -398,9 +560,11 @@ export function createAudit(options: AuditOptions = {}): Audit {
           direction: entry.direction ?? '', seconds: entry.seconds ?? 0,
           ok: entry.ok === true, result, reason: reason ?? '', shot,
         };
-        try { appendFileSync(join(root, dayFile(at)), `${JSON.stringify(line)}\n`, 'utf8'); }
+        if (typeof entry.mode === 'string' && entry.mode !== '') record.mode = entry.mode;
+        if (entry.sessionId !== undefined) record.sessionId = entry.sessionId;
+        try { writeTrace(record, at); }
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
-        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '' });
+        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '' });
         if (live.length > LIVE_ROWS) live = live.slice(-LIVE_ROWS);
         flush();
         if (Date.now() - lastClean >= CLEAN_MS) { lastClean = Date.now(); clean(); }

@@ -26,7 +26,7 @@ function Import-PackagedHelper {
     if ($manifest.schemaVersion -ne 1 -or $manifest.runtime -ne 'netfx-clr4') { throw 'Unsupported native manifest or runtime.' }
     $entry = $manifest.helpers.$Name
     if ($null -eq $entry -or $entry.sourceHash -cne (Get-NativeSourceHash $Source)) { throw 'Helper source changed; rebuild native artifacts.' }
-    if ($Name -cnotmatch '^(native|ocr|clipboard|takeover)$' -or $entry.file -cne "wcu-$Name-netfx.dll") { throw 'Invalid helper filename.' }
+    if ($Name -cnotmatch '^(native|ocr|clipboard|takeover|win32|session)$' -or $entry.file -cne "wcu-$Name-netfx.dll") { throw 'Invalid helper filename.' }
     $file = Join-Path (Join-Path $Root 'native') $entry.file
     if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Native helper DLL is a reparse point.' }
     $bytes = [IO.File]::ReadAllBytes($file)

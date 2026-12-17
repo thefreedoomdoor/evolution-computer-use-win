@@ -39,7 +39,7 @@ export const name = 'evolution-computer-use';
 export const inject = ['tools'];
 
 export interface PluginConfig {
-  desktopMode?: 'off' | 'background' | 'foreground';
+  desktopMode?: 'off' | 'background' | 'session' | 'foreground';
   overlayEnabled?: boolean;
   /** Lazy tool schema: list only computer_use/desktop_mode until the agent loads the catalog. Default on; set false to list everything up front. */
   lazyTools?: boolean;
@@ -59,7 +59,7 @@ export function bridgeConfig(config: PluginConfig = {}, runtime: Record<string, 
     serverName: 'evolution-computer-use',
     transport: 'stdio' as const,
     command: process.execPath,
-    // CLI 只认 `--desktop off|background|foreground`（不读 EVOLUTION_DESKTOP_MODE），所以模式必须走参数。
+    // CLI 只认 `--desktop off|background|session|foreground`（不读 EVOLUTION_DESKTOP_MODE），所以模式必须走参数。
     args: [
       fileURLToPath(new URL('./cli.js', import.meta.url)),
       'serve',

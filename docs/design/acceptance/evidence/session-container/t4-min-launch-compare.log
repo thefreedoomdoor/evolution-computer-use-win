@@ -1,0 +1,33 @@
+MIN hwnd=24315252 label=launch-compare
+--- PROBE (plain child) ---
+P1: PROBE_DPI procOk=True oldThread=2147483682
+P1: PROBE pid=35612 hwnd=24315252 name=UIA Check action=none
+P1: PROBE_ROOT name=[UIA Min] type=ControlType.Window class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 framework=WinForm enabled=True offscreen=False hwnd=24315252
+P1: PROBE_DESCENDANTS count=2
+P1: PROBE_EL name=[] type=ControlType.Pane class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=10160644 enabled=True focusable=False offscreen=False
+P1: PROBE_EL name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=3804128 enabled=True focusable=False offscreen=False
+P1: --- RAW WALK ---
+P1: PROBE_RAW path=/0 name=[] type=ControlType.Pane class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 hwnd=10160644 enabled=True
+P1: PROBE_RAW path=/0/0 name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 hwnd=3804128 enabled=True
+P1: PROBE_TARGET name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=3804128 enabled=True focusable=False offscreen=False rect=81,104,200,24
+P1: PROBE_PATTERNS=
+P1: PROBE_HAS_TOGGLE=False
+P1: PROBE_DONE
+--- PROBE (helper-style launch) ---
+P2: PROBE_DPI procOk=True oldThread=2147483682
+P2: PROBE pid=35784 hwnd=24315252 name=UIA Check action=none
+P2: PROBE_ROOT name=[UIA Min] type=ControlType.Window class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 framework=WinForm enabled=True offscreen=False hwnd=24315252
+P2: PROBE_DESCENDANTS count=2
+P2: PROBE_EL name=[] type=ControlType.Pane class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=10160644 enabled=True focusable=False offscreen=False
+P2: PROBE_EL name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=3804128 enabled=True focusable=False offscreen=False
+P2: --- RAW WALK ---
+P2: PROBE_RAW path=/0 name=[] type=ControlType.Pane class=WindowsForms10.Window.8.app.0.3e9fc1f_r8_ad1 hwnd=10160644 enabled=True
+P2: PROBE_RAW path=/0/0 name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 hwnd=3804128 enabled=True
+P2: PROBE_TARGET name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1 framework=WinForm hwnd=3804128 enabled=True focusable=False offscreen=False rect=81,104,200,24
+P2: PROBE_PATTERNS=
+P2: PROBE_HAS_TOGGLE=False
+P2: PROBE_DONE
+HELPER_LIST={"id":1,"data":{"uia":{"hwnd":24315252,"name":"UIA Min","count":7,"truncated":false,"elements":[{"ref":"0/0","role":"CheckBox","name":"UIA Check","automationId":"3804128","className":"WindowsForms10.BUTTON.app.0.3e9fc1f_r8_ad1","enabled":true,"offscreen":false,"patterns":["Toggle"],"x":81,"y":104,"width":200,"height":24},{"ref":"1","role":"TitleBar","name":"UIA Min","automationId":"TitleBar","className":"","enabled":true,"offscreen":false,"patterns":[],"x":68,"y":68,"width":444,"height":23},{"ref":"1/0","role":"MenuBar","name":"系统菜单栏","automationId":"","className":"","enabled":true,"offscreen":false,"patterns":[],"x":68,"y":68,"width":22,"height":22},{"ref":"1/0/0","role":"MenuItem","name":"系统","automationId":"Item 1","className":"","enabled":true,"offscreen":false,"patterns":["ExpandCollapse"],"x":68,"y":68,"width":22,"height":22},{"ref":"1/1","role":"Button","name":"最小化","automationId":"Minimize","className":"","enabled":true,"offscreen":false,"patterns":["Invoke"],"x":373,"y":61,"width":47,"height":30},{"ref":"1/2","role":"Button","name":"最大化","automationId":"Maximize","className":"","enabled":true,"offscreen":false,"patterns":["Invoke"],"x":420,"y":61,"width":46,"height":30},{"ref":"1/3","role":"Button","name":"关闭","automationId":"Close","className":"","enabled":true,"offscreen":false,"patterns":["Invoke"],"x":466,"y":61,"width":47,"height":30}]}}}
+HELPER_REF=0/0
+HELPER_TOGGLE={"id":2,"data":{"uia":{"op":"toggle","ref":"0/0","name":"UIA Check","role":"CheckBox","patterns":["Toggle"],"gone":false,"focusStolen":false}}}
+HELPER_AFTER checked=True

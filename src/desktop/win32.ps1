@@ -7,7 +7,7 @@
 param([string]$Pipe = '', [string]$Key = '')
 $ErrorActionPreference = 'Stop'
 
-Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition @'
+$win32Source = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -308,6 +308,7 @@ public static class Desk {
     RECT r; if (!GetWindowRect(w, out r)) return false;
     int width = r.R - r.L, height = r.B - r.T;
     parkedRects[hwnd] = r;
+    UiaTouchWindow(hwnd);
     int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77); // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
     // SWP_NOSIZE(1) | SWP_NOZORDER(4) | SWP_NOACTIVATE(16): move only, never steal the foreground.
     return SetWindowPos(w, IntPtr.Zero, vx - width - 100, vy - 100, 0, 0, 0x0001 | 0x0004 | 0x0010);
@@ -673,15 +674,71 @@ public static class Desk {
 
   /** What a ref pointed at when it was last listed: enough to find the same control again after the tree shifted. */
   public class UiaIdent { public string automationId; public string name; public string role; }
-  /** ref → identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
+  /** ref -> identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
   static readonly Dictionary<long, Dictionary<string, UiaIdent>> uiaIdentities = new Dictionary<long, Dictionary<string, UiaIdent>>();
-  /** Serializes the ref→identity map across the per-call STA workers: one abandoned on timeout may still be walking it. */
+  /** Serializes the ref->identity map across the per-call STA workers: one abandoned on timeout may still be walking it. */
   static readonly object uiaGate = new object();
   /** Circuit breaker: consecutive UIA timeouts per window, and a short cooldown once they pile up. */
   static readonly Dictionary<long, int> uiaTimeouts = new Dictionary<long, int>();
   static readonly Dictionary<long, DateTime> uiaCooldownUntil = new Dictionary<long, DateTime>();
   const int UiaTimeoutLimit = 2;
   const int UiaCooldownMs = 30000;
+  /** Global cap of timed-out UIA STA threads still stuck in a COM call; past it no new UIA thread is started. */
+  const int MaxHungUiaThreads = 4;
+  /** How many windows the per-hwnd UIA caches may hold; the least recently used ones are dropped first. */
+  const int UiaWindowLimit = 128;
+  static readonly List<long> uiaWindowOrder = new List<long>();
+  static int hungUiaThreads = 0;
+
+  sealed class UiaThreadState { public bool done; public bool hung; }
+
+  /** Marks a window as most recently used in the LRU order PruneStaleWindows trims. */
+  static void UiaTouchWindow(long hwnd) {
+    lock (uiaGate) {
+      uiaWindowOrder.Remove(hwnd);
+      uiaWindowOrder.Add(hwnd);
+    }
+  }
+
+  /** Drops every cached trace of one window. Caller holds uiaGate; true when anything was dropped. */
+  static bool UiaDropWindow(long hwnd) {
+    bool dropped = uiaWindowOrder.Remove(hwnd);
+    if (uiaIdentities.Remove(hwnd)) dropped = true;
+    if (uiaTimeouts.Remove(hwnd)) dropped = true;
+    if (uiaCooldownUntil.Remove(hwnd)) dropped = true;
+    if (parkedRects.Remove(hwnd)) dropped = true;
+    return dropped;
+  }
+
+  /**
+   * Drops entries for windows that no longer exist (IsWindow false) from uiaIdentities, uiaTimeouts,
+   * uiaCooldownUntil and parkedRects, then evicts least-recently-used windows beyond the 128-window cap.
+   * Called at the start of every Uia call so a long-running helper cannot accumulate handles forever.
+   */
+  public static int PruneStaleWindows() {
+    lock (uiaGate) {
+      int dropped = 0;
+      var seen = new HashSet<long>();
+      var candidates = new List<long>();
+      foreach (long hwnd in uiaWindowOrder) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaIdentities.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaTimeouts.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaCooldownUntil.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in parkedRects.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in candidates) {
+        if (!IsWindow(new IntPtr(hwnd))) {
+          if (UiaDropWindow(hwnd)) dropped += 1;
+        } else if (!uiaWindowOrder.Contains(hwnd)) {
+          uiaWindowOrder.Add(hwnd);
+        }
+      }
+      while (uiaWindowOrder.Count > UiaWindowLimit) {
+        UiaDropWindow(uiaWindowOrder[0]);
+        dropped += 1;
+      }
+      return dropped;
+    }
+  }
 
   static void UiaRemember(long hwnd, string refPath, string automationId, string name, string role) {
     lock (uiaGate) {
@@ -798,7 +855,21 @@ public static class Desk {
       }
       else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
       else if (op == "select") ((SelectionItemPattern)pattern).Select();
-      else if (op == "toggle") ((TogglePattern)pattern).Toggle();
+      else if (op == "toggle") {
+        int toggleNative = 0; bool toggleNativeControl = false;
+        try {
+          toggleNative = now.NativeWindowHandle;
+          var toggleType = now.ControlType;
+          toggleNativeControl = toggleType == ControlType.CheckBox || toggleType == ControlType.Button;
+        } catch (Exception) { }
+        // A windowed checkbox/button: WinForms CheckBox has no native UIA peer for TogglePattern; its Toggle() is the
+        // UIA MSAA proxy (MS.Internal.AutomationProxies.WindowsButton.Invoke) calling SetFocus + SendInput. On a
+        // non-input desktop (WinSta0\exebox-*, foreground 0) SendInput fails and Toggle() throws InvalidOperationException
+        // 0x80131509. BM_CLICK is a window message: it toggles on any desktop without raising the window or moving focus.
+        // Controls without their own window fall back to TogglePattern.
+        if (toggleNative != 0 && toggleNativeControl) SendClickToControl(new IntPtr(toggleNative), 0x00F5, IntPtr.Zero, IntPtr.Zero);
+        else ((TogglePattern)pattern).Toggle();
+      }
       else if (op == "expand") ((ExpandCollapsePattern)pattern).Expand();
       else if (op == "collapse") ((ExpandCollapsePattern)pattern).Collapse();
       else ((ScrollItemPattern)pattern).ScrollIntoView();
@@ -808,9 +879,9 @@ public static class Desk {
     long foregroundAfter = 0;
     try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
     bool focusStolen = foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd;
-    // Invoke has a background-safe path (BM_CLICK / MSAA above); guard only its InvokePattern fallback. Other patterns
-    // (select/toggle/expand…) have no safe substitute — they still run, but report if they raised the window.
-    if (op == "invoke" && focusStolen) {
+    // Invoke and toggle have a background-safe path for windowed controls (BM_CLICK / MSAA above); guard only their
+    // pattern fallbacks. Other patterns (select/expand...) have no safe substitute -- they still run, but report.
+    if ((op == "invoke" || op == "toggle") && focusStolen) {
       throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;
@@ -929,7 +1000,10 @@ public static class Desk {
     Dictionary<string, object> result = null;
     Exception failure = null;
     string kind = op == null ? "" : op;
+    PruneStaleWindows();
+    UiaTouchWindow(hwnd);
     lock (uiaGate) {
+      if (hungUiaThreads >= MaxHungUiaThreads) throw new Exception("UIA \u5168\u5C40\u6EDE\u7559\u7EBF\u7A0B\u5DF2\u8FBE\u4E0A\u9650\uFF08" + MaxHungUiaThreads + " \u4E2A\uFF09\uFF0C\u4E0D\u518D\u65B0\u5EFA UIA \u7EBF\u7A0B\uFF1B\u6539\u7528 desktop shot \u770B\u622A\u56FE\u3001\u6309\u50CF\u7D20\u64CD\u4F5C\u3002");
       DateTime until;
       if (uiaCooldownUntil.TryGetValue(hwnd, out until)) {
         if (DateTime.UtcNow < until) {
@@ -939,9 +1013,16 @@ public static class Desk {
         uiaCooldownUntil.Remove(hwnd);
       }
     }
+    UiaThreadState threadState = new UiaThreadState();
     Thread worker = new Thread(delegate() {
       try { SetThreadDpiAwarenessContext(new IntPtr(-4)); result = UiaWork(hwnd, kind, refPath, value, max); }
       catch (Exception error) { failure = error; }
+      finally {
+        lock (uiaGate) {
+          threadState.done = true;
+          if (threadState.hung) hungUiaThreads -= 1;
+        }
+      }
     });
     worker.IsBackground = true;
     worker.SetApartmentState(ApartmentState.STA);
@@ -950,6 +1031,7 @@ public static class Desk {
     int joinMs = kind == "wait" ? (max <= 0 ? 5000 : (max > 10000 ? 10000 : max)) + 2000 : UiaTimeoutMs;
     if (!worker.Join(joinMs)) {
       lock (uiaGate) {
+        if (!threadState.done) { threadState.hung = true; hungUiaThreads += 1; }
         int count; uiaTimeouts.TryGetValue(hwnd, out count); count += 1; uiaTimeouts[hwnd] = count;
         if (count >= UiaTimeoutLimit) uiaCooldownUntil[hwnd] = DateTime.UtcNow.AddMilliseconds(UiaCooldownMs);
       }
@@ -962,6 +1044,22 @@ public static class Desk {
   }
 }
 '@
+$precompiled = $false
+$nativeLoader = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\native-loader.ps1'
+try {
+  if ([IO.File]::Exists($nativeLoader)) {
+    . $nativeLoader
+    if (Get-Command Import-PackagedHelper -ErrorAction SilentlyContinue) {
+      $precompiled = [bool](Import-PackagedHelper -Name win32 -Source $win32Source -Root (Split-Path -Parent $nativeLoader))
+    }
+  }
+} catch {
+  [Console]::Error.WriteLine('Precompiled win32 unavailable: ' + $_.Exception.Message + ' Falling back to source.')
+  $precompiled = $false
+}
+if (-not $precompiled) {
+  Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition $win32Source
+}
 
 [Desk]::Aware()
 $utf8 = New-Object System.Text.UTF8Encoding $false

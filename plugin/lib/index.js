@@ -18,6 +18,7 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { installActivity } from './activity.mjs';
+import { installForegroundSound } from './foreground-sound.mjs';
 import { createSettingsApi } from './routes.js';
 
 export const name = 'evolution-desktop-mode';
@@ -31,9 +32,9 @@ const require = createRequire(join(profile, 'package.json'));
 const Schema = require('@deepseek-ai/schemastery');
 
 export const Config = Schema.object({
-  desktopMode: Schema.union([Schema.const('off'), Schema.const('background'), Schema.const('foreground')])
+  desktopMode: Schema.union([Schema.const('off'), Schema.const('background'), Schema.const('session'), Schema.const('foreground')])
     .default('background')
-    .description('电脑操作模式：off=关闭；background=后台（只向目标窗口投递输入，不动用户的鼠标键盘）；foreground=前台（真实鼠标键盘，切过去会弹管理员授权）'),
+    .description('电脑操作模式：off=关闭；background=后台（只向目标窗口投递输入，不动用户的鼠标键盘）；session=子会话（在独立 Windows 子会话里用真实输入，不占用户主桌面）；foreground=前台（真实鼠标键盘，切过去会弹管理员授权）'),
   overlayEnabled: Schema.boolean().default(true).description('右上角思考/步骤浮窗：显示 Agent 正在想什么、正在做哪一步'),
   overlayPosition: Schema.union([Schema.const('top-right'), Schema.const('top-left'), Schema.const('bottom-right'), Schema.const('bottom-left')])
     .default('top-right').description('浮窗位置'),
@@ -118,6 +119,12 @@ export function apply(ctx, config) {
         console.error('[evolution-desktop-mode] 刷新浮窗失败：', error);
       }
     });
+  }
+
+  try {
+    installForegroundSound(ctx, { dataDir: api.dataDir });
+  } catch (error) {
+    console.error('[evolution-desktop-mode] 提示音监听启动失败：', error);
   }
 
   const register = (sctx) => {

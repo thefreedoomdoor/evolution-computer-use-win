@@ -111,9 +111,14 @@ default below.
 `app:<name the agent opened>`; the first match wins. `mode` overrides the
 global desktop mode for operations on that program: `foreground` means the
 server asks for the administrator helper (UAC) before the operation and fails
-the operation if the user declines; `background` means it drops to background
-mode for the operation. Operations on programs without a policy use the global
-mode. The global mode itself stays whatever the user picked.
+the operation if the user declines; `session` means the operation runs in the
+child-session container (it never falls back to the main desktop); `background`
+means it drops to background mode for the operation. Operations on programs
+without a policy use the global mode. The global mode itself stays whatever the
+user picked: `off`, `background`, `session` or `foreground` (the four mode cards
+in the settings page). `session` needs the session environment to be ready and
+an administrator acknowledgement; `/session/status` reports readiness and
+`/session/repair` is the guarded one-click fix (it always posts `confirm:true`).
 
 ## audit-YYYY-MM-DD.jsonl (one JSON object per line, written by the server)
 
@@ -126,19 +131,32 @@ mode. The global mode itself stays whatever the user picked.
 * `reason`: the `reason` the agent supplied for this step when present,
   otherwise the last reasoning text from `activity.json`, trimmed to 500 chars.
 
+## Trace files and visual diff blobs (written by the server)
+
+Under the same audit directory the server also writes:
+
+* `trace-YYYY-MM-DD.<seq>.trc` — newline-delimited JSON frames (version 1). Each line is a JSON array: `["h",1,"<local ISO time>"]` header, `["c",cid,{context}]` context frame, `["z","+08:00"]` offset change and `["a",dt,cid,op,args,ok,durMs,shot,reason,result]` action frame. Contexts and args are sparse; `decodeTrace` restores the 23 fields of `audit-YYYY-MM-DD.jsonl`.
+* `trace-YYYY-MM-DD.<seq>.trc.gz` — a gzip-compressed inactive segment once an active segment reaches 512 KiB or 2048 steps. Readers accept both forms; `trace export` streams either without reading the whole file into one string.
+* `shots/blobs/<16 hex>.<ext>` — content-addressed blobs for visual diff storage (`.rgba` raw frames, and screenshot blobs). References are relative to the audit directory, like `shot`.
+* `session-control.json` (data directory) — only while a child session is alive: `{version:1,pid,port,token,updatedAt}` describing the loopback session-control bridge; removed when the session stops.
+
+CLI entry points: `trace export [--date YYYY-MM-DD] [--format jsonl|md]` streams the day's trace back to audit jsonl (the default, same fields as the legacy file) or a readable Markdown replay; `trace distill [--date ...] [--where desktop|screen|session] [--session id] [--tool name] [--name ...]` distils successful desktop trace rows into an editable procedure draft JSON; `trace visual --frames <dir> --width W --height H [--interval N] [--persist] [--step N --out file.rgba]` builds and verifies a visual diff timeline from sorted `*.rgba` frames, optionally stores keyframes and dirty-rect patches in the CAS, and prints the JSON manifest.
+
+The `audit-YYYY-MM-DD.jsonl` layout is unchanged for plain desktop steps; trace files are an additional representation and old readers never require them. A step executed in a child-session container (`mode: "session"`) also carries `mode` and `sessionId` in its context frame, in the exported jsonl and on the 9th column of `audit-live.tsv`; `trace export --format md` prints a `- 通道：子会话容器 #<id>` line. Old 23-field records never grow those keys.
+
 ## audit-live.tsv (written by the server for the audit window)
 
 One entry per line, newest last, at most 40 lines, tab-separated, no tabs or
 newlines inside fields (replace with spaces). Columns:
 
 ```
-at<TAB>ok<TAB>action<TAB>app<TAB>detail<TAB>reason<TAB>shot
+at<TAB>ok<TAB>action<TAB>app<TAB>detail<TAB>reason<TAB>shot<TAB>hwnd<TAB>mode
 ```
 
 `at` is `HH:mm:ss`; `ok` is `1` or `0`; `detail` is a human phrase such as
 `点击 (412,238)`, `双击 (412,238)`, `右键 (412,238)`, `拖动 (12,34)→(90,120)`,
 `按键 Ctrl+S`, `输入 12 个字`, `滚动 ↓`, `打开 微信`, `关闭 记事本`, `截图`;
-`shot` is the path relative to the audit directory (empty allowed). The file is
+`shot` is the path relative to the audit directory (empty allowed); `hwnd` is the bound target window handle (empty when none); `mode` is the execution channel such as `session` (empty for plain desktop steps). Older rows with fewer columns are padded with empty cells when loaded. The file is
 rewritten atomically (write `.tmp` then rename) after every entry.
 
 ## Stop and failure semantics (unchanged)

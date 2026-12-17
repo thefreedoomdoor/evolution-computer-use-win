@@ -168,8 +168,9 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
  */
 async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal): Promise<RunResult> {
   let outwardDone = false;
-  // On the whole screen the agent's positions are pixels of a picture of it: one is taken first, so they are measured on this screen.
-  if (procedure.where === 'screen') await hands.act({ action: 'shot' });
+  // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
+  // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
+  if (procedure.where === 'screen' || procedure.where === 'session') await hands.act({ action: 'shot' });
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
     const outward = 'outward' in step && step.outward === true;

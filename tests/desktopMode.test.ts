@@ -1,10 +1,11 @@
-// The three states the user's computer can be in, and the switch between them, without ever starting a real helper.
+// The four states the user's computer can be in, and the switch between them, without ever starting a real helper.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
+import { DESKTOP_MODES, isDesktopMode } from '../src/desktop/mode.ts';
 
 const browser = () => ({
   run: async () => '', scratch: async () => '', show: async () => {},
@@ -37,6 +38,14 @@ function harness(t: test.TestContext, options: { refuseForeground?: string } = {
 }
 
 const tool = (computer: ReturnType<typeof createComputerUse>, name: string) => computer.tools().find(entry => entry.name === name);
+
+test('the four desktop modes are exactly off, background, session, foreground', () => {
+  assert.deepEqual([...DESKTOP_MODES], ['off', 'background', 'session', 'foreground']);
+  for (const mode of DESKTOP_MODES) assert.equal(isDesktopMode(mode), true);
+  assert.equal(isDesktopMode('session'), true);
+  assert.equal(isDesktopMode('screen'), false);
+  assert.equal(isDesktopMode(undefined), false);
+});
 
 test('off is where it starts: no helper, the switch offered, nothing to act with', async t => {
   const { computer, counters } = harness(t);
@@ -132,6 +141,9 @@ test('through the tool, foreground needs the user: no confirm, no UAC prompt', a
 test('through the tool, an unknown mode is refused and changes nothing', async t => {
   const { computer } = harness(t);
   await computer.setDesktopMode('background');
-  await assert.rejects(computer.call('desktop_mode', { mode: 'screen' }), /mode 只能是 off、background、foreground/);
+  await assert.rejects(computer.call('desktop_mode', { mode: 'screen' }), (error: unknown) => {
+    assert.equal((error as Error).message, 'mode 只能是 off、background、session、foreground');
+    return true;
+  });
   assert.equal(computer.desktopMode(), 'background');
 });

@@ -6,10 +6,25 @@
  * 所有写盘都走 settings.js 的原子写，任何错误都回 { ok:false, message }，不往外抛。
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  FOREGROUND_SOUND_PRESETS,
+  FOREGROUND_SOUND_UPLOAD_MAX_CHARS,
+  customForegroundSoundPath,
+  decodeCustomSoundUpload,
+  foregroundSoundSettingsPath,
+  hasCustomForegroundSound,
+  latestForegroundCue,
+  normalizeForegroundSoundSettings,
+  readForegroundSoundSettings,
+  resolveForegroundSoundFile,
+  saveCustomForegroundSound,
+  sniffWav,
+  writeForegroundSoundSettings,
+} from './foreground-sound.mjs';
 import {
   FONT_EXTENSIONS,
   FONT_MAX_BYTES,
@@ -31,7 +46,7 @@ import {
   validatePoliciesPayload,
 } from './settings.js';
 
-const MODES = ['off', 'background', 'foreground'];
+const MODES = ['off', 'background', 'session', 'foreground'];
 const SCRIPT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const WINDOWS_SCRIPT = join(SCRIPT_DIR, 'window-picker.ps1');
 const FONTS_SCRIPT = join(SCRIPT_DIR, 'fonts.ps1');
@@ -182,6 +197,8 @@ function atomicWriteFile(file, buffer) {
  * options.config：插件 Config 的值（文件缺失时的兜底默认）；
  * options.dataDir：覆盖数据目录（测试用）；
  * options.onOverlayChanged：浮窗设置写完后的回调（activity.mjs 需要 publish）。
+ * options.sessionEnv：测试注入子会话环境模块（默认懒加载 build 产物 lib/desktop/sessionEnv.js）。
+   * options.sessionControl：宿主注入的活动子会话控制（preview(visible), stop()）；没有子会话时不要传。
  */
 export function createSettingsApi(options) {
   const opts = options || {};
@@ -193,6 +210,7 @@ export function createSettingsApi(options) {
   const policiesFile = join(dataDir, 'app-policies.json');
   const fontsDir = join(dataDir, 'fonts');
   const activityFile = join(dataDir, 'activity.json');
+  const foregroundSoundFile = foregroundSoundSettingsPath(dataDir);
 
   let notify = typeof opts.onOverlayChanged === 'function' ? opts.onOverlayChanged : () => {};
 
@@ -408,7 +426,7 @@ export function createSettingsApi(options) {
       return;
     }
     if (!MODES.includes(mode)) {
-      writeJson(res, 400, { ok: false, message: 'mode 只能是 off、background、foreground' });
+      writeJson(res, 400, { ok: false, message: 'mode 只能是 off、background、session、foreground' });
       return;
     }
     try {
@@ -624,6 +642,240 @@ export function createSettingsApi(options) {
     writeJson(res, 200, { ok: true, value: checked.value });
   }
 
+  /** 子会话环境模块：默认懒加载 build 产物；测试用 options.sessionEnv 注入，不跑真实探测/修复。 */
+  async function sessionEnvModule() {
+    const injected = opts.sessionEnvModule || opts.sessionEnv;
+    if (injected) return injected;
+    return import('../../lib/desktop/sessionEnv.js');
+  }
+
+  async function sessionStatusRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      writeJson(res, 405, { ok: false, message: 'method not allowed' });
+      return;
+    }
+    // GET 不在 guarded 的写方法跨站检查里，这里自己补上：sub-session 状态也只在同源下可读。
+    if (!sameOrigin(req)) {
+      writeJson(res, 403, { ok: false, message: '拒绝跨站请求' });
+      return;
+    }
+    try {
+      const mod = await sessionEnvModule();
+      const report = await mod.probeSessionEnv();
+      writeJson(res, 200, { ok: true, value: report });
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境检查失败：' + messageOf(error) });
+    }
+  }
+
+  async function sessionRepairRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') {
+      writeJson(res, 405, { ok: false, message: 'method not allowed' });
+      return;
+    }
+    if (!sameOrigin(req)) {
+      writeJson(res, 403, { ok: false, message: '拒绝跨站请求' });
+      return;
+    }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) {
+      writeJson(res, body.status || 400, { ok: false, message: body.message });
+      return;
+    }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' });
+      return;
+    }
+    let mod;
+    try {
+      mod = await sessionEnvModule();
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境模块加载失败：' + messageOf(error) });
+      return;
+    }
+    // 显式 confirm:true 门禁：缺 confirm / 不是布尔 true 都在调用 repairSessionEnv 前拒绝。
+    if (payload.confirm !== true) {
+      writeJson(res, 400, { ok: false, status: 'refused', message: mod.SESSION_ENV_CONFIRM_REQUIRED_MESSAGE });
+      return;
+    }
+    const frameRate = payload.frameRate;
+    if (frameRate !== undefined && frameRate !== 30 && frameRate !== 60 && frameRate !== 120) {
+      writeJson(res, 400, { ok: false, message: 'frameRate 只能是 30、60 或 120' });
+      return;
+    }
+    try {
+      const args = { confirm: true, ...(frameRate === undefined ? {} : { frameRate }) };
+      const result = await mod.repairSessionEnv(args);
+      writeJson(res, 200, { ok: Boolean(result.ok), status: result.status, message: result.message, value: result });
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境修复失败：' + messageOf(error) });
+    }
+  }
+
+  /** 子会话预览/停止：活动子会话归 computer.ts 的 sessionHost 所有。options.sessionControl 是测试注入；
+   * 生产里在同一个 dataDir 的 session-control.json 描述符找到 CLI 进程起的本机控制桥。 */
+  async function sessionControlOf() {
+    if (opts.sessionControl) return opts.sessionControl;
+    if (typeof opts.sessionControlResolver === 'function') {
+      try { return await opts.sessionControlResolver({ dataDir }); } catch { return undefined; }
+    }
+    try {
+      const mod = await import('../../lib/desktop/sessionControl.js');
+      if (typeof mod.resolveSessionControl !== 'function') return undefined;
+      return await mod.resolveSessionControl({ dataDir });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function sessionPreviewRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: '拒绝跨站请求' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+    if (typeof payload.visible !== 'boolean') { writeJson(res, 400, { ok: false, message: 'visible 必须是布尔值' }); return; }
+    const hasFps = payload.fps !== undefined;
+    if (hasFps && (typeof payload.fps !== 'number' || !Number.isInteger(payload.fps) || (payload.fps !== 0 && payload.fps !== 30 && payload.fps !== 60 && payload.fps !== 120))) {
+      writeJson(res, 400, { ok: false, message: '预览帧率非法：只允许 0、30、60、120。' });
+      return;
+    }
+    const control = await sessionControlOf();
+    if (!control || typeof control.preview !== 'function') {
+      writeJson(res, 400, { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+      return;
+    }
+    try {
+      const value = hasFps ? await control.preview(payload.visible, payload.fps) : await control.preview(payload.visible);
+      writeJson(res, 200, { ok: true, value });
+    } catch (error) {
+      writeJson(res, 400, { ok: false, status: 'invalid-state', message: '子会话预览失败：' + messageOf(error) });
+    }
+  }
+
+  async function sessionStopRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: '拒绝跨站请求' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+    if (payload.confirm !== true) { writeJson(res, 400, { ok: false, status: 'refused', message: '停止子会话需要明确确认：请带 confirm: true。' }); return; }
+    const control = await sessionControlOf();
+    if (!control || typeof control.stop !== 'function') {
+      writeJson(res, 400, { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+      return;
+    }
+    try {
+      const result = await control.stop();
+      writeJson(res, 200, { ok: Boolean(result?.ok ?? true), ...(result?.status === undefined ? {} : { status: result.status }), ...(result?.message === undefined ? {} : { message: result.message }), value: result });
+    } catch (error) {
+      writeJson(res, 400, { ok: false, status: 'invalid-state', message: '子会话停止失败：' + messageOf(error) });
+    }
+  }
+
+  /** “需要前台操作”提示音：读设置、改设置、取当前音频、探测 cue、上传自定义 WAV。 */
+  async function foregroundSoundRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    if (method === 'GET') {
+      const since = Number(url.searchParams.get('since') || 0);
+      const cue = latestForegroundCue(dataDir, Number.isFinite(since) ? since : 0);
+      const settings = readForegroundSoundSettings(dataDir);
+      writeJson(res, 200, {
+        ok: true,
+        value: {
+          settings,
+          presets: FOREGROUND_SOUND_PRESETS,
+          hasCustom: hasCustomForegroundSound(dataDir),
+          cue: cue || null,
+        },
+      });
+      return;
+    }
+    if (method === 'POST') {
+      const body = await readBody(req, SMALL_BODY);
+      if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+      const value = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : null;
+      if (!value) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+      if (value.mode === 'custom' && !hasCustomForegroundSound(dataDir)) {
+        writeJson(res, 400, { ok: false, message: '还没有上传自定义提示音，请先选择 WAV 文件上传。' });
+        return;
+      }
+      if (value.volume !== undefined && (typeof value.volume !== 'number' || !Number.isFinite(value.volume) || value.volume < 0 || value.volume > 1)) {
+        writeJson(res, 400, { ok: false, message: '音量必须在 0 到 1 之间。' });
+        return;
+      }
+      if (value.mode !== undefined && !['builtin', 'custom'].includes(value.mode)) {
+        writeJson(res, 400, { ok: false, message: 'mode 只能是 builtin 或 custom。' });
+        return;
+      }
+      let next;
+      try {
+        next = writeForegroundSoundSettings(dataDir, { ...readForegroundSoundSettings(dataDir), ...value });
+      } catch (error) {
+        console.error('[evolution-desktop-mode] 写 foreground-sound.json 失败：', error);
+        writeJson(res, 500, { ok: false, message: '写入提示音设置失败：' + messageOf(error) });
+        return;
+      }
+      writeJson(res, 200, { ok: true, value: next, presets: FOREGROUND_SOUND_PRESETS, hasCustom: hasCustomForegroundSound(dataDir) });
+      return;
+    }
+    writeJson(res, 405, { ok: false, message: 'method not allowed' });
+  }
+
+  async function foregroundSoundAudioRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    const wanted = url.searchParams.get('preset');
+    const settings = readForegroundSoundSettings(dataDir);
+    let file;
+    if (wanted) {
+      const preset = FOREGROUND_SOUND_PRESETS.find((item) => item.id === wanted);
+      if (!preset) { writeJson(res, 404, { ok: false, message: '没有这个内置提示音。' }); return; }
+      file = resolveForegroundSoundFile(dataDir, { ...settings, mode: 'builtin', preset: preset.id }).file;
+    } else {
+      file = resolveForegroundSoundFile(dataDir, settings).file;
+    }
+    let buffer;
+    try {
+      buffer = existsSync(file) ? readFileSync(file) : null;
+    } catch { buffer = null; }
+    if (!buffer) { writeJson(res, 404, { ok: false, message: '提示音文件不存在。' }); return; }
+    res.statusCode = 200;
+    res.setHeader('content-type', 'audio/wav');
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-length', String(buffer.length));
+    res.end(buffer);
+  }
+
+  async function foregroundSoundUploadRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, FOREGROUND_SOUND_UPLOAD_MAX_CHARS + SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const decoded = decodeCustomSoundUpload(body.value);
+    if (!decoded.ok) { writeJson(res, 400, { ok: false, message: decoded.reason }); return; }
+    const check = sniffWav(decoded.buffer);
+    if (!check.ok) { writeJson(res, 400, { ok: false, message: check.reason }); return; }
+    try {
+      const saved = saveCustomForegroundSound(dataDir, decoded.buffer);
+      if (!saved.ok) { writeJson(res, 400, { ok: false, message: saved.reason }); return; }
+      const settings = writeForegroundSoundSettings(dataDir, { ...readForegroundSoundSettings(dataDir), mode: 'custom' });
+      writeJson(res, 200, { ok: true, value: { settings, bytes: saved.bytes, durationMs: saved.durationMs }, presets: FOREGROUND_SOUND_PRESETS, hasCustom: true });
+    } catch (error) {
+      console.error('[evolution-desktop-mode] 保存自定义提示音失败：', error);
+      writeJson(res, 500, { ok: false, message: '保存自定义提示音失败：' + messageOf(error) });
+    }
+  }
+
   const guarded = (handler) =>
     function guardedHandler(req, res) {
       const method = String(req.method || 'GET').toUpperCase();
@@ -649,6 +901,7 @@ export function createSettingsApi(options) {
     settingsFile,
     policiesFile,
     fontsDir,
+    foregroundSoundFile,
     init,
     currentMode,
     currentOverlay,
@@ -665,6 +918,13 @@ export function createSettingsApi(options) {
       { path: '/fonts/delete', handler: guarded(fontsDeleteRoute) },
       { path: '/apps', handler: guarded(appsRoute) },
       { path: '/policies', handler: guarded(policiesRoute) },
+      { path: '/session/status', handler: guarded(sessionStatusRoute) },
+      { path: '/session/repair', handler: guarded(sessionRepairRoute) },
+      { path: '/session/preview', handler: guarded(sessionPreviewRoute) },
+      { path: '/session/stop', handler: guarded(sessionStopRoute) },
+      { path: '/foreground-sound', handler: guarded(foregroundSoundRoute) },
+      { path: '/foreground-sound/audio', handler: guarded(foregroundSoundAudioRoute) },
+      { path: '/foreground-sound/upload', handler: guarded(foregroundSoundUploadRoute) },
     ],
   };
 }

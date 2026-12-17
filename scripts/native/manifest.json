@@ -22,6 +22,16 @@
                                      "file":  "wcu-takeover-netfx.dll",
                                      "sourceHash":  "854aaf6a64d7b714",
                                      "sha256":  "bb4472d4d57426c9d14613d6959f91a7807821f563ea7ac1e80d7cfcf39d29d9"
-                                 }
+                                 },
+                    "win32":  {
+                                  "file":  "wcu-win32-netfx.dll",
+                                  "sourceHash":  "c3e5a79ce8e7b4a2",
+                                  "sha256":  "b80becc617a582f6b3f136c532b2a1e1b2ced0e739d1c81ff7d4204ba2992ce8"
+                              },
+                    "session":  {
+                                    "file":  "wcu-session-netfx.dll",
+                                    "sourceHash":  "1b239333ab700278",
+                                    "sha256":  "287c056291de246d9e0fa8d735f7714122aa719c855f92cd64935beb72bad120"
+                                }
                 }
 }

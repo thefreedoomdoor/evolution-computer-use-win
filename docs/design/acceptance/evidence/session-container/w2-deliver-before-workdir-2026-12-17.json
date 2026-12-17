@@ -1,0 +1,37 @@
+{
+  "elapsed": 5790,
+  "res": {
+    "ok": false,
+    "tier": "service",
+    "elevated": false,
+    "pid": 0,
+    "errorCode": 1053,
+    "message": "CreateServiceW/StartServiceW failed with error 1053",
+    "attempts": [
+      {
+        "tier": "direct",
+        "ok": false,
+        "elevated": false,
+        "pid": 0,
+        "errorCode": 5,
+        "message": "Cannot launch a helper in child session 2 (WTSQueryUserToken and interactive process enumeration failed)."
+      },
+      {
+        "tier": "task",
+        "ok": false,
+        "elevated": false,
+        "pid": 0,
+        "errorCode": 5,
+        "message": "Cannot launch a helper in child session 2 (WTSQueryUserToken and interactive process enumeration failed)."
+      },
+      {
+        "tier": "service",
+        "ok": false,
+        "elevated": false,
+        "pid": 0,
+        "errorCode": 1053,
+        "message": "CreateServiceW/StartServiceW failed with error 1053"
+      }
+    ]
+  }
+}

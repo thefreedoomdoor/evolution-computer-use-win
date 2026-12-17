@@ -1,0 +1,29 @@
+{
+  "elapsed": 7373,
+  "res": {
+    "ok": true,
+    "tier": "task",
+    "elevated": true,
+    "pid": 45792,
+    "errorCode": 0,
+    "message": "Launched the child session helper elevated.",
+    "attempts": [
+      {
+        "tier": "direct",
+        "ok": false,
+        "elevated": false,
+        "pid": 0,
+        "errorCode": 5,
+        "message": "Cannot launch a helper in child session 2 (WTSQueryUserToken and interactive process enumeration failed)."
+      },
+      {
+        "tier": "task",
+        "ok": true,
+        "elevated": true,
+        "pid": 45792,
+        "errorCode": 0,
+        "message": "Launched the child session helper elevated."
+      }
+    ]
+  }
+}

@@ -1,0 +1,69 @@
+ M README.en.md
+ M README.md
+ M docs/design/appearance.md
+ M plugin/lib/client.js
+ M plugin/lib/index.js
+ M plugin/lib/routes.js
+ M plugin/lib/settings.js
+ M plugin/locale/en.json
+ M plugin/locale/zh.json
+ M scripts/native-loader.ps1
+ M scripts/native/manifest.json
+ M src/audit.ts
+ M src/cli.ts
+ M src/computer.ts
+ M src/desktop/desktop.ts
+ M src/desktop/inspect.ts
+ M src/desktop/mode.ts
+ M src/desktop/win32.ps1
+ M src/init.ts
+ M src/plugin.ts
+ M src/policies.ts
+ M src/procedures/format.ts
+ M src/procedures/messages.ts
+ M src/procedures/run.ts
+ M src/tools.ts
+ M tests/audit.test.ts
+ M tests/desktopBrowserSteer.test.ts
+ M tests/desktopMode.test.ts
+ M tests/desktopProcedure.test.ts
+ M tests/init.test.ts
+ M tests/messagesSink.test.ts
+ M tests/pluginPoliciesPerception.test.ts
+ M tests/pluginRoutes.test.ts
+ M tests/policiesPerception.test.ts
+?? %SystemDrive%/
+?? docs/design/acceptance/evidence/session-container/
+?? docs/design/acceptance/session-container-2026-12-16.md
+?? docs/design/session-container-architecture.md
+?? docs/design/session-container-delegation-plan.md
+?? scripts/build-native.ps1
+?? scripts/child-session-env.ps1
+?? scripts/child-session-frame-bridge.ps1
+?? scripts/child-session-host.ps1
+?? scripts/child-session-launch.ps1
+?? scripts/native/wcu-session-netfx.dll
+?? scripts/native/wcu-win32-netfx.dll
+?? src/desktop/session.ts
+?? src/desktop/sessionControl.ts
+?? src/desktop/sessionEnv.ts
+?? src/desktop/sessionHost.ts
+?? src/desktop/sessionLauncher.ts
+?? src/desktop/sessionPreview.ts
+?? src/desktop/sessionTracker.ts
+?? src/trace/
+?? tests/nativeLoader.test.ts
+?? tests/sessionAdapter.test.ts
+?? tests/sessionContainerWiring.test.ts
+?? tests/sessionEnv.test.ts
+?? tests/sessionEnvIntegration.test.ts
+?? tests/sessionEnvScript.test.ts
+?? tests/sessionFrameBuffer.test.ts
+?? tests/sessionHost.test.ts
+?? tests/sessionLauncher.test.ts
+?? tests/sessionTracker.test.ts
+?? tests/sessionWiringIntegration.test.ts
+?? tests/traceCodec.test.ts
+?? tests/traceVisualDiff.test.ts
+?? tests/wave3Integration.test.ts
+?? tests/win32LeakGuard.test.ts

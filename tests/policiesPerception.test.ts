@@ -6,7 +6,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { forgetPolicies, parsePolicies, policyPerception } from '../src/policies.ts';
+import { forgetPolicies, parsePolicies, policyMode, policyPerception } from '../src/policies.ts';
 import { inspectWindow } from '../src/desktop/inspect.ts';
 import type { Listed } from '../src/desktop/desktop.ts';
 
@@ -20,6 +20,17 @@ test('parsePolicies keeps a valid perception, drops a bad one, and still reads a
   assert.equal(parsed[0]!.perception, 'uia');
   assert.equal('perception' in parsed[1]!, false, 'an unknown perception is dropped, not guessed');
   assert.equal('perception' in parsed[2]!, false, 'a policy without perception is fine (old file)');
+});
+
+test('parsePolicies accepts the session mode and drops an unknown one', () => {
+  const parsed = parsePolicies({ apps: [
+    { match: 'exe:game.exe', label: '游戏', mode: 'session' },
+    { match: 'app:Old', label: '旧', mode: 'foreground' },
+    { match: 'exe:bad.exe', label: '坏', mode: 'screen' },
+  ] });
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0]!.mode, 'session');
+  assert.equal(parsed[1]!.mode, 'foreground');
 });
 
 test('policyPerception reads the file and matches exe/app case-insensitively, else nothing', () => {
@@ -36,6 +47,29 @@ test('policyPerception reads the file and matches exe/app case-insensitively, el
     assert.equal(policyPerception({ exe: 'NOTEPAD' }), 'uia', 'exe without .exe still matches');
     assert.equal(policyPerception({ app: 'browser' }), 'browser', 'app names match case-insensitively');
     assert.equal(policyPerception({ exe: 'other.exe' }), undefined, 'no match, no perception');
+  } finally {
+    delete process.env.EVOCU_POLICIES_FILE;
+    forgetPolicies();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('policyMode reads a session override, and a legacy file without session still matches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-policies-'));
+  const file = join(dir, 'app-policies.json');
+  writeFileSync(file, JSON.stringify({ apps: [
+    { match: 'exe:game.exe', label: '游戏', mode: 'session' },
+    { match: 'exe:notepad.exe', label: '记事本', mode: 'background' },
+    { match: 'app:Old', label: '旧', mode: 'foreground' },
+  ] }), 'utf8');
+  process.env.EVOCU_POLICIES_FILE = file;
+  forgetPolicies();
+  try {
+    assert.equal(policyMode({ exe: 'game.exe' }), 'session');
+    assert.equal(policyMode({ exe: 'GAME.EXE' }), 'session');
+    assert.equal(policyMode({ exe: 'notepad.exe' }), 'background');
+    assert.equal(policyMode({ app: 'old' }), 'foreground');
+    assert.equal(policyMode({ exe: 'other.exe' }), undefined);
   } finally {
     delete process.env.EVOCU_POLICIES_FILE;
     forgetPolicies();

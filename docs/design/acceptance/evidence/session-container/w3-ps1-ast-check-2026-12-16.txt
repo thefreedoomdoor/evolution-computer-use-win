@@ -1,0 +1,13 @@
+PowerShell AST parse + non-ASCII byte check for W3-changed/new .ps1 files (2026-12-16)
+
+scripts/build-native.ps1 err=0 nonascii=0
+scripts/child-session-env.ps1 err=0 nonascii=0
+scripts/child-session-frame-bridge.ps1 err=0 nonascii=0
+scripts/child-session-host.ps1 err=0 nonascii=0
+scripts/child-session-launch.ps1 err=0 nonascii=0
+scripts/native-loader.ps1 err=0 nonascii=0
+src/desktop/win32.ps1 err=0 nonascii=0
+CHANGED_PS1=7 BAD=0
+
+
+NOTE: repo-wide 28 .ps1 yielded 9 pre-existing files with non-ASCII (demo/desktop-demo.ps1, plugin/scripts/fonts.ps1, plugin/scripts/window-picker.ps1, scripts/scan-apps.ps1, scripts/selftest-holo.ps1, scripts/selftest-window.ps1, scripts/verify-background.ps1, scripts/windows-takeover.ps1, tests/fixtures/desktop-uia.ps1); none is W3-changed and all had AST errors=0. W3-relevant files all passed.

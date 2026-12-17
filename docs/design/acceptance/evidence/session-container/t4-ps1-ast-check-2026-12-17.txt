@@ -1,0 +1,3 @@
+file=D:\evolution-computer-use\src\desktop\win32.ps1
+NON_ASCII=0
+AST_ERRORS=0

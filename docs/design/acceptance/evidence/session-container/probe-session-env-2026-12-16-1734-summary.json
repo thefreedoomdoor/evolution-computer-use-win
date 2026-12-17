@@ -1,0 +1,13 @@
+{
+  "note": "2026-12-16 17:34 read-only probeSessionEnv key fields as recorded in the W2-Integrator task card; complete machine output re-probed at 18:53 is in probe-session-env-2026-12-16.json (same status).",
+  "status": "needs-restart",
+  "ready": false,
+  "summary": "子会话环境需要重启 Windows 后生效。",
+  "guidance": [
+    "请重启 Windows 后重新检查。"
+  ],
+  "snapshot": {
+    "rebootPending": true,
+    "isAdministrator": false
+  }
+}

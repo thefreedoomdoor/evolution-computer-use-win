@@ -1,0 +1,15 @@
+DIAG label=default3 pid=45412 tid=15996
+STATION name=WinSta0 flags=0x1
+DESKTOP name=Default flags=0x0 handle=176
+INPUT_DESKTOP name=Default handle=2784
+BEFORE fg=329478 fgClass=Chrome_WidgetWin_1 active=0 focus=0
+FORM hwnd=71829682 visible=True enabled=True iconic=False style=0x16CF0000 rect=40,40,360,220
+CHECK hwnd=527586 class=WindowsForms10.BUTTON.app.0.10dd45_r8_ad1 visible=True enabled=True parent=1576116 style=0x5601000B rect=61,84,261,108
+AFTER_SHOW fg=71829682 fgIsForm=True fgClass=WindowsForms10.Window.8.app.0.10dd45_r8_ad1 active=0 focus=0
+--- OUT-OF-PROCESS UIA PROBE (before) ---
+PROBE: PROBE pid=41360 hwnd=527586 name=UIA Check action=toggle
+PROBE: PROBE_ROOT name=[UIA Check] type=ControlType.Pane class=WindowsForms10.BUTTON.app.0.10dd45_r8_ad1 framework=WinForm enabled=True offscreen=False hwnd=527586
+PROBE: PROBE_DESCENDANTS count=0
+PROBE: PROBE_TARGET=notfound
+PROBE: PROBE_DONE
+AFTER_PROBE1 sync.checked=False events=0 title=T4 Toggle Diag

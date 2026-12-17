@@ -1,0 +1,67 @@
+{
+  "at": "2026-12-16T14:14:45.172Z",
+  "node": "v24.21.0",
+  "platform": "win32",
+  "traceCompression": {
+    "n": 2000,
+    "jsonlBytes": 855728,
+    "trcBytes": 213067,
+    "gzipBytes": 5294,
+    "ratioJsonlToTrc": 4.02,
+    "ratioJsonlToGzip": 161.64,
+    "encodeMs": 16,
+    "decodeMs": 8.8,
+    "decodeRoundtripEqual": true,
+    "gunzipEqualsTrc": true,
+    "archive": {
+      "sourceBytes": 213067,
+      "gzipBytes": 5294,
+      "ratio": 40.25,
+      "steps": 2000
+    }
+  },
+  "traceCompressionVaried": {
+    "n": 2000,
+    "jsonlBytes": 929158,
+    "trcBytes": 286497,
+    "gzipBytes": 32513,
+    "ratioJsonlToTrc": 3.24,
+    "ratioJsonlToGzip": 28.58,
+    "decodeRoundtripEqual": true
+  },
+  "longRunMemory": {
+    "n": 12000,
+    "heapUsedKiB": [
+      5762,
+      5968,
+      5989,
+      5998,
+      6015,
+      6010,
+      6009
+    ],
+    "rssKiB": [
+      79716,
+      80284,
+      80552,
+      80588,
+      80528,
+      80512,
+      80424
+    ],
+    "startHeapKiB": 5762,
+    "endHeapKiB": 6009,
+    "maxHeapKiB": 6015,
+    "deltaHeapKiB": 247,
+    "traceFiles": [
+      "trace-2025-12-16.1.trc.gz",
+      "trace-2025-12-16.2.trc.gz",
+      "trace-2025-12-16.3.trc.gz",
+      "trace-2025-12-16.4.trc.gz",
+      "trace-2025-12-16.5.trc.gz",
+      "trace-2025-12-16.6.trc"
+    ],
+    "traceBytes": 186352,
+    "directoryFiles": 7
+  }
+}

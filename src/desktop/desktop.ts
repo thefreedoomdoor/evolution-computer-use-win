@@ -61,7 +61,7 @@ const KEY_ALIASES: Record<string, string> = { enter: 'return', esc: 'escape', pg
 export const DESKTOP_KEYS = 'return、tab、escape、space、backspace、delete、home、end、pageup、pagedown、方向键 up/down/left/right、f1–f12、单个字母或数字，可加 ctrl+、shift+、alt+';
 
 /** `owner` is the window it belongs to (0 for a main window): dialogs and panels such as WeChat's Moments composer. */
-export interface Listed { hwnd: number; owner: number; pid: number; exe: string; title: string; minimized: boolean; width: number; height: number }
+export interface Listed { hwnd: number; owner: number; pid: number; exe: string; title: string; minimized: boolean; width: number; height: number; elevated?: boolean }
 interface Window { hwnd: number; pid: number; app: string; exe?: string; title?: string }
 /** The last picture of the current window: how many window pixels one picture pixel is, and its size. */
 interface View { scale: number; width: number; height: number }
@@ -134,6 +134,8 @@ export function createDesktop(deps: {
   driver: Pick<DesktopDriver, 'call'>; running?(executable: string): Promise<boolean>; settleMs?: number; appearMs?: number; secondMs?: number;
   /** The agent's name on the banner the user sees while the agent acts; without it there is no banner. */
   companion?(): string;
+  /** 当前桌面模式（inspect_window 的 session 路由建议用）。 */
+  desktopMode?(): string;
   /** A banner that could not be drawn: said in the host's health, never a failed action of the agent's. */
   signFault?(text: string | undefined): void;
   /** 审计：agent 在用户电脑上的每一步都记一条，给用户看的那个窗口读。 */
@@ -165,11 +167,17 @@ export function createDesktop(deps: {
    * only a mapping for reading; `click`/`type` always take FULL-image pixels, so the frame never shifts their target.
    */
   let zoomCursor: { Fx: number; Fy: number; Fw: number; Fh: number; width: number; height: number; level: number } | undefined;
+  /** 报过 ELEVATED 的窗口（管理员权限）；inspect_window 据此给 session 路由建议。 */
+  const elevatedWindows = new Set<number>();
 
   const call = (op: string, args: Record<string, unknown> = {}) => deps.driver.call(op, args).catch((error: unknown) => {
     const why = error instanceof Error ? error.message : String(error);
     // Windows keeps an ordinary program away from an administrator's windows; background mode has no way round that.
-    if (/ELEVATED/.test(why)) throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请用户切到前台模式。`);
+    if (/ELEVATED/.test(why)) {
+      const hwnd = typeof args.hwnd === 'number' ? args.hwnd : window?.hwnd;
+      if (hwnd !== undefined) elevatedWindows.add(hwnd);
+      throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请先问用户同不同意切到 session 模式：desktop_mode(mode="session", confirm=true) 或把该应用策略设为 “session”（不占主桌面键鼠）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式。`);
+    }
     if (/CLIPBOARD_BUSY/.test(why)) throw new Error('剪贴板被别的程序占着，这次没写进去；等一下再试。');
     throw new Error(`没做成：${why}`);
   });
@@ -506,9 +514,9 @@ export function createDesktop(deps: {
     // 浏览器内核（Chromium/Electron/Edge）里是网页：UIA 只看得到外壳，别让 agent 去 uia list 白费时间——
     // 网页交给 agent 自己的专用浏览器（CDP）用 page_* 做；只有真要动用户已开的那扇页面才谈前台。
     if (hit[1] === 'Chromium/Electron/Edge') {
-      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，登录在专用浏览器里让用户扫码。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。不要改用命令行，也不要自行切前台。`);
+      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，登录在专用浏览器里让用户扫码。不要改用命令行，也不要自行切前台。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。若是新开、无状态的网页任务而 page_* 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠）。`);
     }
-    throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，再请用户同意切到前台模式，或把该应用策略设为“只能前台”。`);
+    throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠，适合新开/无状态任务）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。`);
   }
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
@@ -520,6 +528,8 @@ export function createDesktop(deps: {
       call: (op, args = {}) => call(op, args),
       current: () => window ? { hwnd: window.hwnd, app: window.app } : undefined,
       perception: entry => policyPerception({ exe: entry.exe, title: entry.title, app: input.app }),
+      mode: () => deps.desktopMode?.(),
+      elevated: entry => elevatedWindows.has(entry.hwnd) || entry.elevated === true,
     }) }),
     open: input => open(input.app, input.url, input.path, input.file),
     // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。

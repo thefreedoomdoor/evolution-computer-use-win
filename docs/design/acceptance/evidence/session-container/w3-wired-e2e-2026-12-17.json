@@ -1,0 +1,103 @@
+{
+  "startedAt": "2026-12-17T06:48:29.265Z",
+  "steps": {
+    "enter": {
+      "elapsedMs": 11069,
+      "error": null,
+      "mode": "session"
+    },
+    "previewOn60": {
+      "visible": true,
+      "preview": {
+        "enabled": true,
+        "fps": 60,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "framesName": "Local\\evocu_session_2_30816_frames",
+        "eventName": "Local\\evocu_session_2_30816_event"
+      },
+      "stats": {
+        "allocations": 1,
+        "unmaps": 0,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "enabled": true,
+        "fps": 60
+      }
+    },
+    "open": {
+      "text": "已切到「*session container e2e 2026-12-17 he - Notepad」。\n窗口「*session container e2e 2026-12-17 he - Notepad」的截图附在结果里（1024×602）。按图上的像素用 rclick 带 x、y。"
+    },
+    "shot": {
+      "text": "窗口「*session container e2e 2026-12-17 he - Notepad」的截图附在结果里（1024×602）。按图上的像素用 rclick 带 x、y。",
+      "hasImage": true,
+      "imageBytes": 0
+    },
+    "uia": {
+      "text": "窗口「*session container e2e 2026-12-17 he - Notepad」的界面元素 5 个（只列了前 5 个）\n0/0 Document \"文本编辑器\" id= [Value] @6,75 1268x639\n1/0/0 Tab \"\" id=Tabs [ScrollItem] @46,10 287x32\n1/0/0/0 List \"\" id=TabListView [ScrollItem] @48,10 248x32\n1/0/0/0/0 TabItem \"session container e2e 2026-12-17 he. 已修改。\" id= [SelectionItem ScrollItem] @50,10 246x32\n1/0/0/0/0/0 Text \"session container e2e 2026-12-17 he\" id= [ScrollItem] @63,18 192x15"
+    },
+    "sharedMemAfterShot": {
+      "framesName": "Local\\evocu_session_2_30816_frames",
+      "probe": "2,60,1024,602",
+      "error": null
+    },
+    "preview120": {
+      "visible": true,
+      "preview": {
+        "enabled": true,
+        "fps": 120,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "framesName": "Local\\evocu_session_2_30816_frames",
+        "eventName": "Local\\evocu_session_2_30816_event"
+      },
+      "stats": {
+        "allocations": 1,
+        "unmaps": 0,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "enabled": true,
+        "fps": 120
+      }
+    },
+    "sharedMemAfter120": "2,120,1024,602",
+    "previewOff": {
+      "visible": false,
+      "preview": {
+        "enabled": false,
+        "fps": 0,
+        "allocatedBytes": 0,
+        "generation": 1,
+        "framesName": null,
+        "eventName": null
+      },
+      "stats": {
+        "allocations": 1,
+        "unmaps": 1,
+        "allocatedBytes": 0,
+        "generation": 1,
+        "enabled": false,
+        "fps": 0
+      }
+    },
+    "sharedMemAfterUnmap": {
+      "closed": true,
+      "detail": "Command failed: powershell.exe -NoProfile -NonInteractive -Command Add-Type -TypeDefinition @\"\nusing System; using System.IO.MemoryMappedFiles; using System.Runtime.InteropServices;\npublic static class FbLiveProbe {\n  [DllImport(\"kernel32.dll\", SetLastError=true)] static extern IntPtr MapViewOfFile(IntPtr h, uint a, uint hi, uint lo, UIntPtr n);\n  [DllImport(\"kernel32.dll\", SetLastError=true)] static extern bool UnmapViewOfFile(IntPtr p);\n  public static string Inspect(string name) {\n    using (var mmf = MemoryMappedFile.OpenExisting(name)) {\n      IntPtr h = mmf.SafeMemoryMappedFileHandle.DangerousGetHandle();\n      IntPtr p = MapViewOfFile(h, 4, 0, 0, UIntPtr.Zero);\n      try {\n        int seq = Marshal.ReadInt32(p, 16); int fps = Marshal.ReadInt32(p, 40);\n        int fw = Marshal.ReadInt32(p, 64 + 4); int fh = Marshal.ReadInt32(p, 64 + 8);\n        return seq + \",\" + fps + \",\" + fw + \",\" + fh;\n      } finally { UnmapViewOfFile(p); }\n    }\n  }\n}\n\"@\n[FbLiveProbe]::Inspect('Local\\evocu_session_2_30816_frames')\nʹ�á�1�����������á�Inspect��ʱ�����쳣:���޷��ҵ�ָ���ļ�����\r\n����λ�� ��:19 �ַ�: 1\r\n+ [FbLiveProbe]::Inspect('Local\\evocu_session_2_30816_frames')\r\n+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : NotSpecified: (:) [], MethodInvocationException\r\n    + FullyQualifiedErrorId : FileNotFoundException\r\n \r\n"
+    },
+    "exit": {
+      "error": null,
+      "mode": "off"
+    },
+    "audit": {
+      "files": [
+        "audit-live.tsv",
+        "shots",
+        "trace-2026-12-17.1.trc"
+      ],
+      "liveTsvFirstLineCols": 9,
+      "liveTsvLines": 3,
+      "exportPreview": "# 审计回放 2026-12-17\n\n共 3 步。\n\n## 1. 2026-12-17T14:48:42.590+08:00 · open · *session container e2e 2026-12-17 he - Notepad\n- 工具：desktop\n- 通道：子会话容器 #2\n- 结果：成功：已切到「*session container e2e 2026-12-17 he - Notepad」。\n窗口「*session container e2e 2026-12-17 he - Notepad」的截图附在结果里（1024×602）。按图上的像素用 rclick 带 x、y。\n- 截图：shots/blobs/b9c939986822bc82.png\n\n## 2. 2026-12-17T14:48:42.691+08:00 · shot · *session container e2e 2026-12-17 he - Notepad\n- 工具：desktop\n- 通道：子会话容器 #2\n- 结果：成功：窗口「*session container e2e 2026-12-17 he - Notepad」的截图附在结果里（1024×602）。按图上的像素用 rclick 带 x、y。\n- 截图：shots/blobs/b9c939986822bc82.png\n\n## 3. "
+    }
+  },
+  "ok": true
+}

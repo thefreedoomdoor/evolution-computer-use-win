@@ -49,7 +49,7 @@
     invoke          InvokePattern.Invoke()
     setValue        ValuePattern.SetValue(value)，value 必须是字符串
     select          SelectionItemPattern.Select()
-    toggle          TogglePattern.Toggle()
+    toggle          CheckBox/Button 且有窗口句柄时发 BM_CLICK；否则 TogglePattern.Toggle()
     expand          ExpandCollapsePattern.Expand()
     collapse        ExpandCollapsePattern.Collapse()
     scrollIntoView  ScrollItemPattern.ScrollIntoView()

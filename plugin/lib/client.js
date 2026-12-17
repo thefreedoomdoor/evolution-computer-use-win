@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
     const MODES = [
       { value: 'off', label: '关闭', tip: '不控制电脑' },
       { value: 'background', label: '后台', tip: '只向目标窗口投递输入，不动用户的鼠标键盘' },
+      { value: 'session', label: '子会话', tip: '独立子会话容器里用真实输入，不占主桌面键鼠；首次开启会请求管理员授权' },
       { value: 'foreground', label: '前台', tip: '真实鼠标键盘，切换时会请求管理员授权' },
     ];
 
@@ -135,6 +136,343 @@ window.__ModuleLoader__.load({
 
     function ErrorLine(props) {
       return props.text ? h('div', { role: 'alert', style: errorStyle }, props.text) : null;
+    }
+
+    const SESSION_ENV_LABELS = { ready: '就绪', 'needs-repair': '需要修复', 'needs-restart': '需要重启', blocked: '不可用' };
+    const SESSION_PREVIEW_FPS_OPTIONS = [0, 30, 60, 120];
+
+    // 设置页「提示音」面板：开关、内置预设试听、上传自定义 WAV、音量、试听当前。
+    function ForegroundSoundPanel() {
+      const [settings, setSettings] = react.useState(null);
+      const [presets, setPresets] = react.useState([]);
+      const [hasCustom, setHasCustom] = react.useState(false);
+      const [error, setError] = react.useState('');
+      const [notice, setNotice] = react.useState('');
+      const [busy, setBusy] = react.useState(false);
+      const alive = react.useRef(true);
+      const audioRef = react.useRef(null);
+      const inputRef = react.useRef(null);
+
+      const play = (which, volume) => {
+        try {
+          const url = API + '/foreground-sound/audio' + (which ? '?preset=' + encodeURIComponent(which) : '') + '&t=' + Date.now();
+          const audio = new Audio(url);
+          audio.volume = clampNumber(volume == null ? 0.8 : volume, 0, 1, 0.8);
+          if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* ignore */ } }
+          audioRef.current = audio;
+          const p = audio.play();
+          if (p && typeof p.catch === 'function') p.catch(() => { if (alive.current) setError('试听失败：浏览器没有允许播放音频，请先点击页面再试。'); });
+        } catch (e) { setError('试听失败：' + (e && e.message ? e.message : '音频不可用')); }
+      };
+
+      const load = () => {
+        setBusy(true); setError('');
+        fetch(API + '/foreground-sound', { cache: 'no-store' })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok && data.value) {
+              setSettings(data.value.settings || null);
+              setPresets(Array.isArray(data.value.presets) ? data.value.presets : []);
+              setHasCustom(!!data.value.hasCustom);
+            } else setError((data && data.message) || '读取提示音设置失败');
+          })
+          .catch(() => { if (alive.current) setError('读取提示音设置失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        load();
+        return () => { alive.current = false; if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* ignore */ } } };
+      }, []);
+
+      const save = (patch) => {
+        setError(''); setNotice('');
+        fetch(API + '/foreground-sound', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+          cache: 'no-store',
+        })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok && data.value) {
+              setSettings(data.value);
+              if (Array.isArray(data.presets)) setPresets(data.presets);
+              if (typeof data.hasCustom === 'boolean') setHasCustom(data.hasCustom);
+              setNotice('已保存提示音设置。');
+            } else setError((data && data.message) || '保存提示音设置失败');
+          })
+          .catch(() => { if (alive.current) setError('保存提示音设置失败：本机接口没有响应'); });
+      };
+
+      const upload = (file) => {
+        if (!file) return;
+        setError(''); setNotice('');
+        if (!/\.wav$/i.test(file.name || '')) { setError('只能上传 WAV 音频文件（.wav）。'); return; }
+        if (file.size > 2 * 1024 * 1024) { setError('音频文件不能超过 2MB。'); return; }
+        setBusy(true);
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || '');
+          const comma = text.indexOf(',');
+          const dataBase64 = comma >= 0 ? text.slice(comma + 1) : text;
+          fetch(API + '/foreground-sound/upload', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: file.name, dataBase64: dataBase64 }),
+            cache: 'no-store',
+          })
+            .then((response) => response.json())
+            .then((data) => {
+              if (!alive.current) return;
+              if (data && data.ok && data.value) {
+                setSettings(data.value.settings || null);
+                if (Array.isArray(data.presets)) setPresets(data.presets);
+                setHasCustom(!!data.hasCustom);
+                setNotice('已上传自定义提示音并启用：' + file.name);
+              } else setError((data && data.message) || '上传提示音失败');
+            })
+            .catch(() => { if (alive.current) setError('上传提示音失败：本机接口没有响应'); })
+            .finally(() => { if (alive.current) setBusy(false); });
+        };
+        reader.onerror = () => { if (alive.current) { setBusy(false); setError('读取音频文件失败。'); } };
+        reader.readAsDataURL(file);
+      };
+
+      if (!settings) {
+        return h(Card, null, h(CardTitle, null, '需要前台操作提示音'), h(ErrorLine, { text: error }), h('div', { style: hintStyle }, busy ? '正在读取提示音设置…' : '还没有读取到提示音设置。'));
+      }
+
+      const mode = settings.mode === 'custom' ? 'custom' : 'builtin';
+      const presetButtons = presets.map((item) => {
+        const active = mode === 'builtin' && settings.preset === item.id;
+        return h(
+          'div',
+          { key: item.id, style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button',
+            role: 'radio',
+            'aria-checked': active ? 'true' : 'false',
+            style: Object.assign({}, buttonStyle, active ? { background: 'var(--dsw-alias-brand-primary, #5b8def)', color: onBrandText, fontWeight: 600 } : null),
+            onClick: () => save({ mode: 'builtin', preset: item.id }),
+          }, item.label + '（' + item.id + '）'),
+          h('span', { style: hintStyle }, item.description || ''),
+          h('button', { type: 'button', style: buttonStyle, onClick: () => play(item.id, settings.volume) }, '试听')
+        );
+      });
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h(Card, null,
+          h(CardTitle, null, '需要前台操作提示音'),
+          h('div', { style: hintStyle }, '当模型需要请用户同意切到前台模式时，设置页会播放提示音提醒你。音频由插件自行合成，也可以上传自己的 WAV。'),
+          error ? h(ErrorLine, { text: error }) : null,
+          notice ? h('div', { role: 'status', style: hintStyle }, notice) : null,
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+            h('input', { type: 'checkbox', checked: settings.enabled !== false, onChange: (event) => save({ enabled: !!event.target.checked }) }),
+            '开启「需要前台操作」提示音'
+          ),
+          h(SliderField, {
+            label: '音量',
+            min: 0, max: 1, step: 0.05,
+            value: settings.volume == null ? 0.8 : settings.volume,
+            format: (v) => Math.round(v * 100) + '%',
+            onChange: (v) => setSettings(Object.assign({}, settings, { volume: v })),
+          }),
+          h('div', { style: rowStyle },
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => save({ volume: settings.volume == null ? 0.8 : settings.volume }) }, '保存音量'),
+            h('button', { type: 'button', style: buttonStyle, onClick: () => play(null, settings.volume) }, '试听当前')
+          )
+        ),
+        h(Card, null,
+          h(CardTitle, null, '内置提示音'),
+          presetButtons.length ? presetButtons : h('div', { style: hintStyle }, '没有内置提示音。')
+        ),
+        h(Card, null,
+          h(CardTitle, null, '自定义音频'),
+          h('div', { style: hintStyle }, hasCustom ? '已上传自定义音频（custom.wav）。选择文件可替换。' : '还没有上传自定义音频。支持 .wav，不超过 2MB。'),
+          h('div', { style: rowStyle },
+            h('input', {
+              ref: inputRef,
+              type: 'file',
+              accept: '.wav,audio/wav',
+              disabled: busy,
+              'aria-label': '上传提示音 WAV 文件',
+              onChange: (event) => { const file = event.target.files && event.target.files[0]; upload(file); try { event.target.value = ''; } catch (e) { /* ignore */ } },
+            }),
+            hasCustom ? h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => save({ mode: 'custom' }) }, mode === 'custom' ? '当前使用中' : '使用自定义音频') : null,
+            hasCustom ? h('button', { type: 'button', style: buttonStyle, onClick: () => play(null, settings.volume) }, '试听自定义') : null
+          )
+        )
+      );
+    }
+
+    // 常驻轮询：页面加载后就开始监听服务端的提示音 cue，命中就播放。
+    const FOREGROUND_SOUND_POLL_MS = 1500;
+    function startForegroundSoundWatcher() {
+      let lastId = 0;
+      let stopped = false;
+      let timer = null;
+      let current = null;
+      const tick = () => {
+        if (stopped) return;
+        fetch(API + '/foreground-sound?since=' + lastId, { cache: 'no-store' })
+          .then((response) => response.json())
+          .then((data) => {
+            if (stopped || !data || !data.ok || !data.value) return;
+            const cue = data.value.cue;
+            const settings = data.value.settings || {};
+            if (!cue || typeof cue.id !== 'number') return;
+            lastId = cue.id;
+            if (settings.enabled === false) return;
+            try {
+              if (current) { try { current.pause(); } catch (e) { /* ignore */ } }
+              const audio = new Audio(API + '/foreground-sound/audio?t=' + Date.now());
+              audio.volume = clampNumber(settings.volume == null ? 0.8 : settings.volume, 0, 1, 0.8);
+              current = audio;
+              const p = audio.play();
+              if (p && typeof p.catch === 'function') p.catch(() => { /* 自动播放可能被浏览器拦截，忽略 */ });
+            } catch (e) { /* ignore */ }
+          })
+          .catch(() => { /* 接口没起来时静默重试 */ });
+      };
+      timer = setInterval(tick, FOREGROUND_SOUND_POLL_MS);
+      tick();
+      return () => { stopped = true; if (timer) clearInterval(timer); if (current) { try { current.pause(); } catch (e) { /* ignore */ } } };
+    }
+
+    // 子会话环境自检 / 一键修复（POST 前必须有用户确认）/ 预览开关与帧率 / 一键停下。
+    function SessionPanel() {
+      const [report, setReport] = react.useState(null);
+      const [busy, setBusy] = react.useState(false);
+      const [error, setError] = react.useState('');
+      const [notice, setNotice] = react.useState('');
+      const [asking, setAsking] = react.useState(false);
+      const [fps, setFps] = react.useState(60);
+      const [preview, setPreview] = react.useState(false);
+      const alive = react.useRef(true);
+
+      const check = () => {
+        setBusy(true); setError('');
+        fetch(API + '/session/status', { cache: 'no-store' })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok && data.value) setReport(data.value);
+            else setError((data && data.message) || '读取子会话环境失败');
+          })
+          .catch(() => { if (alive.current) setError('读取子会话环境失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        check();
+        return () => { alive.current = false; };
+      }, []);
+
+      const repair = () => {
+        setAsking(false); setBusy(true); setError(''); setNotice('');
+        const payload = { confirm: true, ...(fps === 0 ? {} : { frameRate: fps }) };
+        fetch(API + '/session/repair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok) setNotice(data.message || '修复完成。');
+            else if (data && data.status === 'cancelled') setError(data.message || '用户取消了管理员权限确认（UAC 已取消），没有做任何修改。');
+            else setError((data && data.message) || '子会话环境修复失败');
+            check();
+          })
+          .catch(() => { if (alive.current) setError('子会话环境修复失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      const togglePreview = (visible, nextFps) => {
+        setError('');
+        setNotice('');
+        const targetFps = nextFps === undefined ? fps : nextFps;
+        if (visible && targetFps === 0) {
+          setNotice('当前帧率为 0（不预览），请先选择 30/60/120 fps');
+          return;
+        }
+        fetch(API + '/session/preview', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ visible: visible, fps: targetFps }) })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok) {
+              const shown = data.value && typeof data.value.visible === 'boolean' ? data.value.visible : (visible && targetFps > 0);
+              setPreview(shown);
+              setNotice(shown ? '已打开子会话预览（' + targetFps + ' fps）。' : '已关闭子会话预览。');
+            }
+            else {
+              if (data && data.status === 'not-running') setPreview(false);
+              setError((data && data.message) || '切换子会话预览失败');
+            }
+          })
+          .catch(() => { if (alive.current) setError('切换子会话预览失败：本机接口没有响应'); });
+      };
+
+      const stopSession = () => {
+        setError('');
+        fetch(API + '/session/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }) })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive.current) return;
+            if (data && data.ok) { setPreview(false); setNotice(data.message || '已停止子会话。'); }
+            else setError((data && data.message) || '停止子会话失败');
+          })
+          .catch(() => { if (alive.current) setError('停止子会话失败：本机接口没有响应'); });
+      };
+
+      const diagnosis = report && report.diagnosis ? report.diagnosis : null;
+      const findings = diagnosis && Array.isArray(diagnosis.findings) ? diagnosis.findings : [];
+      return h(
+        Card,
+        null,
+        h(CardTitle, null, '子会话环境与预览'),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: check }, busy ? '检查中…' : '检查环境'),
+          h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => setAsking(true) }, '一键修复'),
+          h('span', { style: labelStyle }, '预览帧率'),
+          h('select', {
+            style: boxStyle,
+            value: String(fps),
+            disabled: busy,
+            onChange: (event) => {
+              const nextFps = Number(event.target.value);
+              setFps(nextFps);
+              if (preview) togglePreview(nextFps > 0, nextFps);
+            },
+          },
+            SESSION_PREVIEW_FPS_OPTIONS.map((value) => h('option', { key: value, value: String(value) }, value === 0 ? '0（不预览）' : String(value) + ' fps'))),
+          h('button', { type: 'button', style: buttonStyle, onClick: () => togglePreview(!preview) }, preview ? '关闭预览' : '打开预览'),
+          h('button', { type: 'button', style: buttonStyle, onClick: stopSession }, '一键停下')
+        ),
+        diagnosis
+          ? h('div', { style: hintStyle },
+              '子会话环境：' + (SESSION_ENV_LABELS[diagnosis.status] || diagnosis.status || '未知') + ' · ' + (diagnosis.summary || ''),
+              findings.length ? h('div', null, findings.map((item, i) => h('div', { key: i, style: item.level === 'block' ? errorStyle : hintStyle }, '· ' + (item.message || item.code)))) : null,
+              Array.isArray(diagnosis.guidance) && diagnosis.guidance.length ? h('div', null, diagnosis.guidance.map((line, i) => h('div', { key: 'g' + i }, '→ ' + line))) : null
+            )
+          : h('div', { style: hintStyle }, '还没检查过子会话环境：点「检查环境」看看当前机器是否具备子会话条件。'),
+        asking
+          ? h('div', { role: 'alertdialog', style: { ...cardStyle, padding: '8px 10px' } },
+              h('div', null, '一键修复会请求一次管理员权限确认（UAC），可能改动子会话与终端服务相关的系统设置，并可能要求重启 Windows。确认继续？'),
+              h('div', { style: rowStyle },
+                h('button', { type: 'button', style: buttonStyle, onClick: repair }, '确认修复'),
+                h('button', { type: 'button', style: buttonStyle, onClick: () => setAsking(false) }, '取消')
+              )
+            )
+          : null,
+        notice ? h('div', { role: 'status', style: hintStyle }, notice) : null,
+        h(ErrorLine, { text: error })
+      );
     }
 
     function DesktopModeControl(props) {
@@ -289,13 +627,29 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { fontSize: '11px', opacity: 0.75, lineHeight: '16px' } },
-          '关闭＝不控制电脑；后台＝只向目标窗口投递输入，不动用户的鼠标键盘；前台＝真实鼠标键盘，切换时请求管理员授权。选择后立即生效：正在运行的 evolution-computer-use MCP 服务器每 0.8 秒读取一次该设置。'
+          '关闭＝不控制电脑；后台＝只向目标窗口投递输入，不动用户的鼠标键盘；子会话＝独立子会话容器里用真实输入，不占主桌面键鼠；前台＝真实鼠标键盘，切换时请求管理员授权。选择后立即生效：正在运行的 evolution-computer-use MCP 服务器每 0.8 秒读取一次该设置。'
         ),
         h(
           'div',
           { style: { fontSize: '11px', opacity: 0.55, lineHeight: '16px' } },
           '「按应用」里的策略会覆盖这里的全局模式；没有策略的程序仍用这里的选择。'
-        )
+        ),
+        h(
+          'div',
+          { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '6px' } },
+          MODES.map((item) =>
+            h(
+              'div',
+              {
+                key: 'mode-card-' + item.value,
+                style: Object.assign({}, cardStyle, { padding: '6px 8px', border: mode === item.value ? '1px solid var(--dsw-alias-border-primary, #5B8DEF)' : cardStyle.border }),
+              },
+              h('div', { style: { fontSize: '12px', fontWeight: 600 } }, item.label),
+              h('div', { style: { fontSize: '11px', opacity: 0.7, lineHeight: '16px' } }, item.tip)
+            )
+          )
+        ),
+        h(SessionPanel)
       );
 
       if (compact) {
@@ -1556,12 +1910,14 @@ window.__ModuleLoader__.load({
       { id: 'thought', label: '思考窗' },
       { id: 'audit', label: '审计窗' },
       { id: 'apps', label: '按应用' },
+      { id: 'sound', label: '提示音' },
     ];
 
     const POLICY_MODES = [
       { value: 'inherit', label: '跟随全局' },
       { value: 'foreground', label: '只能前台' },
       { value: 'background', label: '只能后台' },
+      { value: 'session', label: '只能子会话' },
     ];
 
     const POLICY_PERCEPTIONS = [
@@ -1782,6 +2138,8 @@ window.__ModuleLoader__.load({
         body = props && props.modeSection ? props.modeSection : null;
       } else if (tab === 'apps') {
         body = h(PerAppPanel, null);
+      } else if (tab === 'sound') {
+        body = h(ForegroundSoundPanel, null);
       } else if (!appearance) {
         body = h('div', { style: hintStyle }, busy ? '正在读取外观设置…' : '还没有读取到外观设置，请点「重新读取」。');
       } else if (tab === 'banner') {
@@ -2211,6 +2569,16 @@ window.__ModuleLoader__.load({
       register('plugins.row.config', 'evolution-computer-use-win#evolution-desktop-mode', 10);
       // 插件详情页的配置区（key = 包名）
       register('plugins.bundle.config', 'evolution-computer-use-win', 10);
+      // 常驻监听「需要前台操作」提示音 cue：页面加载即开始，切页/关设置不停。
+      const startWatcher = () => {
+        try {
+          if (ctx && typeof ctx.effect === 'function') ctx.effect(() => startForegroundSoundWatcher());
+          else startForegroundSoundWatcher();
+        } catch (error) {
+          console.error('[evolution-desktop-mode] 提示音监听启动失败：', error);
+        }
+      };
+      startWatcher();
     }
 
     exports.name = 'evolution-desktop-mode';
@@ -2219,6 +2587,7 @@ window.__ModuleLoader__.load({
     exports.DesktopModeControl = DesktopModeControl;
     exports.AppearanceSettings = AppearanceSettings;
     exports.PerAppPanel = PerAppPanel;
+    exports.ForegroundSoundPanel = ForegroundSoundPanel;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;
     return module.exports;

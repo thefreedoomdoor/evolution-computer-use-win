@@ -1,0 +1,103 @@
+{
+  "ok": true,
+  "checkedAt": "2026-12-16T10:53:50.628Z",
+  "diagnosis": {
+    "status": "needs-restart",
+    "ready": false,
+    "findings": [
+      {
+        "code": "os.x64",
+        "level": "ok",
+        "message": "64 位 Windows 操作系统。"
+      },
+      {
+        "code": "os.version",
+        "level": "ok",
+        "message": "Windows 系统版本支持子会话（Windows 11 Pro）。"
+      },
+      {
+        "code": "wtsapi.exports",
+        "level": "ok",
+        "message": "wtsapi32.dll 子会话 API 导出齐全。"
+      },
+      {
+        "code": "childSessions.enabled",
+        "level": "ok",
+        "message": "Windows 子会话功能已启用（WTSEnableChildSessions 为开启）。"
+      },
+      {
+        "code": "termService.status",
+        "level": "ok",
+        "message": "TermService 服务运行中。"
+      },
+      {
+        "code": "schedule.status",
+        "level": "ok",
+        "message": "Schedule 服务运行中。"
+      },
+      {
+        "code": "termService.serviceDll",
+        "level": "ok",
+        "message": "TermService 的 ServiceDll 指向系统原生的 termsrv.dll。"
+      },
+      {
+        "code": "blankPassword.policy",
+        "level": "warn",
+        "message": "LimitBlankPasswordUse=1：空密码账户不能用于网络登录。若当前账户使用空密码，请先设置密码。"
+      },
+      {
+        "code": "restart.pending",
+        "level": "info",
+        "message": "有改动需要重启 Windows 后才能生效。"
+      }
+    ],
+    "guidance": [
+      "请重启 Windows 后重新检查。"
+    ],
+    "summary": "子会话环境需要重启 Windows 后生效。"
+  },
+  "snapshot": {
+    "is64Bit": true,
+    "currentBuild": 26200,
+    "displayName": "Windows 11 Pro",
+    "productName": "Windows 10 Pro",
+    "editionId": "Professional",
+    "productType": 48,
+    "isSystemVersionSupported": true,
+    "isSupported": true,
+    "isHomeEdition": false,
+    "allowRemoteConnections": 1,
+    "wtsapiAvailable": true,
+    "missingWtsapiExports": [],
+    "childSessionsEnabled": true,
+    "childSessionId": null,
+    "termServiceExists": true,
+    "termServiceStatus": "Running",
+    "termServiceStartType": "Manual",
+    "scheduleStatus": "Running",
+    "scheduleStartType": "Automatic",
+    "serviceDll": "C:\\WINDOWS\\System32\\termsrv.dll",
+    "serviceDllIsNative": true,
+    "rdpWrapperDetected": false,
+    "fDenyTSConnections": 0,
+    "fDenyTSConnectionsPolicy": null,
+    "fDenyTSConnectionsEffective": 0,
+    "rdpPort": 3389,
+    "portListening": true,
+    "localhostLoopback": true,
+    "rdpHardwareGpu": null,
+    "avcHardwareEncodePreferred": null,
+    "imageQuality": null,
+    "dwmFrameInterval": null,
+    "sessionFrameRate": 30,
+    "devicePasswordLessBuildVersion": 0,
+    "limitBlankPasswordUse": 1,
+    "limitBlankPasswordUseEffective": true,
+    "blankPasswordAccount": null,
+    "blankPasswordBlocked": false,
+    "activeChildSession": false,
+    "rebootPending": true,
+    "isAdministrator": false,
+    "mstscaxAvailable": true
+  }
+}

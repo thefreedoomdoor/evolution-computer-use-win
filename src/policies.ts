@@ -1,5 +1,5 @@
 /**
- * Per-program overrides of the global desktop mode (foreground / background).
+ * Per-program overrides of the global desktop mode (foreground / session / background).
  * The DSH plugin writes app-policies.json; the server reads it before an
  * operation on a program and switches mode only for that operation. The
  * contract is docs/design/appearance.md.
@@ -8,7 +8,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-export type PolicyMode = 'foreground' | 'background';
+export type PolicyMode = 'background' | 'session' | 'foreground';
 /** How to read and act a program: accessibility text (uia), pixels (screen), or the agent's own browser (CDP). */
 export type Perception = 'uia' | 'screen' | 'browser';
 export const PERCEPTIONS: readonly Perception[] = ['uia', 'screen', 'browser'];
@@ -46,7 +46,7 @@ export function parsePolicies(value: unknown): AppPolicy[] {
     const kind = match.slice(0, slash).toLowerCase();
     const value = match.slice(slash + 1).trim();
     if (slash <= 0 || !value || !['exe', 'app', 'title'].includes(kind)) continue;
-    if (entry.mode !== 'foreground' && entry.mode !== 'background') continue;
+    if (entry.mode !== 'foreground' && entry.mode !== 'session' && entry.mode !== 'background') continue;
     const key = kind + ':' + value.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);

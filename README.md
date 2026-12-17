@@ -42,6 +42,7 @@
 | **学一次，之后重放** | 一次成功的操作流程被存成操作文件；下次直接执行，修补时更新同一个文件。 |
 | **网页操作** | 11 个 `page_*` 工具驱动独立配置下的 Edge 或 Chrome，Agent 用自己的登录态，不碰你的浏览器。 |
 | **后台桌面操作** | Agent 只看一个窗口的截图，输入直接投给那个窗口。你的鼠标、焦点、剪贴板都不受影响；被其它窗口遮住的窗口照样能读、能点。 |
+| **子会话容器（session 模式）** | 在 Windows 子会话的独立桌面上用真实输入操作，不占主桌面的鼠标键盘。设置页先做环境探测，缺项可一键修复（需用户确认）；是否可用以 `/session/status` 的诊断为准。 |
 | **工作时看得见** | Agent 在这台电脑上操作期间，屏幕顶部有一条横幅写着「DSH正在操作{app}」并带「停下」按钮。文字、大小、位置、颜色、字体、排版都可以改。 |
 | **每个动作都有理由** | 思考浮窗左边还有一块审计浮窗，逐条列出点击、滚动、双击、右键、键盘组合、开关程序与截图，后面跟着 Agent 给这一步的理由；同样的记录还会按天写进审计文件。 |
 | **按应用的前后台策略** | 可以只让某个程序走前台，其余仍留在后台。窗口选择器帮你填好规则，后台规则还能让这个程序不再需要整屏截图。 |
@@ -109,7 +110,7 @@ procedure_save({ ... })                  → bilibili/看未读.json
 ## 配置
 
 ```text
-evolution-computer-use-win [init|serve|resume|routines|status] [选项]
+evolution-computer-use-win [init|serve|resume|routines|status|trace <export|distill|visual>] [选项]
 ```
 
 | 命令 | 作用 |
@@ -119,13 +120,16 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `resume` | 解除紧急停止，让桌面控制重新可用。 |
 | `routines` | 把每个 `onAlarm` 操作跑一遍，供定时任务调用。 |
 | `status` | 列出学会的操作与分类。 |
+| `trace export` | 还原某天的轨迹：audit jsonl（默认）或可读回放 md；流式读 `trace-*.trc` / `.trc.gz`，也兼容旧的 `audit-YYYY-MM-DD.jsonl`。 |
+| `trace distill` | 把某天的紧凑轨迹蒸馏成 procedure 草稿 JSON（只从全部走通、能无损写成步骤的轨迹）。 |
+| `trace visual` | 用 RGBA 帧目录生成并校验视觉差分时间线；`--step` 复原某帧，`--persist` 把关键帧/补丁存进 `shots/blobs` CAS。 |
 
 | 选项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--data <目录>` | `~/.evolution-computer-use` | 数据目录：操作、浏览器配置、消息记录。 |
 | `--procedures <目录>` | `<data>/procedures` | 操作库位置；多个 Agent 指向同一目录即可共享。 |
 | `--profile <目录>` | `<data>/browser` | 浏览器配置，含登录态。 |
-| `--desktop off\|background\|foreground` | `off` | 启动时的桌面控制模式。 |
+| `--desktop off\|background\|session\|foreground` | `off` | 启动时的桌面控制模式；`session` 走子会话容器。 |
 | `--name <文本>` | `AI` | 只在屏幕上的操作横幅里显示（「AI 正在操作」）；思考浮窗不显示这个名字。 |
 | `--inbox-ignore <名单>` | 无 | 不在信箱里提示的程序名。 |
 | `--no-inbox` | 关 | 不监视任务栏与通知。 |
@@ -135,9 +139,19 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `--skip-selftest` | 关 | `init` 时只扫描，不跑自测。 |
 | `--network` | 关 | `init` 自测允许访问外网；默认只用本地页面。 |
 | `--json` | 关 | `init` 以 JSON 打印结果。 |
+| `--date <日期>` | 有轨迹的日期 | `trace export` / `trace distill` 的日期，YYYY-MM-DD。 |
+| `--format <格式>` | `jsonl` | `trace export` 输出：`jsonl`（等价 `audit-YYYY-MM-DD.jsonl`）或 `md`。 |
+| `--where <模式>` | `desktop` | `trace distill` 草稿的 `where`：`desktop`、`screen` 或 `session`。 |
+| `--session <id>` / `--tool <名字>` | 无 | `trace distill` 只看这个会话 / 工具名的轨迹。 |
+| `--frames <目录>` `--width <像素>` `--height <像素>` | 无 | `trace visual` 的 RGBA 帧目录（`*.rgba`，按文件名排序）与帧尺寸。 |
+| `--interval <步数>` | 20 | `trace visual` 的关键帧间隔。 |
+| `--step <步>` `--out <文件>` | 无 | `trace visual` 把复原画面写成原始 RGBA。 |
+| `--persist` | 关 | `trace visual` 把关键帧/补丁存进 audit 的 `shots/blobs` CAS。 |
 | `-h`、`--help` | | 打印用法。 |
 
 `EVOLUTION_CU_NO_AUTO_INIT=1` 会跳过服务启动时的自动扫描与自测；宿主想自己管理 `init` 时用。`EVOCU_IMAGE_EDGE`（256–2048）调全窗截图长边；`EVOCU_LAZY_TOOLS=1` 等同 `--lazy-tools`。
+
+**原生快路径。** `src/desktop/win32.ps1` 的 C# 源码首次加载时优先用 `scripts/native/wcu-win32-netfx.dll`：`scripts/native/manifest.json` 同时核对源码 `sourceHash` 与 DLL 的 SHA-256，源码改过或 DLL 缺失就自动回退 `Add-Type` 编译源码；`WCU_DISABLE_PRECOMPILED=1` 可强制走源码，`WCU_BACKEND_TRACE=1` 时 stderr 打一行 `precompiled=win32`。`scripts/build-native.ps1 -Check` 按同一份清单校验。同目录的 `wcu-session-netfx.dll` 也已接入：`scripts/child-session-host.ps1` 与 `scripts/child-session-launch.ps1` 经同一套 `scripts/native-loader.ps1`（`Import-PackagedHelper -Name session`）优先加载，源码哈希或 DLL SHA-256 不符（或 `WCU_DISABLE_PRECOMPILED=1`）时回退脚本内 `Add-Type`。
 
 首次运行后的数据目录：
 
@@ -154,11 +168,12 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 ├─ startup-report.json       最近一次启动扫描与自测结果
 ├─ selftest/                 自测截图
 ├─ desktop-mode.json         DSH 插件写入，每 0.8 秒读取一次
+├─ session-control.json      子会话运行时的回环控制端口与令牌
 ├─ activity.json             浮窗内容，由 DSH 插件写入
 ├─ activity-settings.json    浮窗的位置、大小、不透明度、锁定
 ├─ appearance.json           操作横幅、思考浮窗、审计浮窗的外观
 ├─ app-policies.json         按程序的前后台规则
-├─ audit/                    audit-YYYY-MM-DD.jsonl、audit-live.tsv、shots/
+├─ audit/                    audit-YYYY-MM-DD.jsonl、audit-live.tsv、trace-*.trc(.gz)、shots/
 ├─ fonts/                    上传的字体，供横幅与浮窗使用
 └─ overlay.lock              单实例锁，由服务器进程持有
 ```
@@ -181,11 +196,11 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | | `page_tabs` | 列出浏览器里开着的标签页（按窗口分组，标出当前操作的那个）。 |
 | | `page_switch` | 切换当前操作的标签页；`index` 是 `page_tabs` 列出的序号（从 1 开始）。 |
 | 桌面 | `desktop` | 操作用户的电脑：`open`（app/url/path/file）、`shot`、`click`、`drag`、`move`、`type`、`press`、`scroll`、`zoom`、`uia`（list/invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait）、`inspect`、`clipboard`、`paste`、`close`、`offscreen` / `onscreen`、`finish`、`record` / `stop` / `review`；后台模式另有 `displays`、`registry`（只读）、`prockill`、`notify`、`waitfor`。仅在桌面控制开启时可用。可选的 `reason` 会作为这次调用的理由显示在审计浮窗与审计记录里。 |
-| | `desktop_mode` | 运行时在 `off`、`background`、`foreground` 之间切换。始终存在，因此可以用它打开桌面控制；切前台需要 `confirm: true`。 |
+| | `desktop_mode` | 运行时在 `off`、`background`、`session`、`foreground` 之间切换。始终存在，因此可以用它打开桌面控制；切前台需要 `confirm: true`。 |
 | | `inspect_window` | 只读判断一个窗口该用哪条路：无障碍文字（uia）/ 截图 / 网页 CDP；不点不动、不抢焦点。 |
 | | `batch` | 一次调用按顺序做多步桌面输入动作（最多 25 步：click/drag/move/type/press/scroll/uia/paste/wait），只最后一步附截图。 |
 | 操作 | `computer_use` | 说明这次要用哪个程序或网站，返回该分类的说明、操作名和目录；不带参数时列出可用模块、分类和故障。 |
-| | `procedure_run` | 重放学会的操作；`path` 为 `分类/操作`。后台/前台的桌面操作若含 `outward` 步骤，需要显式带 `confirm: true` 才会回放。 |
+| | `procedure_run` | 重放学会的操作；`path` 为 `分类/操作`。后台/前台/子会话的桌面操作若含 `outward` 步骤，需要显式带 `confirm: true` 才会回放。 |
 | | `procedure_save` | 把跑通的步骤存成操作；不带 `json` 时返回完整格式说明。 |
 | | `procedure_note` | 写某个分类的说明：对应哪个程序或网站、网址与别称、注意事项。 |
 | | `procedure_routines` | 把每个 `onAlarm` 网页操作各跑一次，各用单独的标签页。 |
@@ -203,7 +218,7 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `name`、`category` | 文件位置：`<procedures>/<category>/<name>.json`。 |
 | `description` | 一行说明，告诉 Agent 什么时候该用它。 |
 | `params` | 可选参数：参数名到 `type`（`string`、`number`、`boolean`）、`required`、`description` 的映射。`onAlarm` 操作不能声明必填参数。 |
-| `where` | 要操作用户电脑的操作写 `"desktop"`（后台模式）或 `"screen"`（前台模式）；这类操作不能设 `onAlarm`、`summary`、`messages`。只在网页上做的操作不写。 |
+| `where` | 要操作用户电脑的操作写 `"desktop"`（后台模式）、`"screen"`（前台模式）或 `"session"`（子会话容器）；这类操作不能设 `onAlarm`、`summary`、`messages`。只在网页上做的操作不写。 |
 | `steps` | 按顺序执行的步骤，最多 40 步。 |
 | `onAlarm` | 标记为定时操作，供 `procedure_routines` 与定时任务使用。 |
 | `summary` | 可选模板，用于定时报告，例如 `私信 {{count}} 条`。 |
@@ -264,6 +279,9 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `off` | 什么都不做；不提供 `desktop` 工具。 | 不受影响。 |
 | `background` | 截取一个窗口并向它投递输入。 | 不受影响。你用电脑的同时 Agent 也能干活。 |
 | `foreground` | 整块屏幕，用真实的鼠标键盘。 | 跟着 Agent 走。需要管理员权限（UAC）。 |
+| `session` | 在 Windows 子会话的独立桌面上用真实输入操作。 | 不受影响（不占主桌面键鼠）。 |
+
+**子会话容器（`session` 模式）。** 这条路要求本机环境就绪。设置页的会话卡片先调 `GET /session/status` 显示诊断（`ready` 就绪 / `needs-repair` 需要修复 / `needs-restart` 需要重启 / `blocked` 不可用）和每一条发现；点「一键修复」并在页面内确认后，才 `POST /session/repair`（带 `confirm: true`，可能弹 UAC 或要求重启 Windows，UAC 取消或失败按接口返回原样提示，不会自动重启）。预览开关调 `POST /session/preview`（`visible`），预览帧率可选 0 / 30 / 60 / 120（0 = 不预览；30 / 60 / 120 随修复请求的 `frameRate` 提交）；「一键停下」调 `POST /session/stop`（`confirm: true`）。诊断不是 `ready` 时不要把它当可用。真机验收（2026-12-17）已实测通过：`setDesktopMode('session')` 拉起并复用了子会话，`open`/`shot`/`uia`/真实点击与输入均可用，审计轨迹带 `mode: "session"` 与 `sessionId`（详情见 `docs/design/acceptance/session-container-2026-12-17.md`）。当时探测仍报 `needs-restart`，唯一原因是与子会话无关的 Gaming Services 待改名的文件（CBS 与 Windows Update 的待重启键都已清空），环境实际已就绪；UAC 取消与 L2/L3 凭据梯度未实测。预览走共享内存帧缓冲（`Global\evocu_<id>_frames`，无 `SeCreateGlobalPrivilege` 时帧桥自动回退 `Local\`、跨会话不可见）：开启预览才映射，0 fps 即不预览、不分配映射，关闭预览或子会话断开时立即解除映射归还内存。
 
 后台模式的细节：
 
@@ -280,7 +298,7 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 
 ### 按应用策略
 
-上面三种模式是全局设置。`app-policies.json`（在插件设置页的「按应用」里编辑）可以为单个程序加规则，匹配方式三选一：
+上面四种模式是全局设置。`app-policies.json`（在插件设置页的「按应用」里编辑）可以为单个程序加规则，匹配方式三选一：
 
 | `match` | 匹配什么 |
 | --- | --- |
@@ -288,17 +306,21 @@ evolution-computer-use-win [init|serve|resume|routines|status] [选项]
 | `app:微信` | Agent 传给 `open` 的程序名。 |
 | `title:无标题 - Notepad` | 窗口标题，用于同一个 exe 打开多个文档的情况。 |
 
-首条命中生效；没有规则的程序按全局模式走。`mode: "foreground"` 表示动这个程序之前先申请管理员助手（UAC）——用户在弹窗里拒绝，这一步就失败，全局模式保持用户所选不变。`mode: "background"` 表示即使全局是前台，这个程序也按后台来做，只截它自己的窗口，不截整屏。离开那个借用前台助手的程序后，助手会自动关掉。
+首条命中生效；没有规则的程序按全局模式走。`mode: "foreground"` 表示动这个程序之前先申请管理员助手（UAC）——用户在弹窗里拒绝，这一步就失败，全局模式保持用户所选不变。`mode: "background"` 表示即使全局是前台，这个程序也按后台来做，只截它自己的窗口，不截整屏。`mode: "session"` 表示这个程序在子会话容器里跑（只有子会话这一条路，不是主桌面会话）；它同样不占主桌面键鼠。离开那个借用前台助手的程序后，助手会自动关掉。
 
 设置页会用缩略图列出可见窗口，像 OBS 的窗口捕捉那样：点一个窗口，规则里就填好它的 `exe:` 名（文档窗口则用 `title:`）。
 
-已保存的操作按它记录时的 `where` 重放（`"desktop"` 是后台、`"screen"` 是前台），按应用策略不会改变操作的重放方式。
+已保存的操作按它记录时的 `where` 重放（`"desktop"` 是后台、`"screen"` 是前台、`"session"` 是子会话容器），按应用策略不会改变操作的重放方式。
 
-**回放保护。** `where` 为 `desktop`/`screen` 的操作若包含 `outward` 步骤，`procedure_run` 必须带 `confirm: true` 才会回放，否则拒绝并列出会外发/点击的步骤；保存这类操作时若首步 `open` 与当前绑定的程序一致，会记录 `window: {exe, title}`，回放 `open` 之后若前台程序不符会拒绝继续（避免窗口变了点到别处）。`app-policies.json` 还支持可选 `perception`（`uia`、`screen` 或 `browser`），`inspect_window` 会把它作为读这个程序的建议。
+**回放保护。** `where` 为 `desktop`/`screen`/`session` 的操作若包含 `outward` 步骤，`procedure_run` 必须带 `confirm: true` 才会回放，否则拒绝并列出会外发/点击的步骤；保存这类操作时若首步 `open` 与当前绑定的程序一致，会记录 `window: {exe, title}`，回放 `open` 之后若前台程序不符会拒绝继续（避免窗口变了点到别处）。`app-policies.json` 还支持可选 `perception`（`uia`、`screen` 或 `browser`），`inspect_window` 会把它作为读这个程序的建议。
 
 ## 浮窗与外观
 
 Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操作横幅、右上角的思考浮窗、以及它左边的审计浮窗。三块都由同一个 WinForms 小助手绘制，默认鼠标穿透。后台操作时，同一个助手还会在每次鼠标动作的位置画一个 DSH 指针；它压在目标窗口之上、盖住目标窗口的前台应用之下。并请 Windows 把这些浮层排除在捕获之外（`SetWindowDisplayAffinity` 的 `WDA_EXCLUDEFROMCAPTURE`）：窗口截图里不会有它们，整屏截图在部分系统上仍可能带上。可以在 DSH 插件设置页里调，也可以手改 `~/.evolution-computer-use/appearance.json`；每个字段都有默认值，文件缺了或写坏了都不影响使用。
+
+### 需要前台操作提示音
+
+Agent 在回复或桌面工具报错里明确请用户「切到前台模式」时（例如后台模式够不着管理员程序或只认真实输入的应用），设置页会播放一声提示音，提醒用户来处理。设置页「提示音」页签可开关、从三种内置音（叮咚 / 柔和 / 提醒）里选、调音量，或上传自己的 WAV（≤ 2 MB，8–96 kHz，0.05–15 秒，单/双声道）替换；设置存 `~/.evolution-computer-use/foreground-sound.json`，自定义音频存 `~/.evolution-computer-use/foreground-sound/custom.wav`。检测做了否定词过滤（「不需要前台」不会响）、全局 4 秒与会话 15 秒冷却，同一请求只响一次。
 
 ### 操作横幅
 
@@ -323,6 +345,8 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 ### 审计记录
 
 每个桌面动作还会往 `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl` 追加一行 JSON：`at`、`session`、`turn`、`tool`、`action`、`app`、`exe`、`title`、坐标、各类标志、按键与修饰键、文本、方向、秒数、`ok` 与结果、理由，以及截图的相对路径。**键入的文本不会明文落盘**：`text` 只写 `‹已隐去 N 字›`；`page_read`、`page_eval`、`inbox_read` 以及 desktop `clipboard` 的 `result` 也只写 `‹内容已隐去 N 字，不入审计›`。理由优先用工具调用或操作步骤里的 `reason`；没给就用 `activity.json` 里 Agent 最后一段思考，截到 500 字。
+
+同一次动作的紧凑轨迹另写在 `audit/trace-YYYY-MM-DD.<seq>.trc`（NDJSON，按 512 KB 或 2048 步分段；旧段冷存 `.trc.gz`，`trace export` 会流式读回并还原成与上面同形的 jsonl，或 `--format md` 的可读回放）。`trace distill` 把走通的轨迹蒸馏成可编辑的 procedure 草稿；`trace visual` 使用 RGBA 帧目录生成/校验视觉差分时间线，关键帧与补丁的 CAS 位于 `audit/shots/blobs/<sha256-16>.rgba`。
 
 保留策略默认 7 天、截图最多 500 MB、最多 5,000 条；截图可以关掉。服务器停着的时候，整个目录随时可以删。
 
@@ -355,11 +379,12 @@ Agent 在这台电脑上干活时最多会出现三块窗口：顶部一条操�
 | `<data>/startup-report.json` | 最近一次自动启动扫描与自测的结果。 |
 | `<data>/selftest/` | 自测过程中截的图。 |
 | `<data>/desktop-mode.json` | DSH 插件固定写到 `~/.evolution-computer-use/desktop-mode.json`，`--data` 不会移动它；服务每 0.8 秒读一次。 |
+| `<data>/session-control.json` | 仅在子会话运行期间存在：127.0.0.1 回环控制端口的地址与随机令牌（原子写入，会话结束即删）。 |
 | `<data>/activity.json` | 浮窗显示的内容，插件写到同一个固定目录；要让服务读别处，设 `EVOCU_ACTIVITY_FILE`。 |
 | `<data>/activity-settings.json` | 浮窗的位置、大小、不透明度与锁定，由插件在固定目录里读写。 |
 | `<data>/appearance.json` | 操作横幅、思考浮窗、审计浮窗的文字、颜色、字体与排版；插件写到固定目录。 |
 | `<data>/app-policies.json` | 按程序的前后台规则；插件写到固定目录，服务每 0.8 秒读一次。 |
-| `<data>/audit/` | `audit-YYYY-MM-DD.jsonl`（每个动作一行）、`audit-live.tsv`（审计浮窗读的最新 40 行）、`shots/`（截图）。 |
+| `<data>/audit/` | `audit-YYYY-MM-DD.jsonl`（每个动作一行）、`audit-live.tsv`（审计浮窗读的最新 40 行）、`trace-YYYY-MM-DD.<seq>.trc(.gz)`（紧凑轨迹）、`shots/`（截图与 `shots/blobs/` 视觉差分 CAS）。 |
 | `<data>/fonts/` | 从设置页上传的字体。 |
 | `<data>/overlay.lock` | 单实例锁，由服务器进程持有，文件里是它的 PID。 |
 | `<data>/desktop-stopped` | 仅在紧急停止生效时存在。 |
@@ -395,9 +420,11 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 402 个用例（400 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语，以及用假 helper 测的桌面驱动。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+测试共 727 个用例（725 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
 
 ## 更新记录
+
+**未发布**：新增子会话容器（session 模式）接线与设置页面板（环境探测/修复、预览帧率、一键停止）；新增 `trace export` / `trace distill` / `trace visual` 与视觉差分 CAS；win32 helper 与子会话 host 预编译 DLL 快路径（源码指纹 + SHA-256，可回退 Add-Type）；新增“需要前台操作”提示音（`scripts/generate-foreground-sounds.mjs` 合成三种内置音，设置页可试听、调音量、上传自定义 WAV）；修复手工 MCP 项与插件 `serverName "evolution-computer-use"` 重名导致的设置页报错；修复隔离桌面下 UIA `toggle`（CheckBox/Button 改走 `BM_CLICK`）与会话生命周期清理（孤儿会话回收、并发 `startSession` 互斥、预览桥退出状态回收）。
 
 **0.5.0**：新增后台桌面原语 `displays` / `registry` / `prockill` / `notify` / `waitfor`；`uia list` 上限 500、`uia` 文字优先；`EVOCU_IMAGE_EDGE` 可调截屏长边；懒加载工具 schema（`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`，DSH 插件默认）；回放保护（`outward` 需 `confirm: true`、`window` 指纹校验）；隐私加固（审计键入/页面/信箱/剪贴板脱敏、`messages.jsonl` 加密与轮转）；设置接口跨站防护；浏览器端口文件只删陈旧文件；MCP 经 `@deepseek-ai/dsh-mcp-manager/server` 注册（可见于 DSH 连接器）；`peerDependencies` 覆盖预发布版本。
 

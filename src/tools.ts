@@ -15,13 +15,14 @@ import { DESKTOP_MODES, isDesktopMode, type DesktopMode } from './desktop/mode.t
 /** 每一步都可以说为什么做：这句话原样写进审计，用户看得见 agent 的打算。 */
 const REASON = { type: 'string' as const, description: '为什么做这一步，写进审计记录' };
 
-const POLICY_NOTE = '按应用设置的前后台策略优先于当前模式：策略要前台的程序会先申请管理员权限，用户拒绝时这一步失败；策略要后台的程序只把输入投给它的窗口。';
+const POLICY_NOTE = '按应用设置的模式策略优先于当前模式：策略要前台的程序会先申请管理员权限，用户拒绝时这一步失败；策略要 session 的程序会在独立子会话容器里做；策略要后台的程序只把输入投给它的窗口。';
+const SESSION_NOTE = `操作用户的电脑（session 模式：独立子会话容器里用真实输入，不占主桌面键鼠，看不到主桌面已开的窗口）。读无障碍文字用 uia；看视觉用 shot；输入用 click/type 等真实输入。管理员权限的程序在这里也能用。action 取后台模式的同一套（open/shot/click/type/press/scroll/uia/...）。`;
 
-const DESKTOP_NOTE = `操作用户的电脑（后台模式）：能读无障碍文字就先读文字——对可访问程序用 uia op=list 拿控件和 ref，再按 ref 用 invoke/setValue 等（纯文字、不附图）；没有可读控件、或要看视觉时，才 desktop shot 看截图、按像素 click/type。输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。管理员权限的程序（很多游戏）后台够不着，请用户切前台。action 取一种：open（app 写程序名，托盘里的会点开；path 写 exe；file 写文档；url 用 agent 自己的后台浏览器打开并截图，不碰用户的浏览器、不抢焦点；不写就列出窗口）｜shot｜click（x、y 是截图像素，取值 0..宽-1、0..高-1；截图是缩放过的，窗口大小或位置变了要重新 shot，别用旧坐标；double 双击、right 右键、hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住、right 右键）｜type（text；给 x、y 就先点那里；submit 回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（渐进放大：x、y 到 x2、y2 是**当前这张图**上的像素；第一次在整图上框，之后可在上一张放大图上继续框，逐级更清晰，最多 6 级。每次结果会说这是第几级、这块在整图的位置和大小、局部图尺寸，以及「局部像素 → 整图坐标」的换算公式；点击一律用整图坐标，不要用局部图的坐标去点）｜record（录 seconds 秒，最多 600；every 每帧秒数，默认 1；pause=false 录完不暂停）｜stop（停录）｜review（不带参数看全片，from、to 一段，at 某一秒）｜displays（列出显示器几何，多屏时用）｜registry（读注册表，只读：hive 给 HKCU/HKLM/HKCR/HKU、path 子键、name 值名；不给 name 就列值和子键）｜prockill（结束进程：给 pid 或 name）｜notify（给用户弹个通知：text，可给 title）｜waitfor（等标题含 text 的窗口出现，seconds 最多 60）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）：op=list 先列出窗口里的控件和编号 ref，可给 max（最多 500）；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（可为空）；op=getText 读文字/值；op=wait 等出现或消失（value="gone"），max 等待秒数（默认 5、最多 10）。uia 动作默认只回文字、不附图（要看再给 shot:true）；setValue/invoke 等会自动读回文字。不会自动切换、不抢前台）｜clipboard（op=get 读剪贴板里的文字；op=set 带 text 替换剪贴板内容，会改用户共享的剪贴板，理由里说明）｜paste（把剪贴板内容粘贴进当前窗口的输入框；可先给 x、y，submit 回车）｜offscreen（把本任务里用 open 打开、当前绑定的窗口移到屏幕外，不遮挡用户，仍可读可点）｜onscreen（把它放回原位置）｜finish（结束本次任务：把这次任务中用 open 新打开的窗口关掉，任务开始前就已存在的窗口保持不动；任务做完时调用一次）。省时间：读状态优先 uia op=list（纯文字、无图）；画面没变时不再附同一张图，要看就 desktop shot；连点/连输这类确定动作可加 quiet:true 跳过逐步截图，最后 desktop shot 确认一次。每步之后看结果确认，没反应就换办法、别重复同一下。后台消息动不了的程序（Java/AWT/Qt 等）先试 uia，不行再请用户同意切前台。浏览器（Edge/Chrome/Electron）里的网页内容用 agent 自己的 page_* 打开这个网址操作，别对浏览器窗口 uia list（只看得到外壳）；只有要操作用户已开的那个页面才谈前台。都别自行切前台、别改用命令行。每步可给 reason 写进审计。确定的一连串动作（填几格、连点、点完再输再回车）用 batch 一次发过来：前面不附图、最后一张截图校验，比一步一次调用省往返。换一个新程序，先用 inspect_window 看它该用 uia 文字还是截图。`;
+const DESKTOP_NOTE = `操作用户的电脑（后台模式）：能读无障碍文字就先读文字——对可访问程序用 uia op=list 拿控件和 ref，再按 ref 用 invoke/setValue 等（纯文字、不附图）；没有可读控件、或要看视觉时，才 desktop shot 看截图、按像素 click/type。输入直接投给那个窗口，不动用户的鼠标、不抢焦点，用户用着电脑也能用。学会的操作先用 computer_use 找。管理员权限的程序（很多游戏）后台够不着：先请用户同意切到 session 模式（desktop_mode(mode="session", confirm=true)）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切前台。action 取一种：open（app 写程序名，托盘里的会点开；path 写 exe；file 写文档；url 用 agent 自己的后台浏览器打开并截图，不碰用户的浏览器、不抢焦点；不写就列出窗口）｜shot｜click（x、y 是截图像素，取值 0..宽-1、0..高-1；截图是缩放过的，窗口大小或位置变了要重新 shot，别用旧坐标；double 双击、right 右键、hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住、right 右键）｜type（text；给 x、y 就先点那里；submit 回车）｜press（key：${DESKTOP_KEYS}；hold 按住几秒）｜scroll（direction 为 up/down/left/right，可加 x、y）｜zoom（渐进放大：x、y 到 x2、y2 是**当前这张图**上的像素；第一次在整图上框，之后可在上一张放大图上继续框，逐级更清晰，最多 6 级。每次结果会说这是第几级、这块在整图的位置和大小、局部图尺寸，以及「局部像素 → 整图坐标」的换算公式；点击一律用整图坐标，不要用局部图的坐标去点）｜record（录 seconds 秒，最多 600；every 每帧秒数，默认 1；pause=false 录完不暂停）｜stop（停录）｜review（不带参数看全片，from、to 一段，at 某一秒）｜displays（列出显示器几何，多屏时用）｜registry（读注册表，只读：hive 给 HKCU/HKLM/HKCR/HKU、path 子键、name 值名；不给 name 就列值和子键）｜prockill（结束进程：给 pid 或 name）｜notify（给用户弹个通知：text，可给 title）｜waitfor（等标题含 text 的窗口出现，seconds 最多 60）｜uia（UI Automation，给不认后台消息的程序（Java/Tk/Electron/WebView2/Qt）：op=list 先列出窗口里的控件和编号 ref，可给 max（最多 500）；再按 ref 用 op=invoke/setValue/select/toggle/expand/collapse/scrollIntoView，setValue 要带 value（可为空）；op=getText 读文字/值；op=wait 等出现或消失（value="gone"），max 等待秒数（默认 5、最多 10）。uia 动作默认只回文字、不附图（要看再给 shot:true）；setValue/invoke 等会自动读回文字。不会自动切换、不抢前台）｜clipboard（op=get 读剪贴板里的文字；op=set 带 text 替换剪贴板内容，会改用户共享的剪贴板，理由里说明）｜paste（把剪贴板内容粘贴进当前窗口的输入框；可先给 x、y，submit 回车）｜offscreen（把本任务里用 open 打开、当前绑定的窗口移到屏幕外，不遮挡用户，仍可读可点）｜onscreen（把它放回原位置）｜finish（结束本次任务：把这次任务中用 open 新打开的窗口关掉，任务开始前就已存在的窗口保持不动；任务做完时调用一次）。省时间：读状态优先 uia op=list（纯文字、无图）；画面没变时不再附同一张图，要看就 desktop shot；连点/连输这类确定动作可加 quiet:true 跳过逐步截图，最后 desktop shot 确认一次。每步之后看结果确认，没反应就换办法、别重复同一下。后台消息动不了的程序（Java/AWT/Qt 等）先试 uia；uia 也不行，先请用户同意切到 session 模式（desktop_mode(mode="session", confirm=true)），只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切前台。浏览器（Edge/Chrome/Electron）里的网页内容用 agent 自己的 page_* 打开这个网址操作，别对浏览器窗口 uia list（只看得到外壳）；只有要操作用户已开的那个页面才谈前台。都别自行切前台、别改用命令行。每步可给 reason 写进审计。确定的一连串动作（填几格、连点、点完再输再回车）用 batch 一次发过来：前面不附图、最后一张截图校验，比一步一次调用省往返。换一个新程序，先用 inspect_window 看它该用 uia 文字还是截图。`;
 /** Foreground mode: the same actions over the whole screen with the real mouse and keyboard. */
 const SCREEN_NOTE = `操作用户的电脑（前台模式）：用户把电脑交给了你。看整个屏幕的截图，用真的鼠标键盘按图上的像素操作，游戏和管理员程序也能用；用户的鼠标会跟着动。用户连按两下 Esc 或点屏幕顶上的「停下」就停。action 和后台模式一样：open（把程序放到最前面，没开的会启动；path 写 exe 启动它；file 写文档用默认程序打开；url 写网址交给浏览器打开；不写 app 就列出窗口）｜close（关闭当前窗口）｜move（x、y 只移动鼠标不点击）｜shot｜click（x、y，double、right，hold 长按几秒）｜drag（x、y 拖到 x2、y2；hold 先按住几秒，right）｜type（text，可先给 x、y，submit）｜press（key：${DESKTOP_KEYS}；hold 按住几秒，比如游戏里按住 w 走路）｜scroll（direction，可加 x、y）｜zoom（x、y 到 x2、y2）｜record（seconds、every、pause）｜stop｜review（from、to 或 at）。走通的步骤可以 procedure_save 存成 where:"screen" 的操作，以后在前台模式下用 procedure_run 回放。每一步都可以给 reason（为什么做这一步），它会写进用户能看的审计。`;
 
-export const FORMAT_NOTE = '格式不对时保存会被拒绝并说明哪里不对。文件是 JSON：name（操作名，中文也行，不含 / 和 .）、category（分类，比如 wechat、bilibili）、description、params（{名字:{type,required?}}）、steps。步骤各取一种：open｜click｜type {into,text}｜press｜wait {text|anchor|url,seconds?}｜check｜extract {list,fields,limit?}｜script（可 return，as 存成值）。锚点 {role?,name?,text?,css?,nth?（从 0 数）}，role、name 用 page_read 里看到的；extract 的字段可以只写 attr，读列表项自己。文字里的 {{参数}} 会代入。会向外发出的步骤标 outward:true。extract 一条都没有、某个字段每条都空、带 as 的 script 结果为空，都算没跑通；本来就可能为空的（比如没有未读）在那一步加 allowEmpty:true。check 最多等 3 秒。没跑通而且还没有向外的动作时，会依次试最近 2 个旧版本。onAlarm:true 表示例行操作，procedure_routines 时自动跑（不能有必填参数和 outward 步骤）；summary 可用 {{as 名}} 和 {{count}}。messages 把 extract 的字段记成消息：channel、conversationType 写死，accountId、conversationId、messageId、speakerId、content 必填，其余可选，都是 {{字段}} 模板，outgoing 算出 true 表示是你自己发的。\n用户电脑上用 desktop 走通的：后台模式写 where:"desktop"，前台模式写 where:"screen"（只能在前台模式下跑）。步骤各取一种：open（程序名或窗口标题，比如「微信」「朋友圈」）｜click {x,y,double?,right?,hold?}｜drag {x,y,x2,y2,right?,hold?}｜type {text,x?,y?}｜press（同 desktop 的按键，可加 hold）｜scroll {direction,x?,y?}｜wait {seconds}；每一步都能加 reason（为什么做，写进审计）。x、y 是 desktop 截图上的像素（desktop 是窗口的截图，screen 是整个屏幕的截图），大小变了会按比例跟着变。回放时步与步之间不停，手动做时等过的地方（点完才弹出的窗口）要写 wait。不能用 onAlarm、summary、messages。跑完会给最后一张截图，自己看做成了没有。';
+export const FORMAT_NOTE = '格式不对时保存会被拒绝并说明哪里不对。文件是 JSON：name（操作名，中文也行，不含 / 和 .）、category（分类，比如 wechat、bilibili）、description、params（{名字:{type,required?}}）、steps。步骤各取一种：open｜click｜type {into,text}｜press｜wait {text|anchor|url,seconds?}｜check｜extract {list,fields,limit?}｜script（可 return，as 存成值）。锚点 {role?,name?,text?,css?,nth?（从 0 数）}，role、name 用 page_read 里看到的；extract 的字段可以只写 attr，读列表项自己。文字里的 {{参数}} 会代入。会向外发出的步骤标 outward:true。extract 一条都没有、某个字段每条都空、带 as 的 script 结果为空，都算没跑通；本来就可能为空的（比如没有未读）在那一步加 allowEmpty:true。check 最多等 3 秒。没跑通而且还没有向外的动作时，会依次试最近 2 个旧版本。onAlarm:true 表示例行操作，procedure_routines 时自动跑（不能有必填参数和 outward 步骤）；summary 可用 {{as 名}} 和 {{count}}。messages 把 extract 的字段记成消息：channel、conversationType 写死，accountId、conversationId、messageId、speakerId、content 必填，其余可选，都是 {{字段}} 模板，outgoing 算出 true 表示是你自己发的。\n用户电脑上用 desktop 走通的：后台模式写 where:"desktop"，前台模式写 where:"screen"（只能在前台模式下跑），子会话容器（session 模式）里走通的写 where:"session"（在独立子会话里用真实输入回放，不占主桌面键鼠）。步骤各取一种：open（程序名或窗口标题，比如「微信」「朋友圈」）｜click {x,y,double?,right?,hold?}｜drag {x,y,x2,y2,right?,hold?}｜type {text,x?,y?}｜press（同 desktop 的按键，可加 hold）｜scroll {direction,x?,y?}｜wait {seconds}；每一步都能加 reason（为什么做，写进审计）。x、y 是 desktop 截图上的像素（desktop 是窗口的截图，screen 是整个屏幕的截图），大小变了会按比例跟着变。回放时步与步之间不停，手动做时等过的地方（点完才弹出的窗口）要写 wait。不能用 onAlarm、summary、messages。跑完会给最后一张截图，自己看做成了没有。';
 
 export interface ToolsDeps {
   browser: Pick<Browser, 'run'> & Partial<Pick<Browser, 'tabs' | 'switchTab'>>; library: ProcedureLibrary;
@@ -31,6 +32,8 @@ export interface ToolsDeps {
   desktop?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
   /** Foreground mode is on: the desktop tool works the whole screen through these instead; saved operations still replay through `desktop`. */
   screen?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
+  /** Session mode: the child-session container's desktop (real input); saved `where: 'session'` operations replay through these. */
+  session?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
   /** Per-app policies: which mode this one step should run in; absent when the host has no policies. */
   pick?(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined>;
   /** The mode the user's computer is in now; absent when the host does not offer desktop control at all. */
@@ -156,9 +159,9 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     try {
       const value = JSON.parse(json) as Record<string, unknown>;
       if (!value || typeof value !== 'object' || Array.isArray(value)) return json;
-      if (value.where !== 'desktop' && value.where !== 'screen') return json;
+      if (value.where !== 'desktop' && value.where !== 'screen' && value.where !== 'session') return json;
       if (value.window !== undefined) return json;
-      const live = value.where === 'screen' ? deps.screen : deps.desktop;
+      const live = value.where === 'screen' ? deps.screen : value.where === 'session' ? deps.session : deps.desktop;
       const about = live?.about?.();
       if (!about) return json;
       const steps = Array.isArray(value.steps) ? value.steps : [];
@@ -180,10 +183,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'computer_use', description: '用电脑之前先说这次要用的程序或网站（target 只写对象，比如「微信」「B站」，不写要做的事），返回这一类的说明、学会的操作名和文件所在的文件夹；要看某个操作的参数和步骤就读它的文件。不说就列出现在能用的模块、学会的操作有哪些分类，以及哪里坏了。', parameters: { target: { type: 'string' }, reason: REASON },
       // Asked without naming anything, the agent is first told which modules it has right now, and what is broken.
       execute: async ({ target }) => target?.trim() ? catalogText(deps.library, target) : [modules(), catalogText(deps.library), health()].filter(Boolean).join('\n') }),
-    defineTool({ name: 'procedure_run', description: '跑一个学会的操作：path 写「分类/操作」，args 是它声明的参数。不调模型，直接回放；没跑通会说第几步、为什么。后台/前台模式的操作（where 为 desktop/screen）如果含 outward 步骤（会真的点下去/发出去），要先确认界面没变，再带 confirm:true 重跑一次。', parameters: { path: { type: 'string', required: true }, args: { type: 'object' }, confirm: { type: 'boolean', description: '确认现在就是那个界面：含 outward 步骤的 desktop/screen 回放需要它为 true' }, reason: REASON },
+    defineTool({ name: 'procedure_run', description: '跑一个学会的操作：path 写「分类/操作」，args 是它声明的参数。不调模型，直接回放；没跑通会说第几步、为什么。后台、前台或子会话模式的操作（where 为 desktop/screen/session）如果含 outward 步骤（会真的点下去/发出去），要先确认界面没变，再带 confirm:true 重跑一次。', parameters: { path: { type: 'string', required: true }, args: { type: 'object' }, confirm: { type: 'boolean', description: '确认现在就是那个界面：含 outward 步骤的 desktop/screen/session 回放需要它为 true' }, reason: REASON },
       execute: async ({ path, args, confirm }, context) => runStored(path, args ?? {}, context.signal, confirm === true) }),
     // The format is long and only needed when the agent writes one, so it is handed over on asking rather than sent with every step.
-    defineTool({ name: 'procedure_save', description: `把用 page_* 或 desktop 走通的步骤存成一个操作，以后用 procedure_run 直接跑；同名覆盖、留下旧版本。文件在 ${deps.library.dir}，也可以直接改。json 是整份操作；第一次写或记不清格式，就不带 json 调一次，会给出完整的格式说明。`, parameters: { json: { type: 'string' }, reason: REASON },
+    defineTool({ name: 'procedure_save', description: `把用 page_* 或 desktop 走通的步骤存成一个操作，以后用 procedure_run 直接跑；同名覆盖、留下旧版本。会话容器（session 模式）里走通的操作要写 where:"session"。文件在 ${deps.library.dir}，也可以直接改。json 是整份操作；第一次写或记不清格式，就不带 json 调一次，会给出完整的格式说明。`, parameters: { json: { type: 'string' }, reason: REASON },
       execute: async ({ json }) => {
         if (!json?.trim()) return `操作文件的格式：\n${FORMAT_NOTE}`;
         json = withWindow(json);
@@ -204,7 +207,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   ];
   const live = deps.screen ?? deps.desktop;
   const desktop: ToolSpec[] = !live ? [] : [
-    defineTool({ name: 'desktop', description: (deps.screen ? SCREEN_NOTE : DESKTOP_NOTE) + (deps.pick ? POLICY_NOTE : ''), parameters: {
+    defineTool({ name: 'desktop', description: (deps.screen ? SCREEN_NOTE : deps.mode?.() === 'session' ? SESSION_NOTE : DESKTOP_NOTE) + (deps.pick ? POLICY_NOTE : ''), parameters: {
       action: { type: 'string', required: true }, app: { type: 'string' }, url: { type: 'string' }, path: { type: 'string' }, file: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' },
       double: { type: 'boolean' }, right: { type: 'boolean' }, hold: { type: 'number' }, text: { type: 'string' }, stream: { type: 'boolean' }, submit: { type: 'boolean' }, key: { type: 'string' }, direction: { type: 'string' }, op: { type: 'string' }, ref: { type: 'string' }, value: { type: 'string' }, max: { type: 'number' }, quiet: { type: 'boolean' }, shot: { type: 'boolean' },
       hive: { type: 'string' }, name: { type: 'string' }, pid: { type: 'number' }, title: { type: 'string' },
@@ -246,14 +249,15 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   const inbox = deps.inbox;
   /** The switch itself stays offered whatever the mode, or turning it back on could only be done outside the agent. */
   const switching: ToolSpec[] = !deps.setMode ? [] : [
-    defineTool({ name: 'desktop_mode', description: `设置怎么操作用户的电脑，现在：${deps.mode?.() ?? 'off'}。mode 取 off（关掉，不再用用户的电脑）｜background（后台：只往当前窗口投递输入，不动用户的鼠标、不抢焦点，用户用着电脑也能用）｜foreground（前台：整个屏幕，真的鼠标键盘，用户的鼠标会跟着动，要管理员权限）。切到前台等于接管用户的鼠标键盘，必须先问用户同不同意，同意了再带 confirm: true 调用；不带 confirm 不会去请求管理员权限。从后台切到前台失败时后台模式会留着。`, parameters: {
-      mode: { type: 'string', required: true }, confirm: { type: 'boolean', description: '切到前台要用户明确同意，传 true' }, reason: REASON,
+    defineTool({ name: 'desktop_mode', description: `设置怎么操作用户的电脑，现在：${deps.mode?.() ?? 'off'}。mode 取 off（关掉，不再用用户的电脑）｜background（后台：只往当前窗口投递输入，不动用户的鼠标、不抢焦点，用户用着电脑也能用）｜session（子会话：独立子会话容器里用真实输入，不占主桌面键鼠；适合游戏、Chromium/Electron、Qt、Java、WebView2 和管理员窗口）｜foreground（前台：整个屏幕，真的鼠标键盘，用户的鼠标会跟着动，要管理员权限）。切到前台等于接管用户的鼠标键盘，必须先问用户同不同意，同意了再带 confirm: true 调用；不带 confirm 不会去请求管理员权限。首次切到 session 也要先问用户同不同意（会走管理员授权），同意了再带 confirm: true 调用；需要系统修复、凭据或提权投递时同样带 confirm: true。从后台切到前台失败时后台模式会留着。`, parameters: {
+      mode: { type: 'string', required: true }, confirm: { type: 'boolean', description: '切到前台或首次切到 session 要用户明确同意，传 true' }, reason: REASON,
     }, execute: async ({ mode, confirm }) => {
       if (!isDesktopMode(mode)) throw new Error(`mode 只能是 ${DESKTOP_MODES.join('、')}`);
       if (mode === 'foreground' && confirm !== true) return '还没有切换：前台模式会接管用户的鼠标键盘，并请用户确认管理员权限。先问用户同不同意，同意了再带 confirm: true 调用。';
+      if (mode === 'session' && confirm !== true && deps.mode?.() !== 'session') return '还没有切换：session 模式在独立的子会话容器里用真实输入，不占主桌面键鼠，首次开启要先问用户同不同意（会走管理员授权），同意了再带 confirm: true 调用。';
       const why = await deps.setMode!(mode);
       if (why) return mode === 'foreground' && deps.mode?.() === 'background' ? `前台模式没有打开，仍保持后台模式：${why}` : `没能切换：${why}`;
-      return mode === 'off' ? '已关闭桌面控制。' : mode === 'background' ? '已切换到后台模式：只向目标窗口投递输入，不动用户的鼠标、不抢焦点。' : '已切换到前台模式：整个屏幕，使用真实的鼠标和键盘。';
+      return mode === 'off' ? '已关闭桌面控制。' : mode === 'background' ? '已切换到后台模式：只向目标窗口投递输入，不动用户的鼠标、不抢焦点。' : mode === 'session' ? '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。' : '已切换到前台模式：整个屏幕，使用真实的鼠标和键盘。';
     } }),
   ];
   const mail: ToolSpec[] = !inbox ? [] : [
@@ -267,8 +271,9 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     // 按应用策略可能同时借来前台助手，所以先看用户自己选的是哪个模式，只有没给 mode 时才按有没有整屏工具来猜。
     const chosen = deps.mode?.();
     const whole = chosen === 'foreground' || (chosen === undefined && deps.screen !== undefined);
-    const desktop = deps.desktop || deps.screen ? `desktop（用户的电脑，${whole ? '前台模式：整个屏幕，真的鼠标键盘' : '后台模式：一个窗口，不动用户的鼠标'}）` : '';
-    const switching = deps.setMode ? `desktop_mode（关闭、后台、前台之间切换，现在：${deps.mode?.() ?? 'off'}）` : '';
+    const what = chosen === 'session' ? 'session 模式：独立子会话，不占主桌面键鼠' : whole ? '前台模式：整个屏幕，真的鼠标键盘' : '后台模式：一个窗口，不动用户的鼠标';
+    const desktop = deps.desktop || deps.screen || deps.session ? `desktop（用户的电脑，${what}）` : '';
+    const switching = deps.setMode ? `desktop_mode（关闭、后台、session、前台之间切换，现在：${deps.mode?.() ?? 'off'}）` : '';
     return `现在能用：page_*（专用浏览器）、${desktop ? `${desktop}、` : ''}${switching ? `${switching}、` : ''}procedure_*（学会的操作）${inbox ? '、inbox_read（信箱）' : ''}。`;
   }
   function health(): string {
@@ -314,9 +319,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     checkArgs(procedure, input);
     const kept = deps.library.kept(path);
     // Each mode replays what was found in it: one window in the background, the whole screen in the foreground.
-    const live = procedure.where === 'screen' ? deps.screen : procedure.where === 'desktop' ? deps.desktop : undefined;
+    const live = procedure.where === 'screen' ? deps.screen : procedure.where === 'desktop' ? deps.desktop : procedure.where === 'session' ? deps.session : undefined;
     if (procedure.where === 'desktop' && !live) throw new Error(`${path} 是用户电脑上的操作（后台模式），要用户先打开桌面控制`);
     if (procedure.where === 'screen' && !live) throw new Error(`${path} 是在整个屏幕上做的操作（前台模式），要请用户把桌面控制切到前台模式`);
+    if (procedure.where === 'session' && !live) throw new Error(`${path} 是在子会话容器里做的操作（session 模式），要请用户把桌面控制切到 session 模式并等子会话就绪`);
     // A replay is blind: it clicks stored pixel coordinates. If it can send/commit, the caller must confirm the screen
     // is still the one it was saved on — otherwise a moved/resized window would click somewhere it never chose.
     if (procedure.where !== undefined && !confirm) {
@@ -324,7 +330,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       if (outline.length) throw new Error(`${path} 回放会把东西真的点下去/发出去（${outline.join('；')}）。回放照着存下来的像素坐标盲点，窗口位置或大小变了就可能点到别处；确认现在还是那个界面、就是要这么做，带 confirm:true 再跑一次。`);
     }
     let outcome, last: DesktopResult['image'];
-    // On the desktop every step answers with a picture; the last one is what the run is checked by.
+    // On the desktop (and in a session container) every step answers with a picture; the last one is what the run is checked by.
     const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; }, about: () => live.about?.() };
     try {
       outcome = procedure.where !== undefined

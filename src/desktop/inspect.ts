@@ -15,6 +15,15 @@ const GAME_CLASSES = [
   'unitywndclass', 'unrealwindow', 'sdl_app', 'glfw', 'waapplication window', 'valve001', 'cryengine',
   'launchunrealuesandbox', 'godot', 'gamewindow', 'd3d', 'dx11', 'ogl', 'opengl', 'riotwindowclass', 'unityeditor',
 ];
+/** Window classes that drop posted input (same list as desktop.ts's REAL_INPUT_ONLY). */
+const REAL_INPUT_ONLY: [RegExp, string][] = [
+  [/^(?:SunAwt|java)/i, 'Java/AWT/Swing'],
+  [/^Tk(?:TopLevel|Child)?$/i, 'Tk'],
+  [/^Chrome_WidgetWin_/i, 'Chromium/Electron/Edge'],
+  [/^WailsWebviewWindow$/i, 'WebView2（Wails/Go 等）'],
+  [/^Qt\d*QWindow/i, 'Qt'],
+  [/^GlassWndClass$/i, 'JavaFX'],
+];
 
 export type WindowKind = 'browser' | 'game' | 'accessible' | 'no-tree';
 
@@ -34,6 +43,10 @@ export interface InspectIO {
   current?(): { hwnd: number; app: string } | undefined;
   /** The per-app perception a policy asks for, so the advice can point at it. */
   perception?(entry: Listed): Perception | undefined;
+  /** 当前桌面模式；缺省当 background 看。 */
+  mode?(): string | undefined;
+  /** 已知这个窗口属于管理员权限程序时，direct inspection talks about session instead of foreground. */
+  elevated?(entry: Listed): boolean;
 }
 
 /** The windows the agent named: exact title, then executable (with or without .exe), then a title that starts with it. */
@@ -72,31 +85,46 @@ function chooseWindow(windows: Listed[], name: string | undefined, current: { hw
  * Inspect a window and hand back one short paragraph: what it is, how to read it, and a sample of its controls.
  * Never throws for a missing tree or a failed uia call — that is itself the answer (use screenshots).
  */
-export async function inspectWindow(input: { app?: string }, io: InspectIO): Promise<string> {
+export async function inspectWindow(input: { app?: string; elevated?: boolean; mode?: string }, io: InspectIO): Promise<string> {
   const windows = await io.windows();
   const entry = chooseWindow(windows, input.app, io.current?.());
   let className = '';
   try { const answer = await io.call('class', { hwnd: entry.hwnd }); if (typeof answer.className === 'string') className = answer.className; } catch { /* class is optional */ }
   let elements: Record<string, unknown>[] = [];
   let uiaFailed = false;
+  let uiaElevated = false;
   try {
     const raw = await io.call('uia', { hwnd: entry.hwnd, op: 'list', max: 12 });
     if (Array.isArray(raw.elements)) elements = raw.elements as Record<string, unknown>[];
-  } catch { uiaFailed = true; }
+  } catch (error) {
+    uiaFailed = true;
+    if (error instanceof Error && /ELEVATED|管理员权限/.test(error.message)) uiaElevated = true;
+  }
   const kind = classifyWindow(entry.exe, className, elements.length);
   const title = entry.title.trim() || entry.exe || `窗口 ${entry.hwnd}`;
   const head = `窗口「${title}」（exe=${entry.exe || '?'}，class=${className || '?'}）`;
+  const mode = input.mode ?? io.mode?.() ?? 'background';
+  const realInput = REAL_INPUT_ONLY.find(([pattern]) => pattern.test(className))?.[1];
+  const elevated = input.elevated === true || uiaElevated || entry.elevated === true || io.elevated?.(entry) === true;
+  const blocked = elevated || realInput !== undefined;
+  const whyBlocked = [elevated ? '管理员权限程序（elevated）' : '', realInput ? `REAL_INPUT_ONLY（${realInput}）` : ''].filter(Boolean).join('、');
+  const route = (why: string) => mode === 'session'
+    ? '\n现在是 session 模式：子会话里直接用 shot/click/type/press（子会话内 SendInput）操作，可配 batch 批量。'
+    : mode === 'foreground'
+      ? '\n现在是前台模式：用整个屏幕的 shot/click/type/press 操作。'
+      : `\n后台模式打不通这个窗口（${why}）：优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true) 或把该应用策略设为 “session”（不占主桌面键鼠，适合新开/无状态任务）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式。`;
   let body: string;
   if (kind === 'browser') {
     body = `${head}：这是浏览器。网页内容用 agent 自己的 page_*（CDP）——page_open/page_read/page_click…；不要对它 uia list（只列得出标签和菜单外壳）。只有要操作「用户已开的那个页面」时才谈前台。`;
   } else if (kind === 'game') {
-    body = `${head}：像游戏/自绘界面（class 命中游戏框架），没有可读控件。按截图 + click/key/type/scroll 操作。`;
+    body = `${head}：像游戏/自绘界面（class 命中游戏框架），没有可读控件。按截图 + click/key/type/scroll 操作。${route('游戏/自绘界面，后台投递打不通')}`;
   } else if (kind === 'accessible') {
     const sample = elements.slice(0, 4).map(el => `${String(el.ref ?? '')} ${String(el.role ?? '')} "${String(el.name ?? '')}"`).join('；');
     body = `${head}：可访问程序，读到 ${elements.length} 个控件。先用 desktop action=uia op=list 读控件、按 ref 操作（文字，不附图）；截图只在看视觉或缺控件时用。示例：${sample}`;
+    if (blocked) body += route(whyBlocked);
   } else {
     const why = uiaFailed ? 'UIA 读取失败或超时' : '没有可列出的控件';
-    body = `${head}：${why}——只能截图：desktop action=shot 后按像素 click/key/type/scroll。`;
+    body = `${head}：${why}——只能截图：desktop action=shot 后按像素 click/key/type/scroll。${route(whyBlocked || why)}`;
   }
   const perception = io.perception?.(entry);
   if (!perception) return body;
