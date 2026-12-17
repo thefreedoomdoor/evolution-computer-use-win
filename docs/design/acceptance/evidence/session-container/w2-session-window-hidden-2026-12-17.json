@@ -1,0 +1,39 @@
+{
+  "measuredAt": "2026-12-17T19:47:00+08:00",
+  "issue": "switching to session mode kept opening visible PowerShell windows (100+)",
+  "fixes": [
+    "child-session-launch.ps1: STARTUPINFO for CreateProcessAsUserW now sets dwFlags=STARTF_USESHOWWINDOW and wShowWindow=SW_HIDE",
+    "child-session-launch.ps1: helper/task/service/UAC-worker command lines all carry -WindowStyle Hidden",
+    "computer.ts: a failed session start is remembered for 5 minutes so each tool step no longer redelivers the helper"
+  ],
+  "before": {
+    "visiblePowerShellOnMainDesktop": 4,
+    "note": "all SessionId=1, MainWindowHandle=0 (helper processes, not windows)"
+  },
+  "qwinstaBefore": [
+    "services 0 Disc",
+    "console 1 Active thefreedomdoor",
+    "<blank> 2 Disc thefreedomdoor",
+    "rdp-tcp 65537 Listen"
+  ],
+  "after": {
+    "desktopMode": "session",
+    "startText": "已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。",
+    "elapsedMs": 12984,
+    "childSessionProcesses": [
+      {
+        "id": 65656,
+        "name": "powershell",
+        "hwnd": 0,
+        "title": ""
+      }
+    ],
+    "visiblePowerShellWindows": []
+  },
+  "repetitions": 1,
+  "gateAfterFix": {
+    "typecheck": 0,
+    "nativeLoaderTests": "19/19"
+  },
+  "source": "artifacts/w2-windowcheck.mjs (local run, gitignored)"
+}

@@ -217,6 +217,10 @@ export function createComputerUse(options: ComputerUseOptions) {
   let sessionStarting: Promise<string | undefined> | undefined;
   /** stopSession 每次调用都递增；startSession 用它判断等待期间是否已经被要求停止。 */
   let sessionEpoch = 0;
+  /** 最近一次子会话启动失败（时间 + 原因）。冷却期内 pick() 直接回这条原因，不再自动重试：
+   *  否则启动失败后，Agent 的每一个工具步骤都会重新投递一次 helper，在桌面上弹出一次 UAC 窗口。 */
+  let sessionStartFailure: { at: number; why: string } | undefined;
+  const SESSION_START_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 
   const signFault = (text: string | undefined) => { if (text) faults.set('desktop-sign', text); else faults.clear('desktop-sign'); };
   const revision = () => `${desktopUse ? 'desktop' : ''}|${desktopUse?.foreground ? 'foreground' : ''}|${desktopUse?.inbox ? 'inbox' : ''}|${sessionUse ? 'session' : ''}`;
@@ -278,12 +282,17 @@ export function createComputerUse(options: ComputerUseOptions) {
     try { options.onToolsChanged?.(); } catch { /* ignore */ }
   }
   /** 打开子会话的入口：并发调用共用同一个 in-flight Promise，只 connect 一次；结果永不 reject。 */
-  function startSession(): Promise<string | undefined> {
+  function startSession(explicit = false): Promise<string | undefined> {
     if (!windows()) return Promise.resolve('子会话模式只在 Windows 上可用。');
     if (sessionUse) return Promise.resolve(undefined);
     if (sessionStarting) return sessionStarting;
+    if (!explicit && sessionStartFailure && Date.now() - sessionStartFailure.at < SESSION_START_RETRY_COOLDOWN_MS) {
+      return Promise.resolve(sessionStartFailure.why);
+    }
     const run = doStartSession().catch((error: unknown) => errorText(error));
-    const tracked: Promise<string | undefined> = run.finally(() => { if (sessionStarting === tracked) sessionStarting = undefined; });
+    const tracked: Promise<string | undefined> = run
+      .then((why) => { sessionStartFailure = why ? { at: Date.now(), why } : undefined; return why; })
+      .finally(() => { if (sessionStarting === tracked) sessionStarting = undefined; });
     sessionStarting = tracked;
     return tracked;
   }
@@ -596,7 +605,8 @@ export function createComputerUse(options: ComputerUseOptions) {
   async function setDesktopMode(mode: DesktopMode): Promise<string | undefined> {
     if (mode === 'session') {
       if (sessionUse) return undefined;
-      const why = await startSession();
+      // 用户显式切到子会话：清掉失败冷却，立即重试一次。
+      const why = await startSession(true);
       if (why) return why;
       // 从 foreground 切过来时要收掉前台屏幕，不然工具层仍优先用那块屏幕（看不到子会话）。
       await setForeground(false);

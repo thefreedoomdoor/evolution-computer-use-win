@@ -420,7 +420,7 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 727 个用例（725 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+测试共 729 个用例（727 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
 
 ## 更新记录
 

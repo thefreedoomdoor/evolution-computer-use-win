@@ -382,6 +382,48 @@ test('stop during an in-flight start aborts it, releases the host, and creates n
   assert.equal(existsSync(join(dataDir, 'session-control.json')), false);
 });
 
+
+test('a failed session start is not retried by the next tool step until the user switches modes again', async (t) => {
+  const events: string[] = [];
+  const record: number[] = [];
+  const failure = { ok: false, tier: 'self', elevated: false, pid: 1, errorCode: 'failed', message: '', attempts: [], hello: false, pipeName: '', helloKey: '', stageDir: '', link: undefined };
+  const attempts: string[] = [];
+  const { computer, dataDir } = makeComputer(t, {
+    sessionHost: recordingHost(events) as never,
+    sessionTracker: recordingTracker(record) as never,
+    sessionDeliver: async () => { attempts.push('deliver'); return failure as never; },
+  });
+  const policyFile = join(dataDir, 'app-policies.json');
+  writeFileSync(policyFile, JSON.stringify({ version: 1, apps: [{ match: 'app:游戏', label: '游戏', mode: 'session' }] }));
+  const beforePolicies = process.env.EVOCU_POLICIES_FILE;
+  process.env.EVOCU_POLICIES_FILE = policyFile;
+  forgetPolicies();
+  t.after(() => {
+    if (beforePolicies === undefined) delete process.env.EVOCU_POLICIES_FILE; else process.env.EVOCU_POLICIES_FILE = beforePolicies;
+    forgetPolicies();
+  });
+  await computer.call('desktop_mode', { mode: 'background' });
+  // First step tries to start the session and fails.
+  await assert.rejects(
+    () => computer.call('desktop', { action: 'open', app: '游戏' }),
+    /session 模式/,
+  );
+  assert.equal(events.filter((event) => event === 'connect').length, 1);
+  assert.equal(attempts.length, 1);
+  // The next step must not deliver the helper again (that used to open one more UAC window each time).
+  await assert.rejects(
+    () => computer.call('desktop', { action: 'open', app: '游戏' }),
+    /session 模式/,
+  );
+  assert.equal(events.filter((event) => event === 'connect').length, 1);
+  assert.equal(attempts.length, 1);
+  assert.equal(computer.desktopMode(), 'background');
+  // An explicit switch is a fresh user decision and retries right away.
+  const explicit = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(explicit.text, '没能切换：子会话 helper 投递失败。');
+  assert.equal(events.filter((event) => event === 'connect').length, 2);
+  assert.equal(attempts.length, 2);
+});
 test('stop and mode switch close the control bridge and log off the managed child session once', async (t) => {
   const logs: string[] = [];
   const logoffs: number[] = [];

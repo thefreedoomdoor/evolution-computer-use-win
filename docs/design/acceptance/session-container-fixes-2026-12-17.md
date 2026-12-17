@@ -22,7 +22,7 @@
 
 - `npm run typecheck`：退出码 0。
 - `npm run build`：退出码 0。
-- `npm test`：**727 tests · 725 pass · 0 fail · 2 skipped** · 36044.7326 ms。
+- `npm test`：**729 tests · 727 pass · 0 fail · 2 skipped** · 36636.0023 ms。
 - `git diff --check`：无输出。
 - `node --check plugin/lib/client.js` / `plugin/lib/routes.js` / `plugin/lib/index.js`：退出码 0。
 - `scripts/build-native.ps1 -Check`：win32 与 session 两个 helper 的 manifest 校验通过；三个 `.ps1`（win32 / child-session-host / child-session-launch）纯 ASCII、AST 0 错。
@@ -32,3 +32,15 @@
 - 真机子会话 E2E 见上一轮验收文档（成功）；本轮提示音与设置页「提示音」页签未在真实浏览器中做按钮点击实测（路由与播放逻辑由 `tests/foregroundSound.test.ts`、`tests/pluginRoutes.test.ts` 覆盖）。
 - 提示音依赖浏览器自动播放策略：若页面尚未发生过用户交互，浏览器可能拦截播放；设置页点击后即解除。
 - T5 可选项（收敛 child-session-host / child-session-launch 两处 `Import-PackagedHelper` 提取逻辑到 `native-loader.ps1` 公共函数）本轮未做，保持 `SESSION_SOURCE_HASH` 与现有加载行为不变。
+
+## 5. 追加修复：切到子会话后反复弹出 PowerShell 窗口（2026-12-17 19:50）
+
+用户报告「操作模式切换到子会话，会反复打开 powershell 窗口，打开了 100 多个」。定位到三处可见窗口与一处失败重投递：
+
+1. **子会话 helper 控制台可见**：`scripts/child-session-launch.ps1` 的 `TryCreateProcessAsUser` 只填了 `lpDesktop = "winsta0\\default"`，未设 `STARTF_USESHOWWINDOW` / `SW_HIDE`，所以 `CreateProcessAsUserW` 每次都在子会话桌面创建一个可见控制台。已补 `si.dwFlags = 0x00000001;` 与 `si.wShowWindow = 0;`。
+2. **命令行没有 `-WindowStyle Hidden`**：helper 命令行（`Get-HelperCommandLine`）、计划任务层 `.cmd`、服务层 `binPath`、UAC worker 的 `Start-Process` 全部补上 `-WindowStyle Hidden`（共 5 处）。
+3. **失败后每次工具调用都重投递**：`src/computer.ts` 的 `pick()` 在 `session` 模式下若 `startSession()` 失败，`sessionUse` 仍为空，下一个工具步骤会再走一遍 `host.connect` + 投递（含一次 UAC worker 窗口）。新增 `sessionStartFailure` 失败冷却（5 分钟）与 `SESSION_START_RETRY_COOLDOWN_MS`；隐式路径（`pick`）在冷却期内直接返回上次原因，用户显式 `desktop_mode(session)` 会清冷却并立即重试。
+
+**验证**（真机，2026-12-17 19:47）：`desktop_mode session` 13.0 s 切成功，子会话 2 中只有 helper 一个 `powershell` 进程且 `MainWindowHandle = 0`，`visiblePowerShellWindows: []`，主桌面原有 4 个 helper 进程同样无窗口。证据：[w2-session-window-hidden-2026-12-17.json](evidence/session-container/w2-session-window-hidden-2026-12-17.json)。
+
+**回归**：`tests/sessionLauncher.test.ts` 新增「every helper it starts is created hidden」（起始段含 `si.dwFlags` / `si.wShowWindow`、`-WindowStyle` 恰 5 处、`Start-Process ... -Verb RunAs ... -WindowStyle Hidden`）；`tests/sessionWiringIntegration.test.ts` 新增「a failed session start is not retried by the next tool step until the user switches modes again」（连续两次失败只 connect/deliver 一次，显式切换才重试）。因 `child-session-launch.ps1` 改动，已重跑 `scripts/build-native.ps1` 重建 `wcu-session-netfx.dll`（session sourceHash `c719eba04317a8f3`、sha256 `5e15f1e5421c807f…`），并同步 `tests/nativeLoader.test.ts` 的期望值。

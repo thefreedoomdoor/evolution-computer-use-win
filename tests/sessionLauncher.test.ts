@@ -147,6 +147,22 @@ test('guard scan: the forbidden CreateProcessWithTokenW API is never used', () =
   assert.equal(/CreateProcessWithTokenW\s*\(/.test(readFileSync(new URL('../src/desktop/sessionLauncher.ts', import.meta.url), 'utf8')), false);
 });
 
+test('child-session-launch.ps1: every helper it starts is created hidden (no PowerShell windows pile up)', () => {
+  // Console helper: STARTUPINFO must ask for SW_HIDE, otherwise CreateProcessAsUserW makes the child
+  // session console visible and every delivery leaves a PowerShell window on the child desktop.
+  const startup = SCRIPT_SOURCE.slice(SCRIPT_SOURCE.indexOf('private static SessionLaunchOutcome TryCreateProcessAsUser'));
+  assert.equal(startup.includes('si.dwFlags = 0x00000001'), true);
+  assert.equal(startup.includes('si.wShowWindow = 0;'), true);
+  // Helper command line, task .cmd, service binary, UAC worker arguments and the worker Start-Process.
+  const windowStyle = SCRIPT_SOURCE.match(/-WindowStyle/g) ?? [];
+  assert.equal(windowStyle.length, 5);
+  const helperLine = SCRIPT_SOURCE.slice(SCRIPT_SOURCE.indexOf('function Get-HelperCommandLine'), SCRIPT_SOURCE.indexOf('function Get-HelperCommandLine') + 1200);
+  assert.equal(helperLine.includes("'-WindowStyle'"), true);
+  assert.equal(helperLine.includes("'Hidden'"), true);
+  // The UAC worker is the one process the user used to see: it must not open a console either.
+  assert.equal(/Start-Process[^\n]*-Verb RunAs[^\n]*-WindowStyle Hidden/.test(SCRIPT_SOURCE), true);
+});
+
 // --- pure contract helpers ---------------------------------------------------
 
 test('shouldKeepDirectLaunch: guard truth table', () => {

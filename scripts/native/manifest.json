@@ -30,8 +30,8 @@
                               },
                     "session":  {
                                     "file":  "wcu-session-netfx.dll",
-                                    "sourceHash":  "1b239333ab700278",
-                                    "sha256":  "287c056291de246d9e0fa8d735f7714122aa719c855f92cd64935beb72bad120"
+                                    "sourceHash":  "c719eba04317a8f3",
+                                    "sha256":  "5e15f1e5421c807f0c6bc6ee6096087a4f9f51025e02def35afa2ccdf982dd8f"
                                 }
                 }
 }

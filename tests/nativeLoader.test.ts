@@ -151,7 +151,7 @@ test('manifest sourceHash equals the live source block hash for both helpers', {
   assert.equal(manifest.helpers.win32.sourceHash, WIN32_SOURCE_HASH);
   assert.equal(manifest.helpers.session.sourceHash, SESSION_SOURCE_HASH);
   assert.equal(WIN32_SOURCE_HASH, 'c3e5a79ce8e7b4a2');
-  assert.equal(SESSION_SOURCE_HASH, '1b239333ab700278');
+  assert.equal(SESSION_SOURCE_HASH, 'c719eba04317a8f3');
 });
 
 test('manifest sha256 equals the bytes of both built DLLs', { skip: WINDOWS_ONLY }, () => {

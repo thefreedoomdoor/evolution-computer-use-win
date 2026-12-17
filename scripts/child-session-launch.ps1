@@ -307,6 +307,11 @@ namespace EvolutionCuChildSession
             STARTUPINFO si = new STARTUPINFO();
             si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             si.lpDesktop = "winsta0\\default";
+            // A helper is a background servant: never let its console window show up on the child
+            // session desktop. Without STARTF_USESHOWWINDOW the console is created visible and the
+            // child session fills up with PowerShell windows on every delivery.
+            si.dwFlags = 0x00000001;
+            si.wShowWindow = 0;
 
             PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
             uint flags = 0x00000400 | 0x08000000;
@@ -710,6 +715,8 @@ function Get-HelperCommandLine {
     [void]$parts.Add((Get-QuotedArg $script:PowerShellExe))
     [void]$parts.Add('-NoProfile')
     [void]$parts.Add('-NonInteractive')
+    [void]$parts.Add('-WindowStyle')
+    [void]$parts.Add('Hidden')
     [void]$parts.Add('-ExecutionPolicy')
     [void]$parts.Add('Bypass')
     [void]$parts.Add('-File')
@@ -757,7 +764,7 @@ function Invoke-TaskTier {
     # inline PowerShell command line (0x80070001). Put the command in a tiny .cmd
     # launcher and pass only its path to /TR.
     $taskCmdPath = Join-Path ([string]$Job.stageDir) 'child-session-task.cmd'
-    $taskCommand = '"' + $script:PowerShellExe + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $stagedScript + '" -AsSystem -StagedJob "' + $JobPath + '"'
+    $taskCommand = '"' + $script:PowerShellExe + '" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $stagedScript + '" -AsSystem -StagedJob "' + $JobPath + '"'
     Set-Content -LiteralPath $taskCmdPath -Value @('@echo off', $taskCommand) -Encoding ASCII
     $tr = $taskCmdPath
 
@@ -800,7 +807,7 @@ function Invoke-ServiceTier {
     param($Job, [string]$JobPath, [string]$ResultFile, [int]$WaitSeconds = 30)
     $serviceName = 'EvolutionCuChildSessionSvc' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $stagedScript = Copy-StagedScript -StageDir ([string]$Job.stageDir)
-    $binaryPath = (Get-QuotedArg $script:PowerShellExe) + ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + (Get-QuotedArg $stagedScript) + ' -ServiceMode -StagedJob ' + (Get-QuotedArg $JobPath) + ' -ServiceName ' + $serviceName
+    $binaryPath = (Get-QuotedArg $script:PowerShellExe) + ' -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ' + (Get-QuotedArg $stagedScript) + ' -ServiceMode -StagedJob ' + (Get-QuotedArg $JobPath) + ' -ServiceName ' + $serviceName
 
     $rc = [EvolutionCuChildSession.SessionLaunchNative]::CreateAndStartService($serviceName, $binaryPath)
     if ($rc -ne 0) {
@@ -948,11 +955,11 @@ if ($isAdministrator) {
 }
 
 # Non-admin: ask UAC once for an elevated worker, which then runs tier B then tier C.
-$workerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath, '-StagedJob', $jobPath, '-ResultFile', $resultFile, '-ScriptsRoot', $resolvedScriptsRoot, '-WaitSeconds', [string]$WaitSeconds)
+$workerArgs = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath, '-StagedJob', $jobPath, '-ResultFile', $resultFile, '-ScriptsRoot', $resolvedScriptsRoot, '-WaitSeconds', [string]$WaitSeconds)
 $uacCancelled = $false
 $uacErrorCode = 0
 try {
-    $worker = Start-Process -FilePath $script:PowerShellExe -ArgumentList $workerArgs -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    $worker = Start-Process -FilePath $script:PowerShellExe -ArgumentList $workerArgs -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
 } catch {
     $ex = $_.Exception
     $code = 0
