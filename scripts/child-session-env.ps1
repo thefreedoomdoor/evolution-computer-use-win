@@ -462,16 +462,26 @@ function Get-ServiceRecord {
     }
 }
 
+function Test-PendingRenameNeedsReboot {
+    param([string]$Entry)
+    if ([string]::IsNullOrEmpty($Entry)) { return $false }
+    # App-store services (Gaming Services and packaged apps under WindowsApps) register a
+    # delayed rename of their own files at boot. They say nothing about the child-session
+    # configuration and must not keep reporting that a reboot is pending.
+    if ($Entry -match '\\WindowsApps\\') { return $false }
+    if ($Entry -match 'gamingservices') { return $false }
+    return $true
+}
+
 function Test-HasPendingFileRename {
     $value = Get-RegistryValue 'SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations'
     if ($null -eq $value) { return $false }
-    if ($value -is [array]) {
-        foreach ($entry in $value) {
-            if ($null -ne $entry -and ([string]$entry).Length -gt 0) { return $true }
-        }
-        return $false
+    $entries = @()
+    if ($value -is [array]) { $entries = $value } else { $entries = @($value) }
+    foreach ($entry in $entries) {
+        if (Test-PendingRenameNeedsReboot -Entry ([string]$entry)) { return $true }
     }
-    return (([string]$value).Length -gt 0)
+    return $false
 }
 
 function Test-HomeProductType {

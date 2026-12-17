@@ -22,7 +22,7 @@
 
 - `npm run typecheck`：退出码 0。
 - `npm run build`：退出码 0。
-- `npm test`：**729 tests · 727 pass · 0 fail · 2 skipped** · 36636.0023 ms。
+- `npm test`：**730 tests · 728 pass · 0 fail · 2 skipped** · 65199.5381 ms（2026-12-17 21:09 含第 6 节修复后的复跑；此前为 729/727/0/2 · 36636.0023 ms）。
 - `git diff --check`：无输出。
 - `node --check plugin/lib/client.js` / `plugin/lib/routes.js` / `plugin/lib/index.js`：退出码 0。
 - `scripts/build-native.ps1 -Check`：win32 与 session 两个 helper 的 manifest 校验通过；三个 `.ps1`（win32 / child-session-host / child-session-launch）纯 ASCII、AST 0 错。
@@ -44,3 +44,15 @@
 **验证**（真机，2026-12-17 19:47）：`desktop_mode session` 13.0 s 切成功，子会话 2 中只有 helper 一个 `powershell` 进程且 `MainWindowHandle = 0`，`visiblePowerShellWindows: []`，主桌面原有 4 个 helper 进程同样无窗口。证据：[w2-session-window-hidden-2026-12-17.json](evidence/session-container/w2-session-window-hidden-2026-12-17.json)。
 
 **回归**：`tests/sessionLauncher.test.ts` 新增「every helper it starts is created hidden」（起始段含 `si.dwFlags` / `si.wShowWindow`、`-WindowStyle` 恰 5 处、`Start-Process ... -Verb RunAs ... -WindowStyle Hidden`）；`tests/sessionWiringIntegration.test.ts` 新增「a failed session start is not retried by the next tool step until the user switches modes again」（连续两次失败只 connect/deliver 一次，显式切换才重试）。因 `child-session-launch.ps1` 改动，已重跑 `scripts/build-native.ps1` 重建 `wcu-session-netfx.dll`（session sourceHash `c719eba04317a8f3`、sha256 `5e15f1e5421c807f…`），并同步 `tests/nativeLoader.test.ts` 的期望值。
+
+## 6. 追加修复：子会话环境「需要重启」误报（2026-12-17 21:00）
+
+用户反馈重启多次后，设置页仍显示「需要重启 · 子会话环境需要重启 Windows 后生效」。只读探测确认 `WTSEnableChildSessions`、`termsrv.dll`（原生）、`fDenyTSConnections = 0`、3389 监听与回环都已就绪；唯一「待重启」来源是 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations` 里的 `*1\??\C:\Windows\System32\gamingservicesproxy_19.dll.0`（Xbox Gaming Services 每次开机重新登记的延迟改名），CBS 与 Windows Update 两个标志均为 False。
+
+- **根因**：`scripts/child-session-env.ps1` 的 `Test-HasPendingFileRename` 只要该值里存在任意非空项就判 `pending = true`，于是一个与子会话无关的应用商店延迟改名让状态永远是 `needs-restart`。
+- **修法**：新增 `Test-PendingRenameNeedsReboot`，忽略 `\WindowsApps\` 下的路径与 `gamingservices*` 项；`Test-HasPendingFileRename` 改为逐项过滤，其余项（例如系统组件的 `termsrv.dll`）仍判待重启。CBS / Windows Update 判定未放宽。
+- **验证（本机）**：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/child-session-env.ps1 -Action probe` 的 `reboot` 变为 `{ pending: false, pendingFileRename: false, cbsRebootPending: false, windowsUpdateRebootRequired: false }`；`probeSessionEnv()` 由 `status: needs-restart, ready: false` 变为 `status: ready, ready: true, summary: 子会话环境就绪。`（findings 仅剩 `blankPassword.policy: warn`）。
+- **回归**：`tests/sessionEnvScript.test.ts` 新增 `regression: app-store pending renames never report a reboot, system files still do`，从生产脚本抽出这两个函数、桩掉注册表读取，7 个场景断言 `[false,false,false,false,false,true,true]`（gamingservicesproxy / WindowsApps / 标量 gaming / 空数组 / null / termsrv.dll 真挂起 / 混合）。
+- **提示**：设置页「检查环境」走 `/session/status`，每次请求都重新探测，刷新即可看到就绪；`computer_use` 的健康摘要来自 DSH 启动时的 init 缓存，需要重开 DSH 才会刷新（不影响功能）。
+- **门禁**：typecheck 0、build 0、`npm test` 730 tests · 728 pass · 0 fail · 2 skipped · 65199.5381 ms、`git diff --check` 0；`child-session-env.ps1` 纯 ASCII、AST 0 错。
+

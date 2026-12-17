@@ -2,7 +2,9 @@
 // W1-A contract tests for scripts/child-session-env.ps1 (read-only probe + guarded repair).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { diagnoseSessionEnv, normalizeSessionEnvSnapshot } from '../src/desktop/sessionEnv.ts';
@@ -210,6 +212,75 @@ test('integration: diagnoseSessionEnv consumes the live probe and normalizes it'
   assert.equal(snapshot.termServiceStatus, report.services.termService.status);
   assert.equal(snapshot.rdpPort, report.rdp.portNumber);
   assert.equal(snapshot.sessionFrameRate, report.graphics.sessionFrameRate);
+});
+
+function extractFunctionSource(name: string): string {
+  const start = SCRIPT_SOURCE.indexOf('function ' + name + ' {');
+  assert.ok(start >= 0, 'missing function ' + name);
+  let depth = 0;
+  for (let i = SCRIPT_SOURCE.indexOf('{', start); i < SCRIPT_SOURCE.length; i += 1) {
+    const ch = SCRIPT_SOURCE[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return SCRIPT_SOURCE.slice(start, i + 1);
+    }
+  }
+  throw new Error('unbalanced braces in ' + name);
+}
+
+interface PendingRenameScenario { array: boolean; values: string[]; }
+
+function runPendingRenameScenarios(scenarios: PendingRenameScenario[]): boolean[] {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-pending-'));
+  try {
+    const helperPath = join(dir, 'pending-rename.ps1');
+    const scenariosPath = join(dir, 'pending-rename.json');
+    writeFileSync(scenariosPath, JSON.stringify(scenarios), 'utf8');
+    const helper = [
+      'param([string]$ScenarioPath)',
+      "$ErrorActionPreference = 'Stop'",
+      extractFunctionSource('Test-PendingRenameNeedsReboot'),
+      extractFunctionSource('Test-HasPendingFileRename'),
+      '$script:Stub = $null',
+      'function Get-RegistryValue { param([string]$SubKey, [string]$Name) return $script:Stub }',
+      '$scenarios = Get-Content -LiteralPath $ScenarioPath -Raw | ConvertFrom-Json',
+      'if ($null -eq $scenarios) { $scenarios = @() }',
+      '$out = @()',
+      'foreach ($scenario in $scenarios) {',
+      '    if ($scenario.array) { $script:Stub = [string[]]@($scenario.values) }',
+      '    elseif (@($scenario.values).Count -eq 0) { $script:Stub = $null }',
+      '    else { $script:Stub = [string]$scenario.values[0] }',
+      '    $out += [bool](Test-HasPendingFileRename)',
+      '}',
+      'ConvertTo-Json -InputObject @($out) -Compress',
+    ].join('\n');
+    writeFileSync(helperPath, helper, 'utf8');
+    const run = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', helperPath, '-ScenarioPath', scenariosPath], {
+      timeout: 120000,
+      encoding: 'utf8',
+    });
+    if (run.error) throw run.error;
+    assert.equal(run.status, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout) as boolean | boolean[];
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('regression: app-store pending renames never report a reboot, system files still do', { skip: WINDOWS_ONLY }, () => {
+  const gaming = '*1\\??\\C:\\Windows\\System32\\gamingservicesproxy_19.dll.0';
+  const scenarios: PendingRenameScenario[] = [
+    { array: true, values: [gaming, ''] },
+    { array: true, values: ['\\??\\C:\\Program Files\\WindowsApps\\Vendor.App_1.0.0.0_x64__abc\\app.dll'] },
+    { array: false, values: [gaming] },
+    { array: true, values: [] },
+    { array: false, values: [] },
+    { array: true, values: ['\\??\\C:\\Windows\\System32\\termsrv.dll', ''] },
+    { array: true, values: [gaming, '\\??\\C:\\Windows\\System32\\termsrv.dll'] },
+  ];
+  assert.deepEqual(runPendingRenameScenarios(scenarios), [false, false, false, false, false, true, true]);
 });
 
 test('boundary: omitted -Action defaults to probe and all three -FrameRate values are accepted', () => {
