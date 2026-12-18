@@ -150,7 +150,7 @@ test('manifest sourceHash equals the live source block hash for both helpers', {
   const manifest = readManifest();
   assert.equal(manifest.helpers.win32.sourceHash, WIN32_SOURCE_HASH);
   assert.equal(manifest.helpers.session.sourceHash, SESSION_SOURCE_HASH);
-  assert.equal(WIN32_SOURCE_HASH, 'c3e5a79ce8e7b4a2');
+  assert.equal(WIN32_SOURCE_HASH, 'bad77a3424f560d7');
   assert.equal(SESSION_SOURCE_HASH, 'c719eba04317a8f3');
 });
 

@@ -274,7 +274,7 @@ async function serve(options: Options): Promise<void> {
     },
   }, { input: process.stdin, output: process.stdout, log },
     { name: 'evolution-computer-use-win', version: version(), instructions: options.lazy ? `${INSTRUCTIONS}\n\n（工具分两批：先用 computer_use 说明要操作的程序或网站，加载全部工具——page_*、procedure_*、desktop；加载后会通知你重新列举。）` : INSTRUCTIONS },
-    options.lazy ? { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use'] } } : undefined);
+    options.lazy ? { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use', 'desktop_mode'] } } : undefined);
 
   const mode = options.desktop as DesktopMode;
   if (mode !== 'off') {
@@ -298,9 +298,15 @@ async function serve(options: Options): Promise<void> {
   }
   // 用户在 DSH 设置界面里选的前台/后台模式写在这个共享文件里，这里轮询让它即时生效，不用重启。
   const modeFile = join(options.data, 'desktop-mode.json');
+  // 设置页每写一次文件就生效一次；内容没变就什么都不做，免得把工具刚切好的模式又按旧值轮询回去。
+  let lastModeText: string | undefined;
   const modeTimer = setInterval(() => {
+    let text: string;
+    try { text = readFileSync(modeFile, 'utf8'); } catch { lastModeText = undefined; return; }
+    if (text === lastModeText) return;
+    lastModeText = text;
     let wanted: string | undefined;
-    try { wanted = (JSON.parse(readFileSync(modeFile, 'utf8').replace(/^\uFEFF/, '')) as { desktopMode?: string }).desktopMode; } catch { return; }
+    try { wanted = (JSON.parse(text.replace(/^\uFEFF/, '')) as { desktopMode?: string }).desktopMode; } catch { return; }
     if (wanted !== 'off' && wanted !== 'background' && wanted !== 'session' && wanted !== 'foreground') return;
     if (wanted === computer.desktopMode()) return;
     void computer.setDesktopMode(wanted).then(why => { log(why ?? `桌面模式已切换为 ${wanted}（来自设置）`); });

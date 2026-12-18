@@ -56,3 +56,34 @@
 - **提示**：设置页「检查环境」走 `/session/status`，每次请求都重新探测，刷新即可看到就绪；`computer_use` 的健康摘要来自 DSH 启动时的 init 缓存，需要重开 DSH 才会刷新（不影响功能）。
 - **门禁**：typecheck 0、build 0、`npm test` 730 tests · 728 pass · 0 fail · 2 skipped · 65199.5381 ms、`git diff --check` 0；`child-session-env.ps1` 纯 ASCII、AST 0 错。
 
+## 7. 追加修复：桌面模式落盘、懒加载工具表与截图回旧帧（2026-12-18）
+
+用户在验收提示词测试后报告三个缺陷：`desktop_mode` 切模式后被轮询改回、切模式后工具表只剩两件、`shot` 等图片结果是几分钟前的旧帧。
+
+### 7.1 P0：`desktop_mode` 不落盘，轮询把模式改回
+
+- **根因**：`desktop_mode` 工具只改内存；`src/cli.ts` 的 800 ms 轮询读 `join(options.data, 'desktop-mode.json')`，该文件只有设置页写入，旧值 `background` 与内存里的新模式不同就把模式切回去。
+- **修法**：`src/computer.ts` 新增 `DESKTOP_MODE_FILE = 'desktop-mode.json'` 与 `rememberDesktopMode()`（临时文件 + `renameSync` 原子写 `{ desktopMode }`）；原 `setDesktopMode` 改名为 `applyDesktopMode`，新 wrapper 每次切换后把实际生效的模式落盘（前台被拒绝时记 `background`）。`src/cli.ts` 轮询新增 `lastModeText` 内容变化门：文件内容没变就什么都不做，避免覆盖工具刚切的模式。
+- **回归**：`tests/desktopMode.test.ts` 新增 2 例：工具切到 `off` 后文件同步为 `off`；前台切换被拒绝（返回「用户拒绝了管理员权限」）时文件仍记 `background`。
+
+### 7.2 P1：切模式后懒加载工具表退回两件
+
+- **根因**：`src/cli.ts` 懒加载选项 `expandOn: ['computer_use']`；切模式触发 `onToolsChanged` → `toolsChanged()` 发 `notifications/tools/list_changed`，但客户端重列时 `expanded` 仍为 false，只拿到 bootstrap 的 `computer_use` + `desktop_mode`，此时调 `desktop` 报 unknown tool。
+- **修法**：`expandOn` 改为 `['computer_use', 'desktop_mode']`；`src/mcp/server.ts` 的 `toolsChanged()` 仅在 `initialized && (!lazy || expanded)` 时才发通知，未展开时不发送会降级清单的通知。
+- **回归**：`tests/mcp.test.ts` 新增 2 例：调 `desktop_mode` 后工具表为 3 件且发出 `list_changed`；展开前手动调用 `toolsChanged()` 不发通知、仍保持 bootstrap。
+
+### 7.3 P1：截图「回旧帧」
+
+- **定位**：`src/tools.ts` / `src/desktop/desktop.ts` / `src/mcp/server.ts` 均无截图缓存或复用，每次 `shot` 都重新 `PrintWindow` 取像素；trace 中重复的 sha 来自真实相同的字节。原因分三类：窗口内容本来没变（Everything 静态列表、同名的 160×28 QQ 辅助窗口选错窗口）、被遮挡的 Chromium/Electron 窗口 `PrintWindow` 可能返回最后一次合成帧、极小同名辅助窗口被 `open` 选中。
+- **修法**：`src/desktop/win32.ps1` 的 `DeskShot` 新增 `covered` / `foreground`：`Shot()` 用 `WindowFromPoint(窗口中心) + GetAncestor(GA_ROOT)` 判断窗口是否被挡、用 `GetForegroundWindow()` 判断是否最前；`Screen()` 整屏始终 `foreground = true`；`src/desktop/desktop.ts` 透传并在附图/`unchanged` 文案提示「这个窗口现在被别的窗口挡着、也不是最前面的…可能不是最新的」与极小窗口（<240×160）同名辅助窗口提醒，`open` 对同名窗口改取面积最大者（`largest(...)`）；`src/desktop/session.ts` 同步被挡提示。**普通 `shot` 仍总是附图**——曾尝试「与上一张相同就不附图」，但 `tests/desktopDiff.test.ts` / `tests/desktopSign.test.ts` 的既有契约要求普通 shot 必须附图，已撤回该抑制。
+- **重建原生件**：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-native.ps1` 重建 `scripts/native/manifest.json` 与 `wcu-win32-netfx.dll`（win32 sourceHash `bad77a3424f560d7`、sha256 `2d8b71477c42d420…`；session 不变 `c719eba04317a8f3`），`tests/nativeLoader.test.ts` 期望值同步。
+- **回归**：`tests/desktop.test.ts` 3 例（普通第二次 shot 仍附图且不带「一模一样」、被挡窗口提示并附图、极小同名窗口不压过主窗口）；`tests/sessionAdapter.test.ts` 2 例（子会话第二次 shot 仍附图、被挡提示）。`tests/nativeLoader.test.ts` 19/19。
+
+### 7.4 门禁（2026-12-18）
+
+- `npm run typecheck`：退出码 0。
+- `npm run build`：退出码 0。
+- `npm test`：**739 tests · 737 pass · 0 fail · 2 skipped** · 55615.07 ms。
+- `git diff --check`：无输出。
+- `scripts/native/manifest.json` 与 `wcu-win32-netfx.dll` 已重建；`src/desktop/win32.ps1` 纯 ASCII、AST 0 错。
+- 未验证：真实 DSH 设置页中三个缺陷的端到端点击（需完整重开 DSH 后由用户复验）；旧帧提示在真实被遮挡的 Chromium 窗口上的肉眼确认由单测与帮助函数代码覆盖，未做真机截图演示。

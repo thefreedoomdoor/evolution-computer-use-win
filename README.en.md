@@ -419,7 +419,7 @@ npm test             # node --test
 npm run build        # emit lib/
 ```
 
-The test suite has 730 cases (728 pass, 2 skipped) and covers the MCP protocol and lazy tools, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, the desktop driver against a fake helper, the session container, trace codec, visual diff, and the foreground-request sound. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
+The test suite has 739 cases (737 pass, 2 skipped) and covers the MCP protocol and lazy tools, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, the desktop driver against a fake helper, the session container, trace codec, visual diff, and the foreground-request sound. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
 
 ## Update notes
 

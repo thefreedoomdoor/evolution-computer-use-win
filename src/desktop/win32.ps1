@@ -21,7 +21,7 @@ using System.Windows.Automation;
 using Accessibility;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
-public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
+public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } public bool covered { get; set; } public bool foreground { get; set; } }
 
 public static class Desk {
   /** Set by the PowerShell side for one input: where the drawn DSH cursor goes, and which window it follows. */
@@ -51,6 +51,8 @@ public static class Desk {
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] state);
@@ -145,6 +147,7 @@ public static class Desk {
   public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
     Aware();
     var window = Live(hwnd);
+    bool covered = Covered(window);
     RECT c;
     GetClientRect(window, out c);
     if (c.R <= 0 || c.B <= 0) throw new Exception("the window has no client area");
@@ -159,8 +162,27 @@ public static class Desk {
           throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
         }
       }
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+      picture.covered = covered;
+      picture.foreground = GetForegroundWindow() == window;
+      return picture;
     }
+  }
+  /**
+   * True when another window sits on top of this one at its middle. A covered window may stop repainting (browsers do),
+   * so the picture can be older than the moment it was asked for; the caller says so instead of passing it off as live.
+   */
+  static bool Covered(IntPtr window) {
+    RECT r;
+    if (!GetClientRect(window, out r)) return false;
+    if (r.R <= 0 || r.B <= 0) return false;
+    var p = new POINT();
+    p.X = r.R / 2;
+    p.Y = r.B / 2;
+    if (!ClientToScreen(window, ref p)) return false;
+    var at = WindowFromPoint(p);
+    if (at == IntPtr.Zero) return false;
+    return GetAncestor(at, 2) != window;
   }
   /** The whole screen (every monitor), as foreground mode sees it; positions on it are screen positions from left, top. */
   public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
@@ -168,7 +190,10 @@ public static class Desk {
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     using (var full = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(left, top, 0, 0, full.Size);
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      // The whole screen is what is on it at this instant: nothing covers it and it is always live.
+      picture.foreground = true;
+      return picture;
     }
   }
   /** A process the helper cannot read the token of runs above it: as administrator, or protected. */

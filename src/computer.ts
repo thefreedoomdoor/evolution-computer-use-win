@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
@@ -123,6 +123,8 @@ function sessionHelperFromLink(link: ReadableSessionLink): SessionHelper {
     stop() { try { link.end(); } catch { /* ignore */ } },
   };
 }
+
+const DESKTOP_MODE_FILE = 'desktop-mode.json';
 
 export interface ComputerUseOptions {
   /** Holds `procedures/` (what the agent learned), `browser/` (its browser profile, with logins) and `messages.jsonl`. */
@@ -602,7 +604,36 @@ export function createComputerUse(options: ComputerUseOptions) {
    * One switch for the four modes. `foreground` asks the user through UAC; when that request is refused the
    * background mode stays on, so a refusal never leaves the agent without the computer it already had.
    */
+  /**
+   * The settings page and this server share `desktop-mode.json`: the page writes the user's choice and
+   * cli.ts polls the file. A mode the agent switches here must land in that same file, or the next poll
+   * would switch it right back. It records what actually happened, not what was asked for: a refused
+   * foreground switch leaves background on, and the file says background.
+   */
+  function rememberDesktopMode(): void {
+    const file = join(options.dataDir, DESKTOP_MODE_FILE);
+    const temporary = `${file}.${process.pid}.tmp`;
+    try {
+      mkdirSync(options.dataDir, { recursive: true });
+      writeFileSync(temporary, `${JSON.stringify({ desktopMode: desktopMode() })}\n`, 'utf8');
+      renameSync(temporary, file);
+    } catch (error) {
+      try { rmSync(temporary, { force: true }); } catch { /* ignore */ }
+      options.log?.(`没能记下桌面模式：${errorText(error)}`);
+    }
+  }
+
+  /**
+   * One switch for the four modes. `foreground` asks the user through UAC; when that request is refused the
+   * background mode stays on, so a refusal never leaves the agent without the computer it already had.
+   */
   async function setDesktopMode(mode: DesktopMode): Promise<string | undefined> {
+    const why = await applyDesktopMode(mode);
+    rememberDesktopMode();
+    return why;
+  }
+
+  async function applyDesktopMode(mode: DesktopMode): Promise<string | undefined> {
     if (mode === 'session') {
       if (sessionUse) return undefined;
       // 用户显式切到子会话：清掉失败冷却，立即重试一次。

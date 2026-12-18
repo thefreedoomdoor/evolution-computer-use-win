@@ -106,7 +106,10 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
   const closed = new Promise<void>(resolve => lines.once('close', () => { for (const controller of running.values()) controller.abort(); resolve(); }));
   return {
     /** Tells the client to list the tools again; before it finished initializing there is nothing to tell. */
-    toolsChanged(): void { if (initialized) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); },
+    toolsChanged(): void {
+      // 未展开时客户端手上的就是 bootstrap 那一份，再让它重新列举只会把完整表降级，什么也没变。
+      if (initialized && (!lazy || expanded)) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    },
     /** Resolves when the client closed the input. */
     closed,
   };

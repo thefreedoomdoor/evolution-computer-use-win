@@ -25,8 +25,8 @@
                                  },
                     "win32":  {
                                   "file":  "wcu-win32-netfx.dll",
-                                  "sourceHash":  "c3e5a79ce8e7b4a2",
-                                  "sha256":  "b80becc617a582f6b3f136c532b2a1e1b2ced0e739d1c81ff7d4204ba2992ce8"
+                                  "sourceHash":  "bad77a3424f560d7",
+                                  "sha256":  "2d8b71477c42d420ba0947d4500e0ae361376e84fea124165c3affa415258f08"
                               },
                     "session":  {
                                     "file":  "wcu-session-netfx.dll",

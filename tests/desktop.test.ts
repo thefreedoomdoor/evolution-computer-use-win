@@ -320,3 +320,40 @@ test('desktop primitives: displays, registry read, process kill, notify, waitfor
   await assert.rejects(s.desktop.act({ action: 'waitfor', text: '不存在的东西', seconds: 0.5 }), /没有等到/);
   await assert.rejects(s.desktop.act({ action: 'registry', hive: 'zzz', path: 'x' }), /hive/);
 });
+
+test('a plain second look still carries its picture even when the pixels are the same', async () => {
+  let bytes = 'a';
+  const s = setup(undefined, {
+    shot: (args: Args) => { writeFileSync(String(args.file), bytes); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280 }; },
+  });
+  assert.ok((await s.desktop.act({ action: 'open', app: '微信' })).image, 'the first look always comes with its picture');
+  const again = await s.desktop.act({ action: 'shot' });
+  assert.equal(String(again.image?.data), 'a', 'a plain shot always carries its picture, unchanged pixels included');
+  assert.doesNotMatch(again.text, /一模一样/);
+  bytes = 'b';
+  assert.equal(String((await s.desktop.act({ action: 'shot' })).image?.data), 'b', 'a picture that really changed comes back');
+});
+
+test('a picture of a covered window says the frame may be stale, and is sent even when the bytes repeat', async () => {
+  const s = setup(undefined, {
+    shot: (args: Args) => { writeFileSync(String(args.file), 'covered'); return { width: 1280, height: 1024, clientWidth: 1600, clientHeight: 1280, covered: true, foreground: false }; },
+  });
+  const first = await s.desktop.act({ action: 'open', app: '微信' });
+  assert.ok(first.image, 'a covered capture is still shown, with the doubt attached');
+  assert.match(first.text, /被别的窗口挡着、也不是最前面的，有些程序被挡住会停止刷新，这张图可能不是最新的/);
+  const again = await s.desktop.act({ action: 'shot' });
+  assert.ok(again.image, 'the picture is the answer to a plain shot; the doubt says whether it can be trusted');
+});
+
+test('a tiny window carrying the same title does not win over the program main window', async () => {
+  const panel = { hwnd: 111, pid: 7, exe: 'QQ', title: 'QQ', minimized: false, width: 160, height: 28 };
+  const main = { hwnd: 222, pid: 7, exe: 'QQ', title: 'QQ', minimized: false, width: 1200, height: 800 };
+  const s = setup([panel, main]);
+  const opened = await s.desktop.act({ action: 'open', app: 'QQ' });
+  assert.equal(s.calls.find(([op]) => op === 'shot')![1].hwnd, main.hwnd);
+  assert.match(opened.text, /QQ 的截图附在结果里/);
+  const alone = setup([panel], {
+    shot: (args: Args) => { writeFileSync(String(args.file), 'panel'); return { width: 160, height: 28, clientWidth: 160, clientHeight: 28 }; },
+  });
+  assert.match((await alone.desktop.act({ action: 'open', app: 'QQ' })).text, /这个窗口只有 160×28，很小：程序常留着同名的辅助窗口，这里可能不是主窗口/);
+});

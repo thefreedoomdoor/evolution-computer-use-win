@@ -1,7 +1,7 @@
 // The four states the user's computer can be in, and the switch between them, without ever starting a real helper.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
@@ -34,10 +34,11 @@ function harness(t: test.TestContext, options: { refuseForeground?: string } = {
     },
   });
   t.after(() => computer.stop());
-  return { computer, counters, changes: () => changes };
+  return { computer, counters, changes: () => changes, dataDir };
 }
 
 const tool = (computer: ReturnType<typeof createComputerUse>, name: string) => computer.tools().find(entry => entry.name === name);
+const savedMode = (dataDir: string) => (JSON.parse(readFileSync(join(dataDir, 'desktop-mode.json'), 'utf8')) as { desktopMode?: string }).desktopMode;
 
 test('the four desktop modes are exactly off, background, session, foreground', () => {
   assert.deepEqual([...DESKTOP_MODES], ['off', 'background', 'session', 'foreground']);
@@ -146,4 +147,20 @@ test('through the tool, an unknown mode is refused and changes nothing', async t
     return true;
   });
   assert.equal(computer.desktopMode(), 'background');
+});
+
+test('a mode switched through the tool is written where the settings page and the poller read it', async t => {
+  const { computer, dataDir } = harness(t);
+  await computer.call('desktop_mode', { mode: 'background' });
+  assert.equal(savedMode(dataDir), 'background', 'the settings page reads the same file');
+  await computer.call('desktop_mode', { mode: 'off' });
+  assert.equal(savedMode(dataDir), 'off', 'turning it off is remembered too');
+});
+
+test('a refused foreground switch records background, the mode that is actually on', async t => {
+  const { computer, dataDir } = harness(t, { refuseForeground: '用户拒绝了管理员权限' });
+  await computer.setDesktopMode('background');
+  assert.equal(await computer.setDesktopMode('foreground'), '用户拒绝了管理员权限');
+  assert.equal(computer.desktopMode(), 'background');
+  assert.equal(savedMode(dataDir), 'background', 'the file never claims a mode the user refused');
 });

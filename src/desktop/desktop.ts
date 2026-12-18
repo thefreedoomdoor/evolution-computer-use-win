@@ -259,12 +259,12 @@ export function createDesktop(deps: {
     const what = [appeared.length ? `出现了${appeared.join('、')}` : '', gone.length ? `关掉了${gone.join('、')}` : ''].filter(Boolean).join('，');
     return `\n窗口变了：${what}（在上一次${acted.what}之后 ${((Date.now() - acted.at) / 1000).toFixed(1)} 秒内）。窗口是过一会儿才变的；存成操作时，用到它的那一步前面要加 wait，回放时步与步之间不停。`;
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string }> {
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string; covered: boolean; foreground: boolean }> {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
       const shot = await call('shot', { hwnd, file, edge: region ? ZOOM_EDGE : IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen) };
+      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen), covered: shot.covered === true, foreground: shot.foreground === true };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
@@ -277,12 +277,20 @@ export function createDesktop(deps: {
     const hash = createHash('sha1').update(taken.data).digest('hex');
     const unchanged = expectChange && lastHash !== undefined && hash === lastHash;
     lastHash = hash; expectChange = false;
+    // A covered window may stop repainting (browsers do), so its picture can be older than this moment. Say so: an
+    // agent that trusts a stale frame clicks at the wrong place and reports the screen as unchanged when it is not.
+    const doubt = taken.covered && !taken.foreground
+      ? `（注意：这个窗口现在被别的窗口挡着、也不是最前面的，有些程序被挡住会停止刷新，这张图可能不是最新的；要确认最新，先 desktop open 它或者让用户切到前台再看。）`
+      : '';
+    const tiny = taken.width < 240 && taken.height < 160
+      ? `（这个窗口只有 ${taken.width}×${taken.height}，很小：程序常留着同名的辅助窗口，这里可能不是主窗口；要主窗口就 desktop open 它真正的窗口名。）`
+      : '';
     // 省时间/省 token：画面和上一步一模一样时，不再重复发同一张图——文字已说明没变，要看再 desktop shot。
     if (unchanged) {
-      return { text: `${said}（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）${taken.also}` };
+      return { text: `${said}（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）${doubt}${taken.also}` };
     }
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
-    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${tiny}${doubt}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /**
    * After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. With `quiet` the
@@ -453,7 +461,9 @@ export function createDesktop(deps: {
     if (!mine.length) ({ windows: mine, told } = await fromTray(name, foreground, before));
     if (!mine.length) ({ windows: mine, told } = await launch(name, foreground, before));
     // The agent's name may be one window's own title (a panel such as 朋友圈); otherwise the program's main window.
-    const titled = mine.find(entry => entry.title.toLowerCase() === name.toLowerCase() && !entry.minimized);
+    // Among exact title matches the largest wins: programs leave small helper windows carrying the same title, and the
+    // first one in enumeration order is often a 160x28 panel rather than the window a person means.
+    const titled = largest(mine.filter(entry => entry.title.toLowerCase() === name.toLowerCase() && !entry.minimized));
     let chosen = titled ?? largest(mine.filter(entry => !entry.minimized && !entry.owner)) ?? largest(mine.filter(entry => !entry.minimized));
     if (!chosen) {
       const minimized = largest(mine)!;

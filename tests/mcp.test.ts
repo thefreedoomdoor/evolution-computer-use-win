@@ -150,6 +150,41 @@ test('lazy tools: bootstrap first, then everything after computer_use (via list_
   assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode', 'page_open'], 'after loading, everything');
 });
 
+test('lazy tools: switching the mode itself expands the list instead of dropping back to the bootstrap', async t => {
+  const many: McpTools = {
+    tools: () => [tool('computer_use'), tool('desktop_mode'), tool('desktop')],
+    async call(name) { return { text: `ran ${name}` }; },
+  };
+  const { client: c, input } = inProcess(many, { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use', 'desktop_mode'] } });
+  t.after(() => input.end());
+  await c.request('initialize', { protocolVersion: '2025-03-26' });
+  c.notify('notifications/initialized');
+  const namesOf = async () => ((await c.request('tools/list')).result as { tools: { name: string }[] }).tools.map(x => x.name);
+  await c.request('tools/call', { name: 'desktop_mode', arguments: { mode: 'session' } });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(c.notes.some(note => note.method === 'notifications/tools/list_changed'), 'asked the client to re-list');
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode', 'desktop'], 'the desktop tool is there right after the switch');
+});
+
+test('lazy tools: a change notice before the catalog load never downgrades the list', async t => {
+  const many: McpTools = {
+    tools: () => [tool('computer_use'), tool('desktop_mode'), tool('desktop')],
+    async call(name) { return { text: `ran ${name}` }; },
+  };
+  const { server, client: c, input } = inProcess(many, { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use', 'desktop_mode'] } });
+  t.after(() => input.end());
+  await c.request('initialize', { protocolVersion: '2025-03-26' });
+  c.notify('notifications/initialized');
+  server.toolsChanged();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(c.notes.some(note => note.method === 'notifications/tools/list_changed'), false, 'nothing changed while only the bootstrap is visible');
+  const namesOf = async () => ((await c.request('tools/list')).result as { tools: { name: string }[] }).tools.map(x => x.name);
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode'], 'still the bootstrap');
+  await c.request('tools/call', { name: 'desktop_mode', arguments: { mode: 'background' } });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode', 'desktop'], 'expanded after the switch');
+});
+
 test('--lazy-tools: the CLI lists the bootstrap first and everything after computer_use', async t => {
   const data = mkdtempSync(join(tmpdir(), 'ecu-cli-lazy-')); t.after(() => rmSync(data, { recursive: true, force: true }));
   const child = node(['--data', data, '--lazy-tools']); t.after(() => child.kill());

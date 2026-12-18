@@ -162,3 +162,32 @@ test('open url prefers page_* and never touches a shared browser profile', async
   assert.match(out.text, /page_\*/);
   assert.equal(f.calls.length, 0);
 });
+
+test('a plain second look at the same child-session window still carries its picture', async () => {
+  const f = makeFake();
+  const s = createSessionDesktop({ helper: f.helper, sessionId: 7 });
+  const first = await s.act({ action: 'shot' });
+  assert.equal(first.image?.data.toString(), 'shot-bytes');
+  const again = await s.act({ action: 'shot' });
+  assert.equal(again.image?.data.toString(), 'shot-bytes', 'a plain shot always carries its picture, unchanged pixels included');
+  assert.doesNotMatch(again.text, /一模一样/);
+  const clicked = await s.act({ action: 'rclick', x: 5, y: 6 });
+  assert.equal(clicked.image?.data.toString(), 'shot-bytes', 'a picture after an action still comes back');
+});
+
+test('a covered child-session window is flagged as possibly stale, and keeps its picture', async () => {
+  const helper = {
+    call: async (op: string, args: Record<string, unknown>) => {
+      if (op === 'windows') return { windows: [WINDOW], foreground: 0 };
+      if (op === 'shot') {
+        writeFileSync(String(args.file), Buffer.from('covered'));
+        return { width: 800, height: 600, clientWidth: 800, clientHeight: 600, left: 100, top: 50, covered: true, foreground: false };
+      }
+      return {};
+    },
+  };
+  const s = createSessionDesktop({ helper, sessionId: 7 });
+  const seen = await s.act({ action: 'shot' });
+  assert.equal(seen.image?.data.toString(), 'covered');
+  assert.match(seen.text, /被别的窗口挡着、也不是最前面的，有些程序被挡住会停止刷新，这张图可能不是最新的/);
+});

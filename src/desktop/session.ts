@@ -108,10 +108,14 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
 
   function takeShot(target: Listed, taken: Record<string, unknown>, file: string, x: number | undefined, y: number | undefined, kind: 'window' | 'screen'): DesktopResult {
     const kept = keepShot(taken, file);
-    const head = kind === 'window'
-      ? `窗口「${target.title}」的截图附在结果里（${view!.width}×${view!.height}）。按图上的像素用 rclick 带 x、y。`
-      : `整个屏幕的截图附在结果里（${view!.width}×${view!.height}）。按图上的像素用 rclick 带 x、y。`;
-    return { text: head, image: kept.image };
+    const where = kind === 'window' ? `窗口「${target.title}」` : '整个屏幕';
+    const covered = taken.covered === true;
+    // A covered window may stop repainting, so the picture can be older than this moment; say so rather than pass it off
+    // as the current screen.
+    const doubt = covered && taken.foreground !== true
+      ? '（注意：这个窗口现在被别的窗口挡着、也不是最前面的，有些程序被挡住会停止刷新，这张图可能不是最新的；要确认最新，先在子会话里 open 它。）'
+      : '';
+    return { text: `${where}的截图附在结果里（${view!.width}×${view!.height}）。按图上的像素用 rclick 带 x、y。${doubt}`, image: kept.image };
   }
 
   async function shotWindow(app?: string): Promise<DesktopResult> {
