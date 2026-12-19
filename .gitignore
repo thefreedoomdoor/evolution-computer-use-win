@@ -7,3 +7,22 @@ repos/
 demo/
 artifacts/
 .tmp-*
+tools/
+reports/
+undefined/
+%SystemDrive%/
+%USERPROFILE%/
+NVIDIA Corporation/
+
+# local logs, test output and editor/OS junk (never commit these)
+*.log
+*.tap
+*.tsbuildinfo
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
