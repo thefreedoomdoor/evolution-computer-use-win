@@ -1,0 +1,82 @@
+{
+ "states": [
+  {
+   "t": 3425,
+   "key": "prepared|0",
+   "state": "prepared",
+   "changed": 0,
+   "sample": []
+  },
+  {
+   "t": 4743,
+   "key": "active|9",
+   "state": "active",
+   "changed": 9,
+   "sample": [
+    {
+     "kind": "hkcu-run",
+     "id": "hkcu-run:Steam",
+     "path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Steam",
+     "displayName": "Steam",
+     "originalEnabled": true,
+     "changed": true,
+     "approvedKey": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+     "approvedName": "Steam",
+     "approvedBefore": "AgAAAAAAAAAAAAAA"
+    },
+    {
+     "kind": "hkcu-run",
+     "id": "hkcu-run:Wechat",
+     "path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Wechat",
+     "displayName": "Wechat",
+     "originalEnabled": true,
+     "changed": true,
+     "approvedKey": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+     "approvedName": "Wechat",
+     "approvedBefore": "AgAAAAAAAAAAAAAA"
+    }
+   ]
+  }
+ ],
+ "activeDoc": {
+  "t": 4743,
+  "state": "active",
+  "items": 9,
+  "changed": 9,
+  "sample": [
+   {
+    "kind": "hkcu-run",
+    "id": "hkcu-run:Steam",
+    "path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Steam",
+    "displayName": "Steam",
+    "originalEnabled": true,
+    "changed": true,
+    "approvedKey": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    "approvedName": "Steam",
+    "approvedBefore": "AgAAAAAAAAAAAAAA"
+   },
+   {
+    "kind": "hkcu-run",
+    "id": "hkcu-run:Wechat",
+    "path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Wechat",
+    "displayName": "Wechat",
+    "originalEnabled": true,
+    "changed": true,
+    "approvedKey": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    "approvedName": "Wechat",
+    "approvedBefore": "AgAAAAAAAAAAAAAA"
+   },
+   {
+    "kind": "hkcu-run",
+    "id": "hkcu-run:Ditto",
+    "path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Ditto",
+    "displayName": "Ditto",
+    "originalEnabled": true,
+    "changed": true,
+    "approvedKey": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    "approvedName": "Ditto",
+    "approvedBefore": "AgAAAAAAAAAAAAAA"
+   }
+  ]
+ }
+}

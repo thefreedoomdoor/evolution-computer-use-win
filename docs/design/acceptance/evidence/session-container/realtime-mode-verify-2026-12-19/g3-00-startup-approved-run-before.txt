@@ -1,0 +1,34 @@
+
+
+MicrosoftEdgeAutoLaunch_2146953A26C14202B295ADB050D6FA43 : {3, 0, 0, 0...}
+OneDrive                                                 : {3, 0, 0, 0...}
+QQNT                                                     : {2, 0, 0, 0...}
+Steam                                                    : {2, 0, 0, 0...}
+Wechat                                                   : {2, 0, 0, 0...}
+BaiduYunDetect                                           : {3, 0, 0, 0...}
+Thunder                                                  : {3, 0, 0, 0...}
+EpicGamesLauncher                                        : {3, 0, 0, 0...}
+DoudouAI                                                 : {3, 0, 0, 0...}
+EADM                                                     : {3, 0, 0, 0...}
+Mathworks Service Host                                   : {3, 0, 0, 0...}
+Docker Desktop                                           : {3, 0, 0, 0...}
+�������                                                     : {3, 0, 0, 0...}
+RiotClient                                               : {3, 0, 0, 0...}
+KOOK                                                     : {2, 0, 0, 0...}
+UWST_Agent                                               : {2, 0, 0, 0...}
+Ditto                                                    : {2, 0, 0, 0...}
+��Ҷ                                                       : {2, 0, 0, 0...}
+GameViewer                                               : {2, 0, 0, 0...}
+MCHOSE HUB Watcher                                       : {2, 0, 0, 0...}
+sesvc                                                    : {3, 0, 0, 0...}
+Feishu                                                   : {2, 0, 0, 0...}
+gitport-github                                           : {2, 0, 0, 0...}
+PSPath                                                   : Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run
+PSParentPath                                             : Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved
+PSChildName                                              : Run
+PSDrive                                                  : HKCU
+PSProvider                                               : Microsoft.PowerShell.Core\Registry
+
+
+
+

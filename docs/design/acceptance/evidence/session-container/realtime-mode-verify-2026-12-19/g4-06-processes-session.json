@@ -1,0 +1,128 @@
+[
+ {
+  "pid": 27160,
+  "ppid": 25448,
+  "sid": 1,
+  "cmd": "\"D:\\Program Files\\nodejs\\node.exe\" C:\\Users\\freezingcold\\.dsh\\profiles\\desktop\\node_modules\\billion-context\\dist\\index.js start --host 127.0.0.1 --port 18787"
+ },
+ {
+  "pid": 44324,
+  "ppid": 1768,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" "
+ },
+ {
+  "pid": 36988,
+  "ppid": 44324,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --type=gpu-process --user-data-dir=\"C:\\Users\\freezingcold\\AppData\\Roaming\\@deepseek-ai/dsh-desktop\" --gpu-preferences=WAAAAAAAAADgAAAEAAAAAAAAAAAAAGAAQAAAAAAAAAADAAAAAAAAADgAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAKAAAAAAAAAAoAAAAAAAAAAgAAAAAAAAAEAAAAAIAAAABAAAAAAAAAAgAAAAAAAAACAAAAAAAAAA= --field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 --enable-features=AllowWindowCaptureExclusionInRemoteSessions,PdfUseShowSaveFilePicker --di"
+ },
+ {
+  "pid": 29012,
+  "ppid": 44324,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --type=utility --utility-sub-type=network.mojom.NetworkService --lang=zh-CN --service-sandbox-type=none --user-data-dir=\"C:\\Users\\freezingcold\\AppData\\Roaming\\@deepseek-ai/dsh-desktop\" --standard-schemes=dsh-app --secure-schemes=dsh-app --cors-schemes=dsh-app --fetch-schemes=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 --enable-features=AllowWindowCaptureExclu"
+ },
+ {
+  "pid": 39876,
+  "ppid": 44324,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --type=renderer --user-data-dir=\"C:\\Users\\freezingcold\\AppData\\Roaming\\@deepseek-ai/dsh-desktop\" --standard-schemes=dsh-app --secure-schemes=dsh-app --cors-schemes=dsh-app --fetch-schemes=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --app-path=\"D:\\harness-desktop\\resources\\app.asar\" --enable-sandbox --video-capture-use-gpu-memory-buffer --lang=zh-CN --device-scale-factor=1 --num-raster-threads=4 --enable-main-frame-before-activation -"
+ },
+ {
+  "pid": 24556,
+  "ppid": 44324,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --expose-internals D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js D:\\harness-desktop\\resources\\app.asar\\dsh C:\\Users\\freezingcold\\.dsh\\profiles\\desktop D:\\harness-desktop\\resources\\runtime\\primary-runtime D:\\harness-desktop\\resources\\runtime\\primary-runtime\\dependencies\\pnpm\\bin\\pnpm.mjs D:\\harness-desktop\\resources\\runtime\\bin --frame-receiver-path D:\\harness-desktop\\resources\\app.asar.unpacked\\lib\\nati"
+ },
+ {
+  "pid": 41332,
+  "ppid": 24556,
+  "sid": 1,
+  "cmd": "\"D:/Program Files/nodejs/node.exe\" C:/Users/freezingcold/.dsh/local-plugins/everything-mcp/server.js"
+ },
+ {
+  "pid": 38484,
+  "ppid": 24556,
+  "sid": 1,
+  "cmd": "\"D:\\Program Files\\nodejs\\node.exe\" \"D:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js\" -y @coding-solo/godot-mcp"
+ },
+ {
+  "pid": 45544,
+  "ppid": 38572,
+  "sid": 1,
+  "cmd": "\"node\"   \"D:\\dev-cache\\npm-cache\\_npx\\6e568f649a25892d\\node_modules\\.bin\\\\..\\@coding-solo\\godot-mcp\\build\\index.js\" "
+ },
+ {
+  "pid": 43616,
+  "ppid": 44324,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --type=utility --utility-sub-type=audio.mojom.AudioService --lang=zh-CN --service-sandbox-type=audio --video-capture-use-gpu-memory-buffer --user-data-dir=\"C:\\Users\\freezingcold\\AppData\\Roaming\\@deepseek-ai/dsh-desktop\" --standard-schemes=dsh-app --secure-schemes=dsh-app --cors-schemes=dsh-app --fetch-schemes=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 --enab"
+ },
+ {
+  "pid": 40952,
+  "ppid": 24556,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-subprocess-local\\lib\\runner.js -- \"D:\\harness-desktop\\DeepSeek Harness.exe\" --max-old-space-size=512 --experimental-vm-modules D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-ptc-runtime-node\\lib\\process.js 134217728"
+ },
+ {
+  "pid": 33776,
+  "ppid": 40952,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --max-old-space-size=512 --experimental-vm-modules D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-ptc-runtime-node\\lib\\process.js 134217728"
+ },
+ {
+  "pid": 45028,
+  "ppid": 24556,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-subprocess-local\\lib\\runner.js -- \"D:\\harness-desktop\\DeepSeek Harness.exe\" --max-old-space-size=512 --experimental-vm-modules D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-ptc-runtime-node\\lib\\process.js 134217728"
+ },
+ {
+  "pid": 45968,
+  "ppid": 45028,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" --max-old-space-size=512 --experimental-vm-modules D:\\harness-desktop\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-ptc-runtime-node\\lib\\process.js 134217728"
+ },
+ {
+  "pid": 7188,
+  "ppid": 24556,
+  "sid": 1,
+  "cmd": "\"D:\\harness-desktop\\DeepSeek Harness.exe\" D:\\evolution-computer-use\\lib\\cli.js serve --desktop background"
+ },
+ {
+  "pid": 38972,
+  "ppid": 7188,
+  "sid": 1,
+  "cmd": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\\evolution-computer-use\\src\\desktop\\win32.ps1"
+ },
+ {
+  "pid": 16092,
+  "ppid": 7188,
+  "sid": 1,
+  "cmd": "powershell.exe -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File D:\\evolution-computer-use\\scripts\\windows-takeover.ps1 -CancelEvent Local\\EVO-CU-OVERLAY-363c8445177228"
+ },
+ {
+  "pid": 1572,
+  "ppid": 7188,
+  "sid": 1,
+  "cmd": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\\evolution-computer-use\\src\\desktop\\win32.ps1"
+ },
+ {
+  "pid": 19588,
+  "ppid": 7188,
+  "sid": 1,
+  "cmd": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File D:\\evolution-computer-use\\scripts\\child-session-host.ps1"
+ },
+ {
+  "pid": 2052,
+  "ppid": 9204,
+  "sid": 7,
+  "cmd": ""
+ },
+ {
+  "pid": 36856,
+  "ppid": 33776,
+  "sid": 1,
+  "cmd": "powershell.exe -NoProfile -Command \"Get-CimInstance Win32_Process | Where-Object {$_.Name -match 'powershell|pwsh|DeepSeek|node'} | Select-Object ProcessId,ParentProcessId,SessionId,Name,CommandLine | ConvertTo-Json -Depth 3\""
+ }
+]

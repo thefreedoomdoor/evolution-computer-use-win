@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R22,F12,Q1,T9 -->
+<!-- deep-ptc:project-cards v1 next=R22,F12,Q1,T11 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -21,7 +21,7 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=8 updated=2026-12-19T10:31:36.243Z -->
+<!-- card id=tasks kind=tasks rev=10 updated=2026-12-19T11:31:27.098Z -->
 
 - **T1** [dropped] 为 cyble 分支制定详细技术实现方案，并由子代理实现多 Agent 通过真实鼠标操作完成任务，允许真并行或伪并行。 — 用户认定 cyble（多 Agent 虚拟指针）已停止更新、属测试功能：A16 与 G9 余项作废。其间 UIA 目标已完成并验收：A20–A24 全部通过，代码已推 fork/feat/ui-automation（fdb8d55）。 (12/07)
 - **T2** [done] 在本对话引导为 evolution-computer-use 建立项目特点卡片：核实现有卡片与仓库约定，一次问清技术栈、 — 已建立 4 张已批准设置卡（技术栈、代码规范、系统与数据约束、协作与提交推送），共 21 条规则（R1–R21）。 (12/18)
@@ -31,6 +31,8 @@
 - **T6** [done] 查明并修复子会话预览消失、无法正常预览子会话的问题，并让明确指向子会话的 computer-use 请求实际在子会话中执 (12/18)
 - **T7** [done] 设置页点击「打开预览」时，如果没有运行中的子会话，弹出消息框询问“当前没有运行中的子会话，是否要打开新预览会话？”，提供 (12/19)
 - **T8** [done] 2026-12-19 实时模式切换、子会话禁自启、主桌面悬浮提示（G2–G5）实施与验收：即时模式控制桥、sessionAutostart、sessionBanner、overlay TopMost。（12/19）
+- **T9** [done] 修复设置页“电脑操作模式”保存不生效：重新进入设置界面时总是回到默认后台模式。 — G2–G5 已实现并本地提交 0157e04；门禁 822/820/0/2。 (12/19)
+- **T10** [done] 在真实机器上对 G2–G5 实施做真机验证：即时模式切换、子会话开机自启隔离、子会话主桌面悬浮提示、全模式悬浮窗置顶。 (12/19)
 
 
 ## 技术栈与实现边界

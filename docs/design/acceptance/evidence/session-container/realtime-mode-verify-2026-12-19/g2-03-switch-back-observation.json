@@ -1,0 +1,34 @@
+{
+ "recordedAt": "2026-12-19T11:25:52.745Z",
+ "note": "transcribed from the live control-bridge responses observed during this verification",
+ "switchBack": {
+  "httpStatus": 200,
+  "elapsedMs": 3106,
+  "body": {
+   "ok": true,
+   "desktopMode": "background",
+   "applied": true
+  },
+  "after": {
+   "sessionControlExists": false,
+   "ownedChildSessionsExists": false,
+   "desktopModeJson": "background"
+  }
+ },
+ "repeatSwitch": {
+  "firstElapsedMs": 20999,
+  "secondElapsedMs": 22440
+ },
+ "firstSessionFields": {
+  "sessionControl": {
+   "version": 1,
+   "pid": 7188,
+   "port": 5871
+  },
+  "ownedChildSessions": [
+   {
+    "sessionId": 4
+   }
+  ]
+ }
+}

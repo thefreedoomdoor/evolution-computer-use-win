@@ -1,0 +1,4 @@
+src/cli.ts setInterval occurrences: 0
+modeTimer occurrences: 0
+desktopModeFilePath occurrences: 0
+lines mentioning: 0

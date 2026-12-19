@@ -1,0 +1,101 @@
+{
+ "count": 23,
+ "baselineCount": 23,
+ "sameAsBaseline": true,
+ "note": "hex compared case-insensitively",
+ "values": [
+  {
+   "name": "MicrosoftEdgeAutoLaunch_2146953A26C14202B295ADB050D6FA43",
+   "hex": "03000000bfb2ce0e3eeadb01"
+  },
+  {
+   "name": "OneDrive",
+   "hex": "030000007e7a96b50210db01"
+  },
+  {
+   "name": "QQNT",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "Steam",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "Wechat",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "BaiduYunDetect",
+   "hex": "0300000039bac333ab2edb01"
+  },
+  {
+   "name": "Thunder",
+   "hex": "03000000121b4135ab2edb01"
+  },
+  {
+   "name": "EpicGamesLauncher",
+   "hex": "03000000388bb0773f38db01"
+  },
+  {
+   "name": "DoudouAI",
+   "hex": "030000006def1613e216db01"
+  },
+  {
+   "name": "EADM",
+   "hex": "03000000da948749f529db01"
+  },
+  {
+   "name": "Mathworks Service Host",
+   "hex": "0300000052ca1927ab2edb01"
+  },
+  {
+   "name": "Docker Desktop",
+   "hex": "030000000000000000000000"
+  },
+  {
+   "name": "�������",
+   "hex": "03000000adb187802775db01"
+  },
+  {
+   "name": "RiotClient",
+   "hex": "03000000e5efda335c78db01"
+  },
+  {
+   "name": "KOOK",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "UWST_Agent",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "Ditto",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "��Ҷ",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "GameViewer",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "MCHOSE HUB Watcher",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "sesvc",
+   "hex": "030000005b7d50628584dd01"
+  },
+  {
+   "name": "Feishu",
+   "hex": "020000000000000000000000"
+  },
+  {
+   "name": "gitport-github",
+   "hex": "020000000000000000000000"
+  }
+ ],
+ "at": "2026-12-19T11:25:24.647Z"
+}

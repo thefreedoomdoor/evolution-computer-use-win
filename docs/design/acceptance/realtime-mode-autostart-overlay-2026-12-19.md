@@ -52,8 +52,8 @@
 
 ## 未验证 / 局限
 
-- **真机验证未做**：G2 在真实 DSH 设置页点击切换、G3 真机注册表临时禁用、G4 主桌面截屏看到「DSH 正在子会话中操作 记事本」、G5 真机浮窗置顶截图 —— 均需用户在场同意（方案 §5.3），本轮只用注入 fake 的单测，未投真实桌面输入、未改系统设置。
+- **真机验证**：同日随后按 task v17 完成，见 `docs/design/acceptance/realtime-mode-verify-2026-12-19.md`（G2 回环控制桥、G3 注册表临时禁用/恢复、G4 窗口探针、G5 置顶/重断言/自动收起）。本轮实现阶段只用注入 fake 的单测。
 - G3 范围按方案默认：只做当前用户级（HKCU StartupApproved）；HKLM 系统级、服务、计划任务只报告不改；RunOnce 不改。
 - G4 的 `{task}` 无任务名来源（activity.json 无 taskLabel），未接；只做 `{app}`。
 - 多显示器、独占全屏等遮蔽仍见方案 §4.2 的已知限制。
-- 未提交（本轮工作树改动待提交）。
+- 本轮实现已提交为 `0157e04`（feat(desktop): instant mode switch, session autostart isolation, session banner and overlay topmost）。

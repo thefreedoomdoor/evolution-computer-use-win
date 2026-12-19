@@ -1,0 +1,32 @@
+{
+ "elapsed": 22440,
+ "res": {
+  "ok": true,
+  "desktopMode": "session",
+  "applied": true
+ },
+ "diffHex": [
+  {
+   "name": "Ditto",
+   "before": "020000000000000000000000",
+   "during": "030000000000000000000000"
+  },
+  {
+   "name": "GameViewer",
+   "before": "020000000000000000000000",
+   "during": "030000000000000000000000"
+  },
+  {
+   "name": "gitport-github",
+   "before": "020000000000000000000000",
+   "during": "030000000000000000000000"
+  }
+ ],
+ "snapshotActive": {
+  "file": "autostart-1797679060324-7188-8fcc1a07.json",
+  "state": "prepared",
+  "items": 9,
+  "changed": [],
+  "one": null
+ }
+}

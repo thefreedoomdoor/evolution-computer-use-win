@@ -1,0 +1,24 @@
+1768|7409208|8280088|0,0,1,1|ThumbnailDeviceHelperWnd|
+1768|458978|8280088|0,0,1,1|ThumbnailDeviceHelperWnd|
+38972|329672|8090088|1088,6,1472,64|WindowsForms10.Window.8.app.0.6c2db3_r8_ad1|
+38972|329732|80900A8|0,0,2560,1440|WindowsForms10.Window.8.app.0.6c2db3_r8_ad1|
+28220|198242|200100|409,212,2118,1233|Chrome_WidgetWin_1|��ʱ2�� �����ϣ�����_��������_bilibili ������ 4 ��ҳ�� - ���� - Microsoft? Edge
+36608|460756|200000|0,0,2560,1440|Windows.UI.Core.CoreWindow|Windows ��������
+19588|525568|90000|-32000,-32000,-30720,-31200|WindowsForms10.Window.8.app.0.593699_r8_ad1|evolution-computer-use child session host
+44324|395392|200100|-8,-8,2568,1400|Chrome_WidgetWin_1|���ƻ���ǲ�������Ŷ� �� DeepSeek Harness
+29200|657418|200100|687,320,1873,1121|Chrome_WidgetWin_1|QQ
+1768|45222504|100|-32000,-32000,-31840,-31972|CabinetWClass|���� - �ļ���Դ������
+1768|524806|200100|0,0,2560,1392|ApplicationFrameWindow|
+1768|8980670|200100|0,0,2560,1392|ApplicationFrameWindow|
+31076|68022|80800A0|0,0,16,16|Tao Thread Event Target|
+15968|66376|8080080|0,0,2559,1440|CEF-OSC-WIDGET|NVIDIA GeForce Overlay
+1768|66224|8200080|0,0,0,0|DummyDWMListenerWindow|
+1768|66188|8200080|0,0,0,0|DummyDWMListenerWindow|
+1768|66186|8200080|0,0,0,0|DummyDWMListenerWindow|
+1768|66184|8200080|0,0,0,0|DummyDWMListenerWindow|
+1768|66182|8200080|0,0,0,0|DummyDWMListenerWindow|
+14604|67436|200000|0,1,975,695|Windows.UI.Core.CoreWindow|Nahimic
+8540|67368|200100|592,251,1583,954|ApplicationFrameWindow|Nahimic
+26648|591944|50100|-32000,-32000,-31840,-31972|WailsWebviewWindow|magpie
+1768|66070|80|0,1392,2560,1440|Shell_TrayWnd|
+1768|66112|200080|0,0,2560,1440|Progman|Program Manager

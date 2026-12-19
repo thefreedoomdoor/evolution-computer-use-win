@@ -1,0 +1,16 @@
+16092|3934242|80900A8|True|1754,70,2174,410|WindowsForms10.Window.8.app.0.5bd72a_r8_ad1|
+16092|23333068|80900A8|True|2180,70,2540,310|WindowsForms10.Window.8.app.0.5bd72a_r8_ad1|
+16092|40437586|180|False|0,0,16,16|WindowsForms10.Window.0.app.0.5bd72a_r8_ad1|
+16092|5441482|180|False|0,0,16,16|WindowsForms10.Window.0.app.0.5bd72a_r8_ad1|
+16092|7143628|0|False|0,0,1,1|GDI+ Hook Window Class|GDI+ Window (powershell.exe)
+16092|723130|0|False|0,0,0,0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0
+16092|6490380|8|False|0,0,0,0|IME|Default IME
+16092|23857532|8|False|0,0,0,0|MSCTFIME UI|MSCTFIME UI
+16092|26610412|0|False|0,0,0,0|IME|Default IME
+
+AFTER RESTORE visible=0
+16092|7143628|0|False|0,0,1,1|GDI+ Hook Window Class|GDI+ Window (powershell.exe)
+16092|723130|0|False|0,0,0,0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0
+16092|6490380|0|False|0,0,0,0|IME|Default IME
+16092|23857532|0|False|0,0,0,0|MSCTFIME UI|MSCTFIME UI
+16092|26610412|0|False|0,0,0,0|IME|Default IME

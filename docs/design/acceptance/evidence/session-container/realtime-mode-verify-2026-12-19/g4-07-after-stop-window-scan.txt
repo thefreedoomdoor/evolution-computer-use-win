@@ -1,0 +1,19 @@
+pid 38972 after stop:
+38972|329732|80900A8|False|0,0,2560,1440|WindowsForms10.Window.8.app.0.6c2db3_r8_ad1|
+38972|329672|8090088|False|1088,6,1472,64|WindowsForms10.Window.8.app.0.6c2db3_r8_ad1|
+38972|525696|180|False|0,0,16,16|WindowsForms10.Window.0.app.0.6c2db3_r8_ad1|
+38972|1181834|80900A0|False|0,0,300,300|WindowsForms10.Window.8.app.0.6c2db3_r8_ad1|
+38972|6161530|180|False|0,0,16,16|WindowsForms10.Window.0.app.0.6c2db3_r8_ad1|
+38972|394568|0|False|0,0,0,0|.NET-BroadcastEventWindow.4.0.0.0.6c2db3.0|.NET-BroadcastEventWindow.4.0.0.0.6c2db3.0
+38972|329034|180|False|0,0,16,16|WindowsForms10.Window.0.app.0.6c2db3_r8_ad1|
+38972|328830|0|False|0,0,1,1|GDI+ Hook Window Class|GDI+ Window (powershell.exe)
+38972|394640|8|False|0,0,0,0|MSCTFIME UI|MSCTFIME UI
+38972|5572308|8|False|0,0,0,0|IME|Default IME
+38972|656694|0|False|0,0,0,0|IME|Default IME
+
+pid 16092 after stop:
+16092|7143628|0|False|0,0,1,1|GDI+ Hook Window Class|GDI+ Window (powershell.exe)
+16092|723130|0|False|0,0,0,0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0
+16092|6490380|0|False|0,0,0,0|IME|Default IME
+16092|23857532|0|False|0,0,0,0|MSCTFIME UI|MSCTFIME UI
+16092|26610412|0|False|0,0,0,0|IME|Default IME

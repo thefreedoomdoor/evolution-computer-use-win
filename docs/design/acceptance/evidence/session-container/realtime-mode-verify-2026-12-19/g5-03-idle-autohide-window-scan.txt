@@ -1,0 +1,5 @@
+16092|7143628|0|False|0,0,1,1|GDI+ Hook Window Class|GDI+ Window (powershell.exe)
+16092|723130|0|False|0,0,0,0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0|.NET-BroadcastEventWindow.4.0.0.0.5bd72a.0
+16092|6490380|0|False|0,0,0,0|IME|Default IME
+16092|23857532|0|False|0,0,0,0|MSCTFIME UI|MSCTFIME UI
+16092|26610412|0|False|0,0,0,0|IME|Default IME

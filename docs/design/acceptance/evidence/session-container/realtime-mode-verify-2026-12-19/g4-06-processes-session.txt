@@ -1,0 +1,147 @@
+
+
+ProcessId   : 44324
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" 
+
+ProcessId   : 36988
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --type=gpu-process --user-data-dir="C:\Users\freezingcold\AppDa
+              ta\Roaming\@deepseek-ai/dsh-desktop" --gpu-preferences=WAAAAAAAAADgAAAEAAAAAAAAAAAAAGAAQAAAAAAAAAADAAAAAA
+              AAADgAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAKAAAAAAAAAAoAAAAAAAAAAgAAAAAAAAAEAAAAAIAAAABAAAAAAAAAAgAAAA
+              AAAAACAAAAAAAAAA= --field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 --enable-fe
+              atures=AllowWindowCaptureExclusionInRemoteSessions,PdfUseShowSaveFilePicker --disable-features=DropInputE
+              ventsWhilePaintHolding,LocalNetworkAccessChecks,NetworkServiceSandbox,ScreenAIOCREnabled,SpareRendererFor
+              SitePerProcess,TraceSiteInstanceGetProcessCreation --variations-seed-version --pseudonymization-salt-hand
+              le=1992,i,12109170171221747324,13007926999231887734,4 --trace-process-track-uuid=3190708988185955192 --mo
+              jo-platform-channel-handle=1984 /prefetch:2
+
+ProcessId   : 29012
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --type=utility --utility-sub-type=network.mojom.NetworkService 
+              --lang=zh-CN --service-sandbox-type=none --user-data-dir="C:\Users\freezingcold\AppData\Roaming\@deepseek
+              -ai/dsh-desktop" --standard-schemes=dsh-app --secure-schemes=dsh-app --cors-schemes=dsh-app --fetch-schem
+              es=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --field-trial-handle=1988,i,151939120
+              80183286250,6941972777917405897,262144 --enable-features=AllowWindowCaptureExclusionInRemoteSessions,PdfU
+              seShowSaveFilePicker --disable-features=DropInputEventsWhilePaintHolding,LocalNetworkAccessChecks,Network
+              ServiceSandbox,ScreenAIOCREnabled,SpareRendererForSitePerProcess,TraceSiteInstanceGetProcessCreation --va
+              riations-seed-version --pseudonymization-salt-handle=1992,i,12109170171221747324,13007926999231887734,4 -
+              -trace-process-track-uuid=3190708989122997041 --mojo-platform-channel-handle=2296 /prefetch:11
+
+ProcessId   : 39876
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --type=renderer --user-data-dir="C:\Users\freezingcold\AppData\
+              Roaming\@deepseek-ai/dsh-desktop" --standard-schemes=dsh-app --secure-schemes=dsh-app --cors-schemes=dsh-
+              app --fetch-schemes=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --app-path="D:\harne
+              ss-desktop\resources\app.asar" --enable-sandbox --video-capture-use-gpu-memory-buffer --lang=zh-CN --devi
+              ce-scale-factor=1 --num-raster-threads=4 --enable-main-frame-before-activation --renderer-client-id=4 --l
+              aunch-time-ticks=7630794058 --field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 -
+              -enable-features=AllowWindowCaptureExclusionInRemoteSessions,PdfUseShowSaveFilePicker --disable-features=
+              DropInputEventsWhilePaintHolding,LocalNetworkAccessChecks,NetworkServiceSandbox,ScreenAIOCREnabled,SpareR
+              endererForSitePerProcess,TraceSiteInstanceGetProcessCreation --variations-seed-version --pseudonymization
+              -salt-handle=1992,i,12109170171221747324,13007926999231887734,4 --trace-process-track-uuid=31907089900600
+              38890 --mojo-platform-channel-handle=3100 /prefetch:1
+
+ProcessId   : 24556
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --expose-internals D:\harness-desktop\resources\app.asar\dsh\no
+              de_modules\@deepseek-ai\dsh-desktop-host\lib\index.js D:\harness-desktop\resources\app.asar\dsh C:\Users\
+              freezingcold\.dsh\profiles\desktop D:\harness-desktop\resources\runtime\primary-runtime D:\harness-deskto
+              p\resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs D:\harness-desktop\resources\runtime\b
+              in --frame-receiver-path D:\harness-desktop\resources\app.asar.unpacked\lib\native\win32-x64\frame-forwar
+              ding.node
+
+ProcessId   : 43616
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --type=utility --utility-sub-type=audio.mojom.AudioService --la
+              ng=zh-CN --service-sandbox-type=audio --video-capture-use-gpu-memory-buffer --user-data-dir="C:\Users\fre
+              ezingcold\AppData\Roaming\@deepseek-ai/dsh-desktop" --standard-schemes=dsh-app --secure-schemes=dsh-app -
+              -cors-schemes=dsh-app --fetch-schemes=dsh-app --streaming-schemes=dsh-app --code-cache-schemes=dsh-app --
+              field-trial-handle=1988,i,15193912080183286250,6941972777917405897,262144 --enable-features=AllowWindowCa
+              ptureExclusionInRemoteSessions,PdfUseShowSaveFilePicker --disable-features=DropInputEventsWhilePaintHoldi
+              ng,LocalNetworkAccessChecks,NetworkServiceSandbox,ScreenAIOCREnabled,SpareRendererForSitePerProcess,Trace
+              SiteInstanceGetProcessCreation --variations-seed-version --pseudonymization-salt-handle=1992,i,1210917017
+              1221747324,13007926999231887734,4 --trace-process-track-uuid=3190708990997080739 --mojo-platform-channel-
+              handle=4116 /prefetch:12
+
+ProcessId   : 40952
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" D:\harness-desktop\resources\app.asar\dsh\node_modules\@deepsee
+              k-ai\dsh-subprocess-local\lib\runner.js -- "D:\harness-desktop\DeepSeek Harness.exe" --max-old-space-size
+              =512 --experimental-vm-modules D:\harness-desktop\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-pt
+              c-runtime-node\lib\process.js 134217728
+
+ProcessId   : 33776
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --max-old-space-size=512 --experimental-vm-modules D:\harness-d
+              esktop\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-ptc-runtime-node\lib\process.js 134217728
+
+ProcessId   : 45028
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" D:\harness-desktop\resources\app.asar\dsh\node_modules\@deepsee
+              k-ai\dsh-subprocess-local\lib\runner.js -- "D:\harness-desktop\DeepSeek Harness.exe" --max-old-space-size
+              =512 --experimental-vm-modules D:\harness-desktop\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-pt
+              c-runtime-node\lib\process.js 134217728
+
+ProcessId   : 45968
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" --max-old-space-size=512 --experimental-vm-modules D:\harness-d
+              esktop\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-ptc-runtime-node\lib\process.js 134217728
+
+ProcessId   : 7188
+SessionId   : 1
+Name        : DeepSeek Harness.exe
+CommandLine : "D:\harness-desktop\DeepSeek Harness.exe" D:\evolution-computer-use\lib\cli.js serve --desktop background
+
+ProcessId   : 38972
+SessionId   : 1
+Name        : powershell.exe
+CommandLine : powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\evolution-computer-use\src\des
+              ktop\win32.ps1
+
+ProcessId   : 16092
+SessionId   : 1
+Name        : powershell.exe
+CommandLine : powershell.exe -NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File D:\evolution-compute
+              r-use\scripts\windows-takeover.ps1 -CancelEvent Local\EVO-CU-OVERLAY-363c8445177228
+
+ProcessId   : 1572
+SessionId   : 1
+Name        : powershell.exe
+CommandLine : powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\evolution-computer-use\src\des
+              ktop\win32.ps1
+
+ProcessId   : 19588
+SessionId   : 1
+Name        : powershell.exe
+CommandLine : powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File D:\evolution-computer-use\sc
+              ripts\child-session-host.ps1
+
+ProcessId   : 2052
+SessionId   : 7
+Name        : powershell.exe
+CommandLine : 
+
+ProcessId   : 46652
+SessionId   : 1
+Name        : powershell.exe
+CommandLine : powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object {$_.Name -match 'powersh
+              ell|DeepSeek'} | Select-Object ProcessId,SessionId,Name,CommandLine | Format-List"
+
+ProcessId   : 2632
+SessionId   : 7
+Name        : powershell.exe
+CommandLine : 
+
+
+
