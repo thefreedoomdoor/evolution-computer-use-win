@@ -10,7 +10,7 @@ Order: npm run typecheck -> npm run build -> npm test -> git diff --check
 > evolution-computer-use-win@0.5.0 build
 > node -e "require('fs').rmSync('lib',{recursive:true,force:true})" && tsc -p tsconfig.build.json
 
-3) npm test — exit code 0 (full log: npm-test-full-w3-2026-12-16.log)
+3) npm test — exit code 0 (full log: npm-test-full-w3-2026-12-16.log — 日志证据已清理)
 ℹ tests 670
 ℹ suites 0
 ℹ pass 668
@@ -32,7 +32,7 @@ First full npm test attempt (22:03) — exit code 1: 669 tests / 665 pass / 2 fa
   exit 0, 1 test / 1 pass / 0 fail / 10846.35 ms. No source change was made for it.
 The all-green rerun above followed both checks.
 
-Specialty rerun (16 files; log w3-specialty-tests-2026-12-16.log): exit 0, tests 264 / pass 264 / fail 0 /
+Specialty rerun (16 files; log w3-specialty-tests-2026-12-16.log — 日志证据已清理): exit 0, tests 264 / pass 264 / fail 0 /
 skipped 0 / duration_ms 36531.242.
 
 Additional checks: node --check plugin/lib/client.js exit 0; PowerShell AST errors=0 and non-ASCII bytes=0

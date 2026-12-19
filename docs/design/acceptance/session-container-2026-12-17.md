@@ -38,14 +38,14 @@
 
 - `npm run typecheck`：exit 0
 - `npm run build`：exit 0
-- `npm test`：672 tests · 670 pass · 0 fail · 2 skipped · 32762.7546ms，exit 0（日志见 evidence `w2-npm-test-full-2026-12-17.log`；较 W3 门禁 670/668 增加 2 条：audit 与 traceCodec 的 session 通道用例）
+- `npm test`：672 tests · 670 pass · 0 fail · 2 skipped · 32762.7546ms，exit 0（日志见 evidence （日志证据 `w2-npm-test-full-2026-12-17.log` 已清理）；较 W3 门禁 670/668 增加 2 条：audit 与 traceCodec 的 session 通道用例）
 - `git diff --check`：exit 0（无输出）
 - PowerShell 语法与纯 ASCII 检查：`child-session-host.ps1` / `child-session-launch.ps1` / `child-session-env.ps1` / `child-session-frame-bridge.ps1` / `win32.ps1` 均 AST=0、NONASCII=0。
 - 专项：`tests/sessionLauncher.test.ts` 29/29、`tests/sessionHost.test.ts` 24/24、`tests/audit.test.ts` + `tests/traceCodec.test.ts` 47/47、`tests/nativeLoader.test.ts` 通过（见最终日志）。
 
 ## 5. 收尾清理
 
-- 之前多次失败投递留下的 11 个 `EvolutionCuChildSessionSvc*` 已停止服务（残留为 Stopped）临时服务，已用提升权限的 `sc.exe delete` 删除（证据 `w2-cleanup-services-2026-12-17.log`）；无 `EvolutionCu*` 计划任务残留。
+- 之前多次失败投递留下的 11 个 `EvolutionCuChildSessionSvc*` 已停止服务（残留为 Stopped）临时服务，已用提升权限的 `sc.exe delete` 删除（证据 （日志证据 `w2-cleanup-services-2026-12-17.log` 已清理）；无 `EvolutionCu*` 计划任务残留。
 - 删除了仓库根目录的测试残留目录 `D:\evolution-computer-use\%SystemDrive%`（仅含 IE 缓存 `.db` 文件，未跟踪）与 `C:\Windows\Temp\w2-int-npmtest-2.log`。
 
 ## 6. 未验证 / 已知限制（如实记录）

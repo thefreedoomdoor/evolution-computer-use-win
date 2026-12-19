@@ -10,7 +10,7 @@ Order: npm run typecheck -> npm run build -> npm test -> git diff --check
 > evolution-computer-use-win@0.5.0 build
 > node -e "require('fs').rmSync('lib',{recursive:true,force:true})" && tsc -p tsconfig.build.json
 
-3) npm test — exit code 0 (full log: npm-test-full-2026-12-16.log)
+3) npm test — exit code 0 (full log: npm-test-full-2026-12-16.log — 日志证据已清理)
 ℹ tests 612
 ℹ suites 0
 ℹ pass 610

@@ -16,7 +16,7 @@
 | tests/sessionWiringIntegration.test.ts | 265 | 新文件 |
 | tests/sessionContainerWiring.test.ts | 166 | 改（同步旧用例） |
 
-证据与文档（docs/design/acceptance/evidence/session-container/）：gate-results-2026-12-16.md、npm-test-full-2026-12-16.log、probe-session-env-2026-12-16.json、probe-session-env-2026-12-16-1734-summary.json。
+证据与文档（docs/design/acceptance/evidence/session-container/）：gate-results-2026-12-16.md、probe-session-env-2026-12-16.json（npm-test-full-2026-12-16.log 日志证据已清理）、probe-session-env-2026-12-16-1734-summary.json。
 
 ## 2. 接线内容
 
@@ -51,7 +51,7 @@ tests/sessionContainerWiring.test.ts 第一例从 W0 的「Phase 0 未连接」�
    ℹ duration_ms 53285.4424
 4) git diff --check → exit code 0（无输出）
 
-基线（W2 三 Worker 后）：602 tests / 600 pass / 0 fail / 2 skipped。最终 612 / 610 / 0 / 2（+10 tests、+10 pass）。首次全量 npm test 曾 exit 1：tests/computerCdp.test.ts:33 超时（并发负载下偶发 1 fail），该文件单跑 exit 0（2/2 pass，294.8666ms），第二次全量 612/610/0/2 全绿；未为此改源码。完整输出见 npm-test-full-2026-12-16.log，门禁汇总见 gate-results-2026-12-16.md。
+基线（W2 三 Worker 后）：602 tests / 600 pass / 0 fail / 2 skipped。最终 612 / 610 / 0 / 2（+10 tests、+10 pass）。首次全量 npm test 曾 exit 1：tests/computerCdp.test.ts:33 超时（并发负载下偶发 1 fail），该文件单跑 exit 0（2/2 pass，294.8666ms），第二次全量 612/610/0/2 全绿；未为此改源码。完整输出原在 npm-test-full-2026-12-16.log（日志证据已清理），门禁汇总见 gate-results-2026-12-16.md。
 
 ## 5. 真机验收：BLOCKED（等用户重启 Windows 后复验）
 

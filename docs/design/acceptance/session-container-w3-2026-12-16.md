@@ -63,10 +63,10 @@
 
 ## 3. 门禁与测试计数
 
-1) `npm run typecheck` exit 0；2) `npm run build` exit 0；3) `npm test` exit 0：670 tests / 668 pass / 0 fail / 0 cancelled / 2 skipped / 0 todo / duration_ms 40059.5683（完整日志 `evidence/session-container/npm-test-full-w3-2026-12-16.log`）；4) `git diff --check` exit 0 无输出。汇总文件 `gate-results-w3-2026-12-16.md`。
+1) `npm run typecheck` exit 0；2) `npm run build` exit 0；3) `npm test` exit 0：670 tests / 668 pass / 0 fail / 0 cancelled / 2 skipped / 0 todo / duration_ms 40059.5683（完整日志 （日志证据 `npm-test-full-w3-2026-12-16.log` 已清理）；4) `git diff --check` exit 0 无输出。汇总文件 `gate-results-w3-2026-12-16.md`。
 - 基线（W2 后）612/610/0/2 → 最终 670/668/0/2（+58 tests +58 pass）。
 - 首次全量（22:03）exit 1：669/665/2 fail/2 skipped/39056.7479 ms。两个 fail：(a) tests/nativeLoader.test.ts:228 的旧白名单断言（生产白名单本来就是 W3 要扩，测试已同步；单 suite 17/17）；(b) tests/desktopUia.test.ts:18 在并发全量下 fixture 偶发退出 1（15228 ms），单文件复跑 1/1 pass/10846.35 ms，不改代码。之后全量复跑为上面的全绿。
-- 专项复跑（16 个 session/trace/native/desktop 相关文件）exit 0：264 tests / 264 pass / 0 fail / 0 skipped / duration_ms 36531.242（`w3-specialty-tests-2026-12-16.log`）。
+- 专项复跑（16 个 session/trace/native/desktop 相关文件）exit 0：264 tests / 264 pass / 0 fail / 0 skipped / duration_ms 36531.242（日志证据 `w3-specialty-tests-2026-12-16.log` 已清理）。
 - 其它检查：node --check plugin/lib/client.js exit 0；7 个 W3 改/新增 .ps1 的 PowerShell AST errors=0、非 ASCII bytes=0（`w3-ps1-ast-check-2026-12-16.txt`；repo 全量 28 个 .ps1 中 9 个既有文件非 ASCII，全部未改且 AST 0）。
 
 ## 4. 真机压测与实测数值
@@ -111,8 +111,8 @@
 ## 7. 证据文件（docs/design/acceptance/evidence/session-container/）
 
 - gate-results-w3-2026-12-16.md（四门禁原文与首次 flake 说明）
-- npm-test-full-w3-2026-12-16.log（670/668/0/2 全量日志）
-- w3-specialty-tests-2026-12-16.log（16 文件 264/264）
+- （日志证据 `npm-test-full-w3-2026-12-16.log` 已清理；670/668/0/2 全量日志）
+- （日志证据 `w3-specialty-tests-2026-12-16.log` 已清理；16 文件 264/264）
 - w3-stress-2026-12-16.json / w3-stress-measure-2026-12-16.mjs（压缩比+复原+内存）
 - w3-ps1-ast-check-2026-12-16.txt、w3-git-diff-numstat-2026-12-16.txt、w3-git-status-2026-12-16.txt
-- 之前 W2 的 gate-results-2026-12-16.md / npm-test-full-2026-12-16.log / probe-session-env-*.json 仍在。
+- 之前 W2 的 gate-results-2026-12-16.md / probe-session-env-*.json 仍在（npm-test-full-2026-12-16.log 日志证据已清理）。

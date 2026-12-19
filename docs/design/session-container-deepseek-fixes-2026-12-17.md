@@ -56,7 +56,7 @@
 **文件**：[tests/desktopUia.test.ts](file:///D:/evolution-computer-use/tests/desktopUia.test.ts)、[tests/fixtures/desktop-uia.ps1](file:///D:/evolution-computer-use/tests/fixtures/desktop-uia.ps1)、[src/desktop/win32.ps1](file:///D:/evolution-computer-use/src/desktop/win32.ps1)
 
 **现象描述**：
-- 在 2026-12-17 主桌面控制台会话（`WinSta0\Default`）实跑记录 [w2-npm-test-full-2026-12-17.log](file:///D:/evolution-computer-use/docs/design/acceptance/evidence/session-container/w2-npm-test-full-2026-12-17.log) 中，该用例通过（`11763ms`）。
+- 在 2026-12-17 主桌面控制台会话（`WinSta0\Default`）实跑记录（原日志 w2-npm-test-full-2026-12-17.log 日志证据已清理）中，该用例通过（`11763ms`）。
 - 在当前 CC-Haha 隔离桌面（`WinSta0\exebox-*`）下，无论全量并发还是单独执行 `node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/desktopUia.test.ts`，均稳定在第 `<12>` 步失败：
   `FAIL:<12> toggle flips the checkbox the window is holding the helper refused: 控件「UIA 勾选」执行 toggle 失败：对象的当前状态使该操作无效。；先 desktop shot 看一眼当前界面，必要时重新 uia list`
 

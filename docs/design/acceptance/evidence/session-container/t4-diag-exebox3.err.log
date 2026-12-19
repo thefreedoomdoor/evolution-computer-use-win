@@ -1,7 +1,0 @@
-无法将值“-4”转换为类型“System.UInt32”。错误:“值对于 UInt32 太大或太小。”
-所在位置 D:\evolution-computer-use\docs\design\acceptance\evidence\session-container\t4-toggle-diag.ps1:149 字符: 1
-+ $hr = [T4DiagNative]::AccessibleObjectFromWindow([IntPtr]$checkHwnd,  ...
-+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : InvalidArgument: (:) []，ParentContainsErrorRecordException
-    + FullyQualifiedErrorId : InvalidCastIConvertible
- 

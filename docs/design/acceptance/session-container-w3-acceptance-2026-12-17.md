@@ -13,7 +13,7 @@
 6. **专项与全量测试**：
    - `tests/wave3Integration.test.ts`：**12/12 pass**（含 `sessionPreview` 在 `computer.ts` 内的 `0 Hz` 零分配 / 限帧流式投递 / `0 fps` 或 `disconnect`/`off` 释放 / `ready` 失败回滚，以及 Windows 真实命名共享内存段 `WritePng` + `SetFps(120)` + `unmap` 释放）。
    - `tests/nativeLoader.test.ts`：**19/19 pass**（含 `child-session-host.ps1` 与 `child-session-launch.ps1` 命中预编译 `wcu-session-netfx.dll`、`WCU_DISABLE_PRECOMPILED=1` 回退源码编译，以及临时 `StageDir` 下 `child-session-launch.ps1` 通过 `StagedJob.scriptsRoot` 仍命中快路径）。
-   - **全量 `npm test`（最终代码状态下）**：`678 tests / 675 pass / 1 fail / 2 skipped / 51950.8135 ms`（2 条 skipped 为非 Windows 专用跳过；唯一失败为 `tests/desktopUia.test.ts:18` 第 `<12>` 步 `toggle flips the checkbox` 在当前 CC-Haha 隔离桌面 `WinSta0\exebox-*` 下返回「对象的当前状态使该操作无效」，该文件与 `win32.ps1` UIA toggle 逻辑均未改动，在 2026-12-17 主桌面控制台会话实跑日志 `w2-npm-test-full-2026-12-17.log` 中为通过）。
+   - **全量 `npm test`（最终代码状态下）**：`678 tests / 675 pass / 1 fail / 2 skipped / 51950.8135 ms`（2 条 skipped 为非 Windows 专用跳过；唯一失败为 `tests/desktopUia.test.ts:18` 第 `<12>` 步 `toggle flips the checkbox` 在当前 CC-Haha 隔离桌面 `WinSta0\exebox-*` 下返回「对象的当前状态使该操作无效」，该文件与 `win32.ps1` UIA toggle 逻辑均未改动，在 2026-12-17 主桌面控制台会话实跑日志 （日志证据 `w2-npm-test-full-2026-12-17.log` 已清理） 中为通过）。
 
 ## 2. 真机 E2E 实测证据
 
