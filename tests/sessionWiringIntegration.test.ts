@@ -30,7 +30,26 @@ function sessionFakes() {
     preview: async () => ({}), status: () => ({}), getSnapshot: () => ({}), onEvent: () => () => {},
   };
   const writes: string[] = [];
-  const link = { write(text: string) { writes.push(text); }, end() {}, onClose() {}, onLine: () => () => {} };
+  const ops: Array<[string, Record<string, unknown>]> = [];
+  const lineHandlers: Array<(line: string) => void> = [];
+  const link = {
+    write(text: string) {
+      writes.push(text);
+      const request = JSON.parse(text) as { id?: number; op?: string; args?: Record<string, unknown> };
+      if (typeof request.op === 'string') ops.push([request.op, request.args ?? {}]);
+      if (typeof request.id === 'number') {
+        queueMicrotask(() => {
+          for (const handler of lineHandlers) handler(JSON.stringify({ id: request.id, data: {} }));
+        });
+      }
+    },
+    end() {},
+    onClose() {},
+    onLine(handler: (line: string) => void) {
+      lineHandlers.push(handler);
+      return () => { const at = lineHandlers.indexOf(handler); if (at >= 0) lineHandlers.splice(at, 1); };
+    },
+  };
   const delivery = { ok: true, tier: 'self', elevated: false, pid: 1, errorCode: '', message: '', attempts: [], hello: true, pipeName: 'p', helloKey: 'k', stageDir: '', link };
   const tracker = {
     recordSession(id: number) { calls.record.push(id); },
@@ -40,7 +59,7 @@ function sessionFakes() {
       return [];
     },
   };
-  return { calls, host, link, delivery, tracker, writes };
+  return { calls, host, link, delivery, tracker, writes, ops };
 }
 
 function makeComputer(t: TestContext, extra: Record<string, unknown> = {}) {
@@ -110,18 +129,30 @@ test('an app policy with mode session borrows the child session for that app', a
   assert.equal(background.text, '已切换到后台模式：只向目标窗口投递输入，不动用户的鼠标、不抢焦点。');
   assert.equal(computer.desktopMode(), 'background');
   const routed = await computer.call('desktop', { action: 'open', app: '游戏', url: 'https://example.com' });
-  assert.match(routed.text, /session 模式访问网页优先用 page_\* 工具/);
+  assert.equal(routed.text, '已在子会话里打开 https://example.com（用子会话的默认浏览器）。');
   assert.equal(computer.desktopMode(), 'session');
   assert.equal(fakes.calls.connect, 1);
   assert.deepEqual(fakes.calls.record, [4242]);
+  assert.deepEqual(fakes.ops, [['url', { url: 'https://example.com', isolated: true }]]);
   const described = computer.tools().find((tool) => tool.name === 'desktop')!.description;
   assert.ok(described.startsWith('操作用户的电脑（session 模式：独立子会话容器里用真实输入'));
+  assert.match(described, /子会话自己的默认浏览器/);
 });
 
 test('idle timeout cleans the session through sessionTracker', async (t) => {
-  const { computer, fakes } = makeComputer(t, { sessionIdleMs: 25, sessionEnumerate: () => [777], sessionLogoff: () => false });
-  const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
-  assert.equal(started.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  const { computer, fakes, dataDir } = makeComputer(t, { sessionIdleMs: 25, sessionEnumerate: () => [777], sessionLogoff: () => false });
+  const policyFile = join(dataDir, 'app-policies.json');
+  writeFileSync(policyFile, JSON.stringify({ version: 1, apps: [{ match: 'app:游戏', label: '游戏', mode: 'session' }] }));
+  const beforePolicies = process.env.EVOCU_POLICIES_FILE;
+  process.env.EVOCU_POLICIES_FILE = policyFile;
+  forgetPolicies();
+  t.after(() => {
+    if (beforePolicies === undefined) delete process.env.EVOCU_POLICIES_FILE; else process.env.EVOCU_POLICIES_FILE = beforePolicies;
+    forgetPolicies();
+  });
+  await computer.call('desktop_mode', { mode: 'background' });
+  await computer.call('desktop', { action: 'open', app: '游戏', url: 'https://example.com' });
+  assert.equal(computer.desktopMode(), 'session');
   await waitFor(() => fakes.calls.clear.length === 1, 'idle cleanup');
   assert.deepEqual(fakes.calls.clear, [4242]);
   assert.equal(fakes.calls.cleanup.length, 1);
@@ -129,7 +160,58 @@ test('idle timeout cleans the session through sessionTracker', async (t) => {
   assert.deepEqual(fakes.calls.cleanup[0].others, [777]);
   assert.equal(fakes.calls.disconnect, 1);
   assert.equal(fakes.calls.dispose, 1);
+  assert.equal(computer.desktopMode(), 'background');
+});
+
+test('previewSession starts a temporary preview session when none is running and closing the preview stops it', async (t) => {
+  const { computer, fakes } = makeComputer(t);
   assert.equal(computer.desktopMode(), 'off');
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  assert.equal(shown.running, true);
+  assert.equal(computer.desktopMode(), 'session');
+  assert.equal(fakes.calls.connect, 1);
+
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.visible, false);
+  assert.equal(hidden.running, false);
+  await waitFor(() => fakes.calls.clear.length === 1, 'preview-only session cleanup');
+  assert.deepEqual(fakes.calls.clear, [4242]);
+  assert.equal(computer.desktopMode(), 'off');
+  assert.equal(fakes.calls.disconnect, 1);
+  assert.equal(fakes.calls.dispose, 1);
+});
+
+test('closing the preview keeps an explicit session running', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(started.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(fakes.calls.connect, 1);
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  assert.equal(shown.running, true);
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.visible, false);
+  assert.equal(hidden.running, true);
+  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  assert.equal(computer.desktopMode(), 'session');
+  assert.equal(fakes.calls.connect, 1);
+  assert.equal(fakes.calls.clear.length, 0);
+
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
+  await waitFor(() => fakes.calls.clear.length === 1, 'ui stop cleanup');
+  assert.equal(computer.desktopMode(), 'off');
+});
+
+test('an explicitly chosen session mode survives the idle threshold', async (t) => {
+  const { computer, fakes } = makeComputer(t, { sessionIdleMs: 20 });
+  const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(started.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  await new Promise<void>((resolve) => setTimeout(resolve, 90));
+  assert.equal(computer.desktopMode(), 'session');
+  assert.deepEqual(fakes.calls.clear, []);
+  assert.equal(fakes.calls.disconnect, 0);
 });
 
 test('computer.stop runs the exit cleanup through sessionTracker', async (t) => {
@@ -169,7 +251,7 @@ test('session from foreground drops the foreground screen and the desktop tool r
   const described = computer.tools().find((tool) => tool.name === 'desktop')!.description;
   assert.ok(described.startsWith('操作用户的电脑（session 模式：独立子会话容器里用真实输入'));
   const opened = await computer.call('desktop', { action: 'open', url: 'https://example.com' });
-  assert.match(opened.text, /session 模式访问网页优先用 page_\* 工具/);
+  assert.equal(opened.text, '已在子会话里打开 https://example.com（用子会话的默认浏览器）。');
 });
 
 type Reply = { status: number; json?: any };

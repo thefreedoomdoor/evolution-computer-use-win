@@ -11,6 +11,7 @@ import type { DesktopMode } from './desktop/mode.ts';
 import { STOPPED } from './desktop/turns.ts';
 import { INSTRUCTIONS } from './instructions.ts';
 import { serveMcp } from './mcp/server.ts';
+import { SESSION_PREVIEW_CONTROL_FILE, startSessionControlServer } from './desktop/sessionControl.ts';
 import { startThoughtOverlay } from './desktop/overlay.ts';
 import { auditRecordsToJsonl, decodeTrace } from './trace/codec.ts';
 import type { AuditRecord } from './trace/codec.ts';
@@ -288,6 +289,18 @@ async function serve(options: Options): Promise<void> {
       else if (mode === 'session') log('session 模式已打开');
     });
   }
+  // 设置页预览控制桥常驻在 CLI 进程里：没有活动子会话时点「打开预览」，由它按需拉起临时预览会话。
+  let previewControl: Awaited<ReturnType<typeof startSessionControlServer>> | undefined;
+  try {
+    previewControl = await startSessionControlServer({
+      dataDir: options.data,
+      fileName: SESSION_PREVIEW_CONTROL_FILE,
+      control: {
+        preview: (visible, fps) => computer.previewSession(visible, fps),
+        stop: () => computer.stopSessionFromUi(),
+      },
+    });
+  } catch (error) { log(`子会话预览控制桥没起来：${errorText(error)}`); }
   // 每次 DSH 启动都做一次增量扫描；第一次（还没有 init 报告）顺带完整扫描和自测。
   // EVOLUTION_CU_NO_AUTO_INIT=1 可以关掉，排查问题时有用。
   if (process.env.EVOLUTION_CU_NO_AUTO_INIT !== '1') {
@@ -319,7 +332,17 @@ async function serve(options: Options): Promise<void> {
     ? startThoughtOverlay({ activityFile: join(options.data, 'activity.json'), log })
     : undefined;
 
-  const end = () => { clearInterval(modeTimer); overlay?.stop(); computer.stop(); process.exit(0); };
+  let ending = false;
+  const end = () => {
+    if (ending) return;
+    ending = true;
+    clearInterval(modeTimer); overlay?.stop(); computer.stop();
+    const finish = () => process.exit(0);
+    if (!previewControl) { finish(); return; }
+    const fallback = setTimeout(finish, 500);
+    fallback.unref?.();
+    void previewControl.close().then(finish, finish);
+  };
   process.once('SIGINT', end); process.once('SIGTERM', end);
   await server.closed;
   end();

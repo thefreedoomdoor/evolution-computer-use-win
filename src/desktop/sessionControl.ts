@@ -8,6 +8,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { join } from 'node:path';
 
 export const SESSION_CONTROL_FILE = 'session-control.json';
+export const SESSION_PREVIEW_CONTROL_FILE = 'session-preview-control.json';
 export const SESSION_CONTROL_VERSION = 1;
 const MAX_BODY = 64 * 1024;
 
@@ -73,9 +74,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** 在 dataDir 里写描述符并用一个只绑 127.0.0.1 的 HTTP 服务对外提供 preview/stop。 */
-export async function startSessionControlServer(options: { dataDir: string; control: SessionControlOperations }): Promise<SessionControlServer> {
+export async function startSessionControlServer(options: { dataDir: string; control: SessionControlOperations; fileName?: string }): Promise<SessionControlServer> {
   const token = randomBytes(32).toString('hex');
-  const descriptorPath = join(options.dataDir, SESSION_CONTROL_FILE);
+  const descriptorPath = join(options.dataDir, options.fileName ?? SESSION_CONTROL_FILE);
   const server = createServer((req, res) => { void handle(req, res); });
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method || 'GET').toUpperCase();
@@ -157,7 +158,7 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
-function requestControl(descriptor: SessionControlDescriptor, path: '/session/preview' | '/session/stop', body: Record<string, unknown>): Promise<unknown> {
+function requestControl(descriptor: SessionControlDescriptor, path: '/session/preview' | '/session/stop', body: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     const req = httpRequest({ host: '127.0.0.1', port: descriptor.port, path, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': payload.length, authorization: 'Bearer ' + descriptor.token } }, res => {
@@ -171,15 +172,15 @@ function requestControl(descriptor: SessionControlDescriptor, path: '/session/pr
         resolve(parsed.value);
       });
     });
-    req.setTimeout(5000, () => req.destroy(new Error('子会话控制通道超时。')));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('子会话控制通道超时。')));
     req.on('error', reject);
     req.end(payload);
   });
 }
 
 /** 读 dataDir 里的描述符；没有、pid 已死或格式坏都算没有活动子会话（返回 undefined）。 */
-export async function resolveSessionControl(options: { dataDir: string }): Promise<SessionControl | undefined> {
-  const descriptorPath = join(options.dataDir, SESSION_CONTROL_FILE);
+export async function resolveSessionControl(options: { dataDir: string; fileName?: string; timeoutMs?: number }): Promise<SessionControl | undefined> {
+  const descriptorPath = join(options.dataDir, options.fileName ?? SESSION_CONTROL_FILE);
   if (!existsSync(descriptorPath)) return undefined;
   let descriptor: SessionControlDescriptor;
   try {
@@ -189,7 +190,12 @@ export async function resolveSessionControl(options: { dataDir: string }): Promi
     descriptor = parsed as SessionControlDescriptor;
   } catch { return undefined; }
   return {
-    preview: (visible, fps) => requestControl(descriptor, '/session/preview', fps === undefined ? { visible } : { visible, fps }),
-    stop: () => requestControl(descriptor, '/session/stop', { confirm: true }),
+    preview: (visible, fps) => requestControl(descriptor, '/session/preview', fps === undefined ? { visible } : { visible, fps }, options.timeoutMs),
+    stop: () => requestControl(descriptor, '/session/stop', { confirm: true }, options.timeoutMs),
   };
+}
+
+/** CLI 常驻的预览控制桥：没有活动子会话时也能接设置页的预览开关；拉起临时子会话可能超过 5 秒，默认等 180 秒。 */
+export async function resolvePreviewSessionControl(options: { dataDir: string; timeoutMs?: number }): Promise<SessionControl | undefined> {
+  return resolveSessionControl({ dataDir: options.dataDir, fileName: SESSION_PREVIEW_CONTROL_FILE, timeoutMs: options.timeoutMs ?? 180_000 });
 }

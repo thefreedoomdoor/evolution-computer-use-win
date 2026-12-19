@@ -67,7 +67,9 @@ function runPowerShellFile(scriptPath: string, extraEnv?: Record<string, string>
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.WCU_DISABLE_PRECOMPILED;
   if (extraEnv !== undefined) Object.assign(env, extraEnv);
-  const result = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', scriptPath], { timeout: timeoutMs, encoding: 'utf8', env });
+  // .NET Framework exception text follows CurrentUICulture; pin it so the exact assertions do not vary with the OS display language.
+  const command = "[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo('en-US'); & " + psQuote(scriptPath);
+  const result = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-Command', command], { timeout: timeoutMs, encoding: 'utf8', env });
   if (result.error) throw result.error;
   return { status: result.status, stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
 }

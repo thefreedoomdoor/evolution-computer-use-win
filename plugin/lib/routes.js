@@ -663,7 +663,9 @@ export function createSettingsApi(options) {
     try {
       const mod = await sessionEnvModule();
       const report = await mod.probeSessionEnv();
-      writeJson(res, 200, { ok: true, value: report });
+      // running 只认活动子会话自己的控制桥；常驻预览控制桥不算「运行中的子会话」。
+      const active = await sessionControlOf(false);
+      writeJson(res, 200, { ok: true, value: report, running: Boolean(active) });
     } catch (error) {
       writeJson(res, 500, { ok: false, message: '子会话环境检查失败：' + messageOf(error) });
     }
@@ -717,15 +719,21 @@ export function createSettingsApi(options) {
 
   /** 子会话预览/停止：活动子会话归 computer.ts 的 sessionHost 所有。options.sessionControl 是测试注入；
    * 生产里在同一个 dataDir 的 session-control.json 描述符找到 CLI 进程起的本机控制桥。 */
-  async function sessionControlOf() {
+  async function sessionControlOf(includePreviewFallback = true) {
     if (opts.sessionControl) return opts.sessionControl;
     if (typeof opts.sessionControlResolver === 'function') {
       try { return await opts.sessionControlResolver({ dataDir }); } catch { return undefined; }
     }
     try {
       const mod = await import('../../lib/desktop/sessionControl.js');
-      if (typeof mod.resolveSessionControl !== 'function') return undefined;
-      return await mod.resolveSessionControl({ dataDir });
+      if (typeof mod.resolveSessionControl === 'function') {
+        const active = await mod.resolveSessionControl({ dataDir });
+        if (active) return active;
+      }
+      if (includePreviewFallback && typeof mod.resolvePreviewSessionControl === 'function') {
+        return await mod.resolvePreviewSessionControl({ dataDir });
+      }
+      return undefined;
     } catch {
       return undefined;
     }

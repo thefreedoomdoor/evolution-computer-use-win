@@ -227,7 +227,7 @@ function normalizeUserName(value: unknown): string {
 
 /**
  * 从 WTS 快照里挑出当前用户、非 console、非当前进程的其它会话。
- * 站名缺失/Console/Services、状态 Listen/Idle 或越界、他人会话、console 会话、当前会话、非法或重复 id 一律剔除。
+ * 站名 Console/Services（真实子会话的站名可能为空，按用户与状态判定）、状态 Listen/Idle 或越界、他人会话、console 会话、当前会话、非法或重复 id 一律剔除。
  */
 export function selectWindowsOtherSessions(
   snapshot: WindowsWtsSnapshot | null | undefined,
@@ -246,7 +246,7 @@ export function selectWindowsOtherSessions(
     if (sessionId === consoleId || sessionId === currentId) continue;
     if (seen.has(sessionId)) continue;
     const station = typeof raw.winStationName === 'string' ? raw.winStationName.trim().toLowerCase() : '';
-    if (!station || station === 'console' || station === 'services') continue;
+    if (station === 'console' || station === 'services') continue;
     const state = raw.state;
     if (typeof state !== 'number' || !Number.isInteger(state) || state < 0 || state > 9 || state === 5 || state === 6) continue;
     if (normalizeUserName(raw.userName) !== user) continue;
@@ -278,7 +278,7 @@ export function buildWindowsSessionEnumerateScript(): string {
     '  public static extern bool WTSQuerySessionInformationW(IntPtr hServer, int sessionId, int infoClass, out IntPtr ppBuffer, out int pBytes);',
     '  [DllImport("wtsapi32.dll")]',
     '  public static extern void WTSFreeMemory(IntPtr pMemory);',
-    '  [DllImport("wtsapi32.dll")]',
+    '  [DllImport("kernel32.dll")]',
     '  public static extern int WTSGetActiveConsoleSessionId();',
     '  [DllImport("kernel32.dll")]',
     '  public static extern uint GetCurrentProcessId();',
@@ -366,7 +366,7 @@ export function buildWindowsSessionLogoffScript(sessionId: number, userName: str
     '  public static extern bool WTSLogoffSession(IntPtr hServer, int SessionId, bool bWait);',
     '  [DllImport("wtsapi32.dll")]',
     '  public static extern void WTSFreeMemory(IntPtr pMemory);',
-    '  [DllImport("wtsapi32.dll")]',
+    '  [DllImport("kernel32.dll")]',
     '  public static extern int WTSGetActiveConsoleSessionId();',
     '  [DllImport("kernel32.dll")]',
     '  public static extern uint GetCurrentProcessId();',
@@ -417,7 +417,6 @@ export function buildWindowsSessionLogoffScript(sessionId: number, userName: str
     '        found = true;',
     '        string station = item.pWinStationName == IntPtr.Zero ? "" : (Marshal.PtrToStringUni(item.pWinStationName) ?? "");',
     '        string stationLower = station.Trim().ToLowerInvariant();',
-    '        if (stationLower.Length == 0) { reason = "no-station"; break; }',
     '        if (stationLower == "console") { reason = "console-station"; break; }',
     '        if (stationLower == "services") { reason = "services-station"; break; }',
     '        if (item.State < 0 || item.State > 9 || item.State == 5 || item.State == 6) { reason = "state"; break; }',

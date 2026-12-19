@@ -1,0 +1,275 @@
+{
+  "dialog": {
+    "text": "当前没有运行中的子会话，是否要打开新预览会话？\n是\n否",
+    "buttons": [
+      "是",
+      "否"
+    ]
+  },
+  "openElapsed": 18040,
+  "state": {
+    "close": true,
+    "open": false,
+    "notice": "已打开子会话预览（60 fps）。",
+    "error": "会自愈的修补\t重放失败时退回最近两个保存过的版本；结果会做检查，失效的选择器会当场报错，而不是显示「已完成」。"
+  },
+  "statusAfterOpen": {
+    "ok": true,
+    "value": {
+      "ok": true,
+      "checkedAt": "2026-12-18T14:28:39.736Z",
+      "diagnosis": {
+        "status": "ready",
+        "ready": true,
+        "findings": [
+          {
+            "code": "os.x64",
+            "level": "ok",
+            "message": "64 位 Windows 操作系统。"
+          },
+          {
+            "code": "os.version",
+            "level": "ok",
+            "message": "Windows 系统版本支持子会话（Windows 11 Pro）。"
+          },
+          {
+            "code": "wtsapi.exports",
+            "level": "ok",
+            "message": "wtsapi32.dll 子会话 API 导出齐全。"
+          },
+          {
+            "code": "childSessions.enabled",
+            "level": "ok",
+            "message": "Windows 子会话功能已启用（WTSEnableChildSessions 为开启）。"
+          },
+          {
+            "code": "termService.status",
+            "level": "ok",
+            "message": "TermService 服务运行中。"
+          },
+          {
+            "code": "schedule.status",
+            "level": "ok",
+            "message": "Schedule 服务运行中。"
+          },
+          {
+            "code": "termService.serviceDll",
+            "level": "ok",
+            "message": "TermService 的 ServiceDll 指向系统原生的 termsrv.dll。"
+          },
+          {
+            "code": "blankPassword.policy",
+            "level": "warn",
+            "message": "LimitBlankPasswordUse=1：空密码账户不能用于网络登录。若当前账户使用空密码，请先设置密码。"
+          },
+          {
+            "code": "childSession.active",
+            "level": "ok",
+            "message": "当前已有活动的子会话。"
+          }
+        ],
+        "guidance": [
+          "子会话环境就绪，可以继续。"
+        ],
+        "summary": "子会话环境就绪。"
+      },
+      "snapshot": {
+        "is64Bit": true,
+        "currentBuild": 26200,
+        "displayName": "Windows 11 Pro",
+        "productName": "Windows 10 Pro",
+        "editionId": "Professional",
+        "productType": 48,
+        "isSystemVersionSupported": true,
+        "isSupported": true,
+        "isHomeEdition": false,
+        "allowRemoteConnections": 1,
+        "wtsapiAvailable": true,
+        "missingWtsapiExports": [],
+        "childSessionsEnabled": true,
+        "childSessionId": 2,
+        "termServiceExists": true,
+        "termServiceStatus": "Running",
+        "termServiceStartType": "Manual",
+        "scheduleStatus": "Running",
+        "scheduleStartType": "Automatic",
+        "serviceDll": "C:\\WINDOWS\\System32\\termsrv.dll",
+        "serviceDllIsNative": true,
+        "rdpWrapperDetected": false,
+        "fDenyTSConnections": 0,
+        "fDenyTSConnectionsPolicy": 0,
+        "fDenyTSConnectionsEffective": 0,
+        "rdpPort": 3389,
+        "portListening": true,
+        "localhostLoopback": true,
+        "rdpHardwareGpu": true,
+        "avcHardwareEncodePreferred": 1,
+        "imageQuality": 2,
+        "dwmFrameInterval": 15,
+        "sessionFrameRate": 60,
+        "devicePasswordLessBuildVersion": 0,
+        "limitBlankPasswordUse": 1,
+        "limitBlankPasswordUseEffective": true,
+        "blankPasswordAccount": null,
+        "blankPasswordBlocked": false,
+        "activeChildSession": true,
+        "rebootPending": false,
+        "isAdministrator": false,
+        "mstscaxAvailable": true
+      }
+    },
+    "running": false
+  },
+  "closeElapsed": 265,
+  "closeResult": {
+    "close": false,
+    "open": true,
+    "notice": "已关闭子会话预览。"
+  },
+  "statusAfterClose": {
+    "ok": true,
+    "value": {
+      "ok": true,
+      "checkedAt": "2026-12-18T14:28:44.193Z",
+      "diagnosis": {
+        "status": "ready",
+        "ready": true,
+        "findings": [
+          {
+            "code": "os.x64",
+            "level": "ok",
+            "message": "64 位 Windows 操作系统。"
+          },
+          {
+            "code": "os.version",
+            "level": "ok",
+            "message": "Windows 系统版本支持子会话（Windows 11 Pro）。"
+          },
+          {
+            "code": "wtsapi.exports",
+            "level": "ok",
+            "message": "wtsapi32.dll 子会话 API 导出齐全。"
+          },
+          {
+            "code": "childSessions.enabled",
+            "level": "ok",
+            "message": "Windows 子会话功能已启用（WTSEnableChildSessions 为开启）。"
+          },
+          {
+            "code": "termService.status",
+            "level": "ok",
+            "message": "TermService 服务运行中。"
+          },
+          {
+            "code": "schedule.status",
+            "level": "ok",
+            "message": "Schedule 服务运行中。"
+          },
+          {
+            "code": "termService.serviceDll",
+            "level": "ok",
+            "message": "TermService 的 ServiceDll 指向系统原生的 termsrv.dll。"
+          },
+          {
+            "code": "blankPassword.policy",
+            "level": "warn",
+            "message": "LimitBlankPasswordUse=1：空密码账户不能用于网络登录。若当前账户使用空密码，请先设置密码。"
+          },
+          {
+            "code": "childSession.active",
+            "level": "ok",
+            "message": "当前已有活动的子会话。"
+          }
+        ],
+        "guidance": [
+          "子会话环境就绪，可以继续。"
+        ],
+        "summary": "子会话环境就绪。"
+      },
+      "snapshot": {
+        "is64Bit": true,
+        "currentBuild": 26200,
+        "displayName": "Windows 11 Pro",
+        "productName": "Windows 10 Pro",
+        "editionId": "Professional",
+        "productType": 48,
+        "isSystemVersionSupported": true,
+        "isSupported": true,
+        "isHomeEdition": false,
+        "allowRemoteConnections": 1,
+        "wtsapiAvailable": true,
+        "missingWtsapiExports": [],
+        "childSessionsEnabled": true,
+        "childSessionId": 2,
+        "termServiceExists": true,
+        "termServiceStatus": "Running",
+        "termServiceStartType": "Manual",
+        "scheduleStatus": "Running",
+        "scheduleStartType": "Automatic",
+        "serviceDll": "C:\\WINDOWS\\System32\\termsrv.dll",
+        "serviceDllIsNative": true,
+        "rdpWrapperDetected": false,
+        "fDenyTSConnections": 0,
+        "fDenyTSConnectionsPolicy": 0,
+        "fDenyTSConnectionsEffective": 0,
+        "rdpPort": 3389,
+        "portListening": true,
+        "localhostLoopback": true,
+        "rdpHardwareGpu": true,
+        "avcHardwareEncodePreferred": 1,
+        "imageQuality": 2,
+        "dwmFrameInterval": 15,
+        "sessionFrameRate": 60,
+        "devicePasswordLessBuildVersion": 0,
+        "limitBlankPasswordUse": 1,
+        "limitBlankPasswordUseEffective": true,
+        "blankPasswordAccount": null,
+        "blankPasswordBlocked": false,
+        "activeChildSession": true,
+        "rebootPending": false,
+        "isAdministrator": false,
+        "mstscaxAvailable": true
+      }
+    },
+    "running": false
+  },
+  "openReqs": [
+    {
+      "method": "GET",
+      "url": "dsh-evolution-desktop-mode/session/status"
+    },
+    {
+      "method": "POST",
+      "url": "dsh-evolution-desktop-mode/session/preview",
+      "postData": "{\"visible\":true,\"fps\":60}"
+    },
+    {
+      "method": "GET",
+      "url": "dsh-evolution-desktop-mode/session/status"
+    }
+  ],
+  "finalReqs": [
+    {
+      "method": "GET",
+      "url": "dsh-evolution-desktop-mode/session/status"
+    },
+    {
+      "method": "POST",
+      "url": "dsh-evolution-desktop-mode/session/preview",
+      "postData": "{\"visible\":true,\"fps\":60}"
+    },
+    {
+      "method": "GET",
+      "url": "dsh-evolution-desktop-mode/session/status"
+    },
+    {
+      "method": "POST",
+      "url": "dsh-evolution-desktop-mode/session/preview",
+      "postData": "{\"visible\":false,\"fps\":60}"
+    },
+    {
+      "method": "GET",
+      "url": "dsh-evolution-desktop-mode/session/status"
+    }
+  ]
+}

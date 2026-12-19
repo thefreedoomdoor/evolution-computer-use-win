@@ -211,6 +211,10 @@ export function createComputerUse(options: ComputerUseOptions) {
     preview: SessionPreviewController;
     unbindHostEvent?: () => void;
     sessionId: number;
+    /** 用户明确选择的 session 模式：一直保持到用户切换/一键停下，空闲不回收；按应用策略借来的才算空闲可回收。 */
+    explicit: boolean;
+    /** 只为设置页预览临时拉起的子会话：关闭预览时一并停止，不动常驻会话。 */
+    previewOnly: boolean;
     idleTimer?: ReturnType<typeof setTimeout>;
   };
   let sessionUse: SessionUse | undefined;
@@ -240,9 +244,16 @@ export function createComputerUse(options: ComputerUseOptions) {
   function touchSession(): void {
     if (!sessionUse) return;
     clearSessionIdle();
+    if (sessionUse.explicit) return;
     const delay = options.sessionIdleMs ?? 5 * 60 * 1000;
     if (delay <= 0) return;
-    sessionUse.idleTimer = setTimeout(() => { void stopSession('idle').catch(() => {}); }, delay);
+    sessionUse.idleTimer = setTimeout(() => {
+      const current = sessionUse;
+      if (!current) return;
+      // 用户正在看子会话预览时不等于空闲：续期，别把正在预览的宿主静默关掉。
+      if (current.preview.getState().enabled) { touchSession(); return; }
+      void stopSession('idle').catch(() => {});
+    }, delay);
     const timer = sessionUse.idleTimer as { unref?: () => void };
     timer.unref?.();
   }
@@ -256,7 +267,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     try { host.dispose(); } catch { /* ignore */ }
   }
   /** 退出、空闲、halt 或换模式：关控制桥、拆预览与事件、停 helper、断开并释放宿主，再清记录、注销本次子会话与孤儿记录。 */
-  async function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui'): Promise<void> {
+  async function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
     sessionEpoch += 1;
     const current = sessionUse;
     if (!current) return;
@@ -281,17 +292,80 @@ export function createComputerUse(options: ComputerUseOptions) {
       const cleaned = current.tracker.cleanupOrphanedSessions(enumerate, logoff, current.sessionId);
       if (cleaned.length) options.log?.(`已清理孤儿子会话（${reason}）：${cleaned.join('、')}`);
     } catch { /* ignore */ }
+    // 一键停下后把实际模式写回，避免界面/工具还停在 session，再点同一模式又因为文件文本没变而不启动。
+    if (reason === 'ui') { try { rememberDesktopMode(); } catch { /* ignore */ } }
     try { options.onToolsChanged?.(); } catch { /* ignore */ }
   }
+  /** 设置页「一键停下」：先回包再停，避免关控制桥时把正在写的响应掐断。 */
+  async function stopSessionFromUi(): Promise<{ ok: true; status: 'stopped'; message: string }> {
+    setImmediate(() => { void stopSession('ui').catch(() => {}); });
+    return { ok: true, status: 'stopped', message: '已停止子会话。' };
+  }
+  /** 设置页预览开关：没有活动子会话时按需拉起临时预览会话；关闭预览时只停这次临时拉起的会话。 */
+  async function previewSession(visible: boolean, fps?: number): Promise<Record<string, unknown>> {
+    const parsedFps = fps === undefined ? undefined : validateSessionPreviewFps(fps);
+    if (visible && parsedFps !== 0 && !sessionUse) {
+      const why = await startSession(false, true);
+      if (why) throw new Error(why);
+    }
+    const current = sessionUse;
+    if (!current) return { visible: false, running: false };
+    const reply = (hostResult: unknown, shown: boolean) => ({
+      ...(hostResult && typeof hostResult === 'object' ? (hostResult as Record<string, unknown>) : {}),
+      visible: shown,
+      preview: current.preview.getState(),
+      stats: current.preview.getStats(),
+      running: sessionUse === current && !(current.previewOnly && !shown),
+    });
+    const stopPreviewOnly = (): void => {
+      if (!current.previewOnly) return;
+      setImmediate(() => { if (sessionUse === current) void stopSession('preview').catch(() => {}); });
+    };
+    if (!visible || parsedFps === 0) {
+      if (parsedFps === 0) current.preview.setFps(0);
+      else current.preview.disable();
+      const hostResult = await current.host.preview(false);
+      touchSession();
+      const result = reply(hostResult, false);
+      stopPreviewOnly();
+      return result;
+    }
+    const currentFps = current.preview.getState().fps;
+    const targetFps = (parsedFps ?? (currentFps === 0 ? FRAME_BUFFER_DEFAULT_FPS : currentFps)) as FrameBufferFps;
+    const hostResult = await current.host.preview(true);
+    const effectiveVisible = !(hostResult && typeof hostResult === 'object' && (hostResult as { visible?: unknown }).visible === false);
+    if (!effectiveVisible) {
+      current.preview.disable();
+      const result = reply(hostResult, false);
+      stopPreviewOnly();
+      return result;
+    }
+    try {
+      if (current.preview.getState().enabled) current.preview.setFps(targetFps);
+      else current.preview.enable(targetFps);
+      await current.preview.whenReady?.();
+    } catch (error) {
+      try { current.preview.disable(); } catch { /* ignore */ }
+      try { await current.host.preview(false); } catch { /* ignore */ }
+      stopPreviewOnly();
+      throw error;
+    }
+    touchSession();
+    return reply(hostResult, current.preview.getState().enabled);
+  }
   /** 打开子会话的入口：并发调用共用同一个 in-flight Promise，只 connect 一次；结果永不 reject。 */
-  function startSession(explicit = false): Promise<string | undefined> {
+  function startSession(explicit = false, previewOnly = false): Promise<string | undefined> {
     if (!windows()) return Promise.resolve('子会话模式只在 Windows 上可用。');
-    if (sessionUse) return Promise.resolve(undefined);
+    if (sessionUse) {
+      // 借来的子会话被用户明确选成 session 模式后转为常驻并取消空闲回收。
+      if (explicit) { sessionUse.explicit = true; clearSessionIdle(); }
+      return Promise.resolve(undefined);
+    }
     if (sessionStarting) return sessionStarting;
-    if (!explicit && sessionStartFailure && Date.now() - sessionStartFailure.at < SESSION_START_RETRY_COOLDOWN_MS) {
+    if (!explicit && !previewOnly && sessionStartFailure && Date.now() - sessionStartFailure.at < SESSION_START_RETRY_COOLDOWN_MS) {
       return Promise.resolve(sessionStartFailure.why);
     }
-    const run = doStartSession().catch((error: unknown) => errorText(error));
+    const run = doStartSession(explicit, previewOnly).catch((error: unknown) => errorText(error));
     const tracked: Promise<string | undefined> = run
       .then((why) => { sessionStartFailure = why ? { at: Date.now(), why } : undefined; return why; })
       .finally(() => { if (sessionStarting === tracked) sessionStarting = undefined; });
@@ -299,7 +373,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     return tracked;
   }
   /** 打开子会话：host.connect 拿 childSessionId → 投递 helper 并握手 → createSessionDesktop。 */
-  async function doStartSession(): Promise<string | undefined> {
+  async function doStartSession(explicit = false, previewOnly = false): Promise<string | undefined> {
     if (!windows()) return '子会话模式只在 Windows 上可用。';
     if (sessionUse) return undefined;
     const epoch = sessionEpoch;
@@ -360,7 +434,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       }
       if (aborted()) { await releaseLocal(); return ABORTED_MESSAGE; }
       tracker.recordSession(connection.childSessionId);
-      const entry: SessionUse = { host: activeHost, helper: linkedHelper, desktop, tracker, preview: activePreview, unbindHostEvent, sessionId: connection.childSessionId };
+      const entry: SessionUse = { host: activeHost, helper: linkedHelper, desktop, tracker, preview: activePreview, unbindHostEvent, sessionId: connection.childSessionId, explicit, previewOnly };
       sessionUse = entry;
       touchSession();
       let controlServer: SessionControlServer | undefined;
@@ -368,41 +442,8 @@ export function createComputerUse(options: ComputerUseOptions) {
         controlServer = await startSessionControlServer({
           dataDir: options.dataDir,
           control: {
-            preview: async (visible: boolean, fps?: number) => {
-              const current = sessionUse;
-              if (!current) return undefined;
-              const parsedFps = fps === undefined ? undefined : validateSessionPreviewFps(fps);
-              const reply = (hostResult: unknown, shown: boolean) => ({
-                ...(hostResult && typeof hostResult === 'object' ? (hostResult as Record<string, unknown>) : {}),
-                visible: shown,
-                preview: current.preview.getState(),
-                stats: current.preview.getStats(),
-              });
-              if (!visible || parsedFps === 0) {
-                if (parsedFps === 0) current.preview.setFps(0);
-                else current.preview.disable();
-                return reply(await current.host.preview(false), false);
-              }
-              const currentFps = current.preview.getState().fps;
-              const targetFps = (parsedFps ?? (currentFps === 0 ? FRAME_BUFFER_DEFAULT_FPS : currentFps)) as FrameBufferFps;
-              const hostResult = await current.host.preview(true);
-              const effectiveVisible = !(hostResult && typeof hostResult === 'object' && (hostResult as { visible?: unknown }).visible === false);
-              if (!effectiveVisible) {
-                current.preview.disable();
-                return reply(hostResult, false);
-              }
-              try {
-                if (current.preview.getState().enabled) current.preview.setFps(targetFps);
-                else current.preview.enable(targetFps);
-                await current.preview.whenReady?.();
-              } catch (error) {
-                try { current.preview.disable(); } catch { /* ignore */ }
-                try { await current.host.preview(false); } catch { /* ignore */ }
-                throw error;
-              }
-              return reply(hostResult, current.preview.getState().enabled);
-            },
-            stop: async () => { setImmediate(() => { void stopSession('ui').catch(() => {}); }); return { ok: true, status: 'stopped', message: '已停止子会话。' }; },
+            preview: (visible: boolean, fps?: number) => previewSession(visible, fps),
+            stop: () => stopSessionFromUi(),
           },
         });
       } catch (error) { options.log?.(`子会话控制桥没起来：${errorText(error)}`); }
@@ -736,6 +777,10 @@ export function createComputerUse(options: ComputerUseOptions) {
     setDesktop,
     setForeground,
     setDesktopMode,
+    /** 设置页预览开关：无活动子会话时按需拉起临时预览会话，关闭预览时停掉它。 */
+    previewSession,
+    /** 设置页「一键停下」：异步停止当前子会话并立即回包。 */
+    stopSessionFromUi,
     /** Stops the agent as the banner's stop button does: every action on the computer is refused until `release`. */
     halt,
     /** The user lets the agent use the computer again after a stop. */

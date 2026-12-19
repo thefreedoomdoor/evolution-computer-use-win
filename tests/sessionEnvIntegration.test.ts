@@ -135,7 +135,7 @@ test('GET /session/status：同源 200，返回只读诊断字段，不触发 re
   assert.ok(api.routes.some((r: any) => r.path === '/session/repair'));
   const reply = await call(route(api, '/session/status'), { method: 'GET' });
   assert.equal(reply.status, 200);
-  assert.deepEqual(reply.json, { ok: true, value: report });
+  assert.deepEqual(reply.json, { ok: true, value: report, running: false });
   assert.equal(reply.json.value.diagnosis.status, 'needs-repair');
   assert.equal(reply.json.value.diagnosis.ready, false);
   assert.deepEqual(reply.json.value.diagnosis.findings, report.diagnosis.findings);

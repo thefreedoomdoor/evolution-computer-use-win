@@ -12,6 +12,13 @@ const API = '/api/dsh-evolution-desktop-mode';
 const STATUS_PAYLOAD = {
   ok: true,
   value: { diagnosis: { status: 'ready', summary: '子会话就绪', findings: [], guidance: [] } },
+  running: true,
+};
+
+const STATUS_IDLE_PAYLOAD = {
+  ok: true,
+  value: { diagnosis: { status: 'ready', summary: '子会话就绪', findings: [], guidance: [] } },
+  running: false,
 };
 
 type Json = any;
@@ -282,6 +289,7 @@ function createClientHarness() {
   const SessionPanel = element.type as Component;
   return {
     runtime,
+    exports,
     calls,
     setResponder(next: Responder) { respond = next; },
     mount(): Json { return runtime.createRoot(SessionPanel, {}); },
@@ -337,6 +345,43 @@ test('帧率为 0 时点「打开预览」只提示、不发 /session/preview �
   assert.deepEqual(textsByRole(harness, root, 'alert'), []);
   assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
   assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '关闭预览').length, 0);
+});
+
+test('预览帧率与共享下拉的选项都显式带主题背景和文字色，不再白底白字', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  const previewOptions = findAll(harness.view(root), (el) => el.type === 'option');
+  assert.deepEqual(previewOptions.map((option) => option.props.value), ['0', '30', '60', '120']);
+  for (const option of previewOptions) {
+    assert.equal(option.props.style.backgroundColor, 'var(--dsw-alias-bg-layer-2, #2c2c2e)');
+    assert.equal(option.props.style.color, 'var(--dsw-alias-label-primary, #f9fafb)');
+  }
+
+  const SelectField = harness.exports.SelectField as Component;
+  assert.equal(typeof SelectField, 'function', 'client.js 应导出共享 SelectField 供测试');
+  const sharedTree = harness.runtime.expand(harness.runtime.renderOnce(SelectField, {
+    label: '电脑操作模式',
+    value: 'background',
+    options: [
+      { value: 'off', label: '关闭' },
+      { value: 'background', label: '后台' },
+      { value: 'session', label: '子会话' },
+      { value: 'foreground', label: '前台' },
+    ],
+  }));
+  const sharedSelect = findAll(sharedTree, (el) => el.type === 'select');
+  assert.equal(sharedSelect.length, 1, '共享 SelectField 应渲染一个下拉框');
+  const sharedOptions = findAll(sharedSelect[0], (el) => el.type === 'option');
+  assert.deepEqual(sharedOptions.map((option) => option.props.value), ['off', 'background', 'session', 'foreground']);
+  for (const option of sharedOptions) {
+    assert.equal(option.props.style.backgroundColor, 'var(--dsw-alias-bg-layer-2, #2c2c2e)');
+    assert.equal(option.props.style.color, 'var(--dsw-alias-label-primary, #f9fafb)');
+  }
 });
 
 test('帧率为 30 时点「打开预览」正常发请求并同步按钮与提示', async () => {
@@ -452,4 +497,59 @@ test('预览请求网络失败时保留错误提示且按钮不变成「关闭�
 
   assert.deepEqual(textsByRole(harness, root, 'alert'), ['切换子会话预览失败：本机接口没有响应']);
   assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('没有运行中的子会话时点「打开预览」先弹确认框，点「否」只关闭消息框、不发请求', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_IDLE_PAYLOAD);
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  const dialogs = findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog');
+  assert.equal(dialogs.length, 1, '应弹出无运行中子会话的确认框');
+  assert.equal(textOf(dialogs[0].props.children[0]), '当前没有运行中的子会话，是否要打开新预览会话？');
+  assert.equal(previewCalls(harness.calls).length, 0, '未确认前不能发 /session/preview 请求');
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  clickButton(harness, root, '否');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 0);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('没有运行中的子会话时确认「是」才请求预览，之后关闭预览会通知服务端关闭预览会话', async () => {
+  const harness = createClientHarness();
+  const bodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_IDLE_PAYLOAD);
+    if (url === API + '/session/preview') {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return jsonResponse({ ok: true, value: { visible: body.visible, running: body.visible } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  clickButton(harness, root, '是');
+  await root.settle();
+
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }]);
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已打开子会话预览（60 fps）。']);
+
+  clickButton(harness, root, '关闭预览');
+  await root.settle();
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }, { visible: false, fps: 60 }]);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已关闭子会话预览。']);
 });

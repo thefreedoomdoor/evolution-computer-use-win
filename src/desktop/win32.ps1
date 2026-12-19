@@ -1937,6 +1937,46 @@ function UseCursor([long]$hwnd) {
   [Desk]::CursorSink = [Action[int,int]]{ param($x, $y) [Sign]::Cursor([Desk]::CursorHwnd, [int]$x, [int]$y) }
 }
 
+function Open-IsolatedSessionUrl([string]$Url) {
+  # Use the user's default browser with a child-session-only profile so Chromium cannot hand the URL off to
+  # the user's existing main-desktop browser through its cross-session singleton pipe.
+  try {
+    $progId = ''
+    try {
+      $progId = [string](Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice' -ErrorAction Stop).ProgId
+    } catch {}
+    $kind = ''
+    if ($progId -match '(?i)edge') { $kind = 'edge' }
+    elseif ($progId -match '(?i)chrome') { $kind = 'chrome' }
+    elseif ($progId -match '(?i)brave') { $kind = 'brave' }
+    elseif ($progId -match '(?i)firefox') { $kind = 'firefox' }
+    if (-not $kind) { return @{} }
+    $pf = [Environment]::GetFolderPath('ProgramFiles')
+    $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    if ($kind -eq 'edge') {
+      $exes = @((Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $pf 'Microsoft\Edge\Application\msedge.exe'))
+    } elseif ($kind -eq 'chrome') {
+      $exes = @((Join-Path $pf 'Google\Chrome\Application\chrome.exe'), (Join-Path $pf86 'Google\Chrome\Application\chrome.exe'))
+    } elseif ($kind -eq 'brave') {
+      $exes = @((Join-Path $pf 'BraveSoftware\Brave-Browser\Application\brave.exe'), (Join-Path $pf86 'BraveSoftware\Brave-Browser\Application\brave.exe'))
+    } else {
+      $exes = @((Join-Path $pf 'Mozilla Firefox\firefox.exe'), (Join-Path $pf86 'Mozilla Firefox\firefox.exe'))
+    }
+    $exe = $exes | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $exe) { return @{} }
+    $profileDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('evolution-computer-use\session-browser\' + $kind)
+    New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+    $quotedProfile = '"' + $profileDir + '"'
+    if ($kind -eq 'firefox') {
+      $start = @{ FilePath = [string]$exe; ArgumentList = @('-profile', $quotedProfile, '-no-remote', $Url) }
+    } else {
+      $start = @{ FilePath = [string]$exe; ArgumentList = @(('--user-data-dir=' + $quotedProfile), '--no-first-run', '--no-default-browser-check', '--new-window', $Url) }
+    }
+    Start-Process @start
+    return @{ isolated = $true }
+  } catch { return @{} }
+}
+
 function Run($op, $a) {
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
@@ -1951,7 +1991,13 @@ function Run($op, $a) {
       Start-Process "shell:AppsFolder\$($a.appId)"; return @{}
     }
     # ShellExecute: the browser fetches the page itself; no synthetic keys into Chromium.
-    'url' { Start-Process -FilePath ([string]$a.url); return @{} }
+    'url' {
+      if ($a.isolated) {
+        $launched = Open-IsolatedSessionUrl ([string]$a.url)
+        if ($launched.isolated) { return $launched }
+      }
+      Start-Process -FilePath ([string]$a.url); return @{}
+    }
     'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
     'click' { UseCursor([long]$a.hwnd); [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
     'scroll' { UseCursor([long]$a.hwnd); [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }

@@ -90,6 +90,12 @@ window.__ModuleLoader__.load({
       color: 'inherit',
       minWidth: 0,
     };
+    // 原生下拉弹层在 Electron 里不一定跟随 color-scheme：选项若只继承浅色文字、
+    // 背景透明，会落成白底白字。显式给出随 DSH 主题变化的背景与文字色。
+    const selectOptionStyle = {
+      backgroundColor: 'var(--dsw-alias-bg-layer-2, #2c2c2e)',
+      color: 'var(--dsw-alias-label-primary, #f9fafb)',
+    };
     const cardStyle = {
       border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
       borderRadius: '8px',
@@ -352,6 +358,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = react.useState('');
       const [notice, setNotice] = react.useState('');
       const [asking, setAsking] = react.useState(false);
+      const [confirmPreview, setConfirmPreview] = react.useState(false);
+      const [running, setRunning] = react.useState(false);
       const [fps, setFps] = react.useState(60);
       const [preview, setPreview] = react.useState(false);
       const alive = react.useRef(true);
@@ -362,7 +370,7 @@ window.__ModuleLoader__.load({
           .then((response) => response.json())
           .then((data) => {
             if (!alive.current) return;
-            if (data && data.ok && data.value) setReport(data.value);
+            if (data && data.ok && data.value) { setReport(data.value); setRunning(data.running === true); }
             else setError((data && data.message) || '读取子会话环境失败');
           })
           .catch(() => { if (alive.current) setError('读取子会话环境失败：本机接口没有响应'); })
@@ -406,10 +414,12 @@ window.__ModuleLoader__.load({
             if (data && data.ok) {
               const shown = data.value && typeof data.value.visible === 'boolean' ? data.value.visible : (visible && targetFps > 0);
               setPreview(shown);
+              if (data.value && typeof data.value.running === 'boolean') setRunning(data.value.running);
+              else if (shown) setRunning(true);
               setNotice(shown ? '已打开子会话预览（' + targetFps + ' fps）。' : '已关闭子会话预览。');
             }
             else {
-              if (data && data.status === 'not-running') setPreview(false);
+              if (data && data.status === 'not-running') { setPreview(false); setRunning(false); }
               setError((data && data.message) || '切换子会话预览失败');
             }
           })
@@ -422,13 +432,21 @@ window.__ModuleLoader__.load({
           .then((response) => response.json())
           .then((data) => {
             if (!alive.current) return;
-            if (data && data.ok) { setPreview(false); setNotice(data.message || '已停止子会话。'); }
+            if (data && data.ok) { setPreview(false); setRunning(false); setNotice(data.message || '已停止子会话。'); }
             else setError((data && data.message) || '停止子会话失败');
           })
           .catch(() => { if (alive.current) setError('停止子会话失败：本机接口没有响应'); });
       };
 
       const diagnosis = report && report.diagnosis ? report.diagnosis : null;
+      // 没有活动子会话时先问一句；确认「是」才让常驻控制桥拉起临时预览会话。
+      const requestPreview = () => {
+        if (preview) { togglePreview(false); return; }
+        if (fps === 0) { togglePreview(true); return; }
+        if (!running) { setConfirmPreview(true); return; }
+        togglePreview(true);
+      };
+      const confirmOpenPreview = () => { setConfirmPreview(false); togglePreview(true); };
       const findings = diagnosis && Array.isArray(diagnosis.findings) ? diagnosis.findings : [];
       return h(
         Card,
@@ -450,8 +468,8 @@ window.__ModuleLoader__.load({
               if (preview) togglePreview(nextFps > 0, nextFps);
             },
           },
-            SESSION_PREVIEW_FPS_OPTIONS.map((value) => h('option', { key: value, value: String(value) }, value === 0 ? '0（不预览）' : String(value) + ' fps'))),
-          h('button', { type: 'button', style: buttonStyle, onClick: () => togglePreview(!preview) }, preview ? '关闭预览' : '打开预览'),
+            SESSION_PREVIEW_FPS_OPTIONS.map((value) => h('option', { key: value, value: String(value), style: selectOptionStyle }, value === 0 ? '0（不预览）' : String(value) + ' fps'))),
+          h('button', { type: 'button', style: buttonStyle, onClick: requestPreview }, preview ? '关闭预览' : '打开预览'),
           h('button', { type: 'button', style: buttonStyle, onClick: stopSession }, '一键停下')
         ),
         diagnosis
@@ -467,6 +485,15 @@ window.__ModuleLoader__.load({
               h('div', { style: rowStyle },
                 h('button', { type: 'button', style: buttonStyle, onClick: repair }, '确认修复'),
                 h('button', { type: 'button', style: buttonStyle, onClick: () => setAsking(false) }, '取消')
+              )
+            )
+          : null,
+        confirmPreview
+          ? h('div', { role: 'alertdialog', style: { ...cardStyle, padding: '8px 10px' } },
+              h('div', null, '当前没有运行中的子会话，是否要打开新预览会话？'),
+              h('div', { style: rowStyle },
+                h('button', { type: 'button', style: buttonStyle, onClick: confirmOpenPreview }, '是'),
+                h('button', { type: 'button', style: buttonStyle, onClick: () => setConfirmPreview(false) }, '否')
               )
             )
           : null,
@@ -1147,7 +1174,7 @@ window.__ModuleLoader__.load({
             },
             style: boxStyle,
           },
-          props.options.map((option) => h('option', { key: option.value, value: option.value }, option.label))
+          props.options.map((option) => h('option', { key: option.value, value: option.value, style: selectOptionStyle }, option.label))
         )
       );
     }
@@ -2588,6 +2615,7 @@ window.__ModuleLoader__.load({
     exports.AppearanceSettings = AppearanceSettings;
     exports.PerAppPanel = PerAppPanel;
     exports.ForegroundSoundPanel = ForegroundSoundPanel;
+    exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;
     return module.exports;

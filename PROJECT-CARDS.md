@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R1,F11,Q1,T2 -->
+<!-- deep-ptc:project-cards v1 next=R22,F11,Q1,T7 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -20,6 +20,52 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=1 updated=2026-12-07T09:11:26.225Z -->
+<!-- card id=tasks kind=tasks rev=6 updated=2026-12-18T13:31:54.114Z -->
 
 - **T1** [dropped] 为 cyble 分支制定详细技术实现方案，并由子代理实现多 Agent 通过真实鼠标操作完成任务，允许真并行或伪并行。 — 用户认定 cyble（多 Agent 虚拟指针）已停止更新、属测试功能：A16 与 G9 余项作废。其间 UIA 目标已完成并验收：A20–A24 全部通过，代码已推 fork/feat/ui-automation（fdb8d55）。 (12/07)
+- **T2** [done] 在本对话引导为 evolution-computer-use 建立项目特点卡片：核实现有卡片与仓库约定，一次问清技术栈、 — 已建立 4 张已批准设置卡（技术栈、代码规范、系统与数据约束、协作与提交推送），共 21 条规则（R1–R21）。 (12/18)
+- **T3** [done] 先对当前 evolution-computer-use 版本完成程序自动化调用测试，再输出一份可直接粘贴到 DSH 会话 (12/18)
+- **T4** [done] 修复 DSH 会话内首次调用 desktop_mode 返回 unknown tool 的懒加载工具表刷新竞态。 (12/18)
+- **T5** [done] 修复设置页「子会话环境与预览」里“预览帧率”下拉展开后选项文字不可见（白底白字）的 UI 缺陷，并统一修复同页共享样式的 (12/18)
+- **T6** [done] 查明并修复子会话预览消失、无法正常预览子会话的问题，并让明确指向子会话的 computer-use 请求实际在子会话中执 (12/18)
+
+
+## 技术栈与实现边界
+<!-- card id=c1 kind=setting category=stack rev=1 updated=2026-12-18T05:20:43.716Z -->
+
+- **R1** 使用 Node.js ≥22.16 的 ESM 与 TypeScript strict（NodeNext 模块解析）；测试框架只用 node:test + node:assert/strict。
+- **R2** 新增功能优先用 Node/TS 实现；只有必须调用系统能力时才使用 PowerShell/C# helper，并说明 Node/TS 为什么做不到。
+- **R3** 逐步减少 PowerShell/C# helper 中的可迁移逻辑；迁移前保持现有工具行为与安全不变量，不破坏已有调用方。
+- **R4** DSH 设置页保持纯 JS、无独立构建链；预编译 DLL 继续通过 sourceHash + SHA-256 双校验加载，改动原生脚本后同步重建 DLL 与校验值。
+
+
+## 代码规范与验证
+<!-- card id=c2 kind=setting category=conventions rev=1 updated=2026-12-18T05:21:27.177Z -->
+
+- **R5** 改逻辑只改 src/ 与对应的脚本源文件，不手改 lib/ 构建产物；构建会删除并重新生成 lib/。
+- **R6** 新增或修改行为必须补齐三件套测试：正向、边界、拒绝路径；测试只用 node:test + node:assert/strict。
+- **R7** 错误文案等对外契约用精确 assert.equal 断言，不放宽为 includes；改动既有文案时同步更新所有引用它的断言。
+- **R8** PowerShell 生产脚本保持纯 ASCII；改动 PowerShell/C# helper 时运行对应的抽取式夹具与护栏测试，不放宽生产断言。
+- **R9** 提交信息使用 Conventional Commits；桌面、系统或真机行为改动在 docs/design/acceptance/ 留下可核验证据，未跑过的检查不写成已通过。
+
+
+## 系统与数据约束
+<!-- card id=c3 kind=setting category=constraints rev=1 updated=2026-12-18T05:22:16.213Z -->
+
+- **R10** 不伪造成功：拿不到窗口、控件、坐标或截图时明确报错，绝不返回伪造坐标、“已输入”或成功结果。
+- **R11** 后台模式不抢焦点：不调用 SetForegroundWindow、SetFocus、AttachThreadInput、SendInput 强制输入生效；需要真实前台输入时必须先征得同意并走前台模式。
+- **R12** 测试不得触碰真实用户环境：使用临时目录与临时 EVOCU_* 环境变量隔离，不投真实桌面输入、不清真实 ~/.evolution-computer-use、不触发真实 UAC、服务安装或系统重启。
+- **R13** 任何修改注册表、服务、计划任务、真实系统配置，或需要 UAC 提权、真实桌面输入的操作，必须先得到用户明确同意并留存证据。
+- **R14** 只向 fork（thefreedoomdoor/evolution-computer-use-win）推送；不推 origin、不 force push、不 npm publish，不把凭据写入仓库。
+- **R15** 构建会删除 lib/；若当前 DSH 正在加载 lib/ 模块，先征得同意再构建，并且不回退或覆盖用户未提交的无关改动。
+
+
+## 协作、提交与推送
+<!-- card id=c4 kind=setting category=workflow rev=1 updated=2026-12-18T05:22:57.867Z -->
+
+- **R16** 小改由主代理自主完成；独立、可并行的模块可派子代理协作，写入范围互斥，主代理负责接口约定、合并、最终 diff 复核与验收。
+- **R17** 大改动开始前先给出简短计划：目标、涉及文件或模块、验证方式和明确不做的事；范围升级时先更新计划。
+- **R18** 禁止并行 build 或 build 与测试同时运行；最终由主代理串行执行 npm run typecheck → npm run build → npm test → git diff --check，并报告实际退出码与计数。
+- **R19** 门禁通过后可本地 commit；push 前必须再次征得用户明确同意，且只推 fork（thefreedoomdoor/evolution-computer-use-win）。
+- **R20** 提交前确认 git status 只包含本次要提交的文件、git diff --check 无输出；不提交临时产物、构建缓存或凭据。
+- **R21** 遇到用户要求暂停、范围冲突或未预期风险时，先说明影响并等待用户确认后再继续执行。

@@ -17,6 +17,8 @@ import { recordVisualDiff } from '../src/audit.ts';
 import {
   SESSION_CONTROL_FILE,
   SESSION_CONTROL_VERSION,
+  SESSION_PREVIEW_CONTROL_FILE,
+  resolvePreviewSessionControl,
   resolveSessionControl,
   startSessionControlServer,
 } from '../src/desktop/sessionControl.ts';
@@ -112,6 +114,42 @@ test('sessionControl: loopback bridge authenticates preview/stop and removes its
   await server.close();
   assert.equal(existsSync(file), false);
   assert.equal(await resolveSessionControl({ dataDir }), undefined);
+});
+
+test('preview session control: persistent bridge uses its own descriptor and routes fall back to it when no session is active', async (t) => {
+  const dataDir = tempDir(t, 'evocu-preview-control-');
+  const seen: Array<{ visible: boolean; fps: number | undefined }> = [];
+  const server = await startSessionControlServer({
+    dataDir,
+    fileName: SESSION_PREVIEW_CONTROL_FILE,
+    control: {
+      preview: async (visible: boolean, fps?: number) => { seen.push({ visible, fps }); return { visible, running: visible }; },
+      stop: async () => ({ ok: true, status: 'stopped', message: '已停止子会话。' }),
+    },
+  });
+  t.after(async () => { await server.close(); });
+  assert.equal(existsSync(join(dataDir, SESSION_CONTROL_FILE)), false, '常驻预览控制桥不写活动会话描述符');
+  assert.equal(existsSync(join(dataDir, SESSION_PREVIEW_CONTROL_FILE)), true);
+  assert.equal(await resolveSessionControl({ dataDir }), undefined, '没有活动子会话时不能当成运行中的会话');
+  const control = await resolvePreviewSessionControl({ dataDir });
+  assert.ok(control);
+  assert.deepEqual(await control.preview(true, 60), { visible: true, running: true });
+  assert.deepEqual(seen, [{ visible: true, fps: 60 }]);
+
+  const api = createSettingsApi({ dataDir });
+  const previewHandler = api.routes.find((route: any) => route.path === '/session/preview').handler;
+  const stopHandler = api.routes.find((route: any) => route.path === '/session/stop').handler;
+  const opened = await callRoute(previewHandler, { method: 'POST', body: { visible: true, fps: 60 } });
+  assert.equal(opened.status, 200);
+  assert.deepEqual(opened.json, { ok: true, value: { visible: true, running: true } });
+  const stopped = await callRoute(stopHandler, { method: 'POST', body: { confirm: true } });
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.json.ok, true);
+  assert.equal(stopped.json.message, '已停止子会话。');
+
+  await server.close();
+  assert.equal(existsSync(join(dataDir, SESSION_PREVIEW_CONTROL_FILE)), false);
+  assert.equal(await resolvePreviewSessionControl({ dataDir }), undefined);
 });
 
 test('sessionControl: malformed or dead descriptors resolve to undefined, stale close keeps the newer descriptor', async (t) => {

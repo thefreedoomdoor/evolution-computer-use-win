@@ -60,7 +60,12 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
     running.set(id, controller);
     try {
       const result = await server.call(name, params?.arguments ?? {}, controller.signal);
-      if (!controller.signal.aborted) { expandFor(name); reply(id, { content: toContent(result) }); }
+      if (!controller.signal.aborted) {
+        // 先回本次结果再通知工具表变了：客户端刷新列表时，不能让紧接着的 bootstrap 调用
+        // （比如 desktop_mode）落进刷新窗口里被当成未知工具。
+        reply(id, { content: toContent(result) });
+        expandFor(name);
+      }
     } catch (error) {
       // A cancelled request gets no answer; any other failure is the agent's to read, as a tool error.
       if (!controller.signal.aborted) reply(id, { content: [{ type: 'text', text: errorText(error) }], isError: true });

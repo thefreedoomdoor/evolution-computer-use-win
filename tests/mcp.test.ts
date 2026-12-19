@@ -12,15 +12,17 @@ import type { ToolResult } from '../src/tool.ts';
 
 /** A client on the other end of a pipe: sends lines, reads answers by id. */
 function client(output: NodeJS.ReadableStream, input: NodeJS.WritableStream) {
-  const waiting = new Map<number | string, (message: Record<string, unknown>) => void>(), notes: Record<string, unknown>[] = [];
+  const waiting = new Map<number | string, (message: Record<string, unknown>) => void>(), notes: Record<string, unknown>[] = [], received: Record<string, unknown>[] = [];
   createInterface({ input: output }).on('line', line => {
     const message = JSON.parse(line) as Record<string, unknown>;
+    received.push(message);
     if (message.id !== undefined && message.id !== null && waiting.has(message.id as number)) { waiting.get(message.id as number)!(message); waiting.delete(message.id as number); }
     else notes.push(message);
   });
   let next = 1;
   return {
     notes,
+    received,
     request(method: string, params?: unknown): Promise<Record<string, unknown>> {
       const id = next++;
       return new Promise(resolve => { waiting.set(id, resolve); input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })}\n`); });
@@ -34,6 +36,13 @@ function inProcess(tools: McpTools, opts?: { lazy?: { bootstrap: string[]; expan
   const input = new PassThrough(), output = new PassThrough();
   const server = serveMcp(tools, { input, output }, { name: 'test', version: '0.0.0', instructions: '说明' }, opts);
   return { server, client: client(output, input), input };
+}
+async function waitFor(check: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${what}`);
 }
 const schema = { type: 'object' as const, properties: {}, additionalProperties: false as const };
 const tool = (name: string) => ({ name, description: 'd', inputSchema: schema, execute: async () => ({ text: '' }) });
@@ -145,9 +154,41 @@ test('lazy tools: bootstrap first, then everything after computer_use (via list_
   const namesOf = async () => ((await c.request('tools/list')).result as { tools: { name: string }[] }).tools.map(x => x.name);
   assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode'], 'lazy: only the bootstrap first');
   await c.request('tools/call', { name: 'computer_use', arguments: {} });
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(c.notes.some(note => note.method === 'notifications/tools/list_changed'), 'asked the client to re-list');
+  await waitFor(() => c.notes.some(note => note.method === 'notifications/tools/list_changed'), 'list_changed after computer_use');
+  const replyAt = c.received.findIndex(message => ((message.result as { content?: { text?: string }[] } | undefined)?.content?.[0]?.text) === 'ran computer_use');
+  const noticeAt = c.received.findIndex(message => message.method === 'notifications/tools/list_changed');
+  assert.ok(replyAt >= 0 && noticeAt > replyAt, 'the tools/call reply arrives before the list_changed notice');
   assert.deepEqual(await namesOf(), ['computer_use', 'desktop_mode', 'page_open'], 'after loading, everything');
+});
+
+test('lazy tools: bootstrap calls are accepted while the catalog is loading and right after it loads', async t => {
+  let releaseLoad!: () => void;
+  const loading = new Promise<void>(resolve => { releaseLoad = resolve; });
+  let began = false;
+  const many: McpTools = {
+    tools: () => [tool('computer_use'), tool('desktop_mode'), tool('page_open')],
+    async call(name) {
+      if (name === 'computer_use') { began = true; await loading; }
+      return { text: `ran ${name}` };
+    },
+  };
+  const { client: c, input } = inProcess(many, { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use'] } });
+  t.after(() => input.end());
+  await c.request('initialize', { protocolVersion: '2025-03-26' });
+  c.notify('notifications/initialized');
+  const running = c.request('tools/call', { name: 'computer_use', arguments: {} });
+  await waitFor(() => began, 'computer_use to start');
+  const during = await c.request('tools/call', { name: 'desktop_mode', arguments: { mode: 'background' } });
+  assert.deepEqual(during.result, { content: [{ type: 'text', text: 'ran desktop_mode' }] }, 'a bootstrap tool is accepted while expansion is pending');
+  releaseLoad();
+  const loaded = await running;
+  assert.deepEqual(loaded.result, { content: [{ type: 'text', text: 'ran computer_use' }] });
+  const rightAfter = await c.request('tools/call', { name: 'desktop_mode', arguments: { mode: 'background' } });
+  assert.deepEqual(rightAfter.result, { content: [{ type: 'text', text: 'ran desktop_mode' }] }, 'the bootstrap tool is still accepted right after the catalog expands');
+  await waitFor(() => c.notes.some(note => note.method === 'notifications/tools/list_changed'), 'list_changed after expansion');
+  const replyAt = c.received.findIndex(message => ((message.result as { content?: { text?: string }[] } | undefined)?.content?.[0]?.text) === 'ran computer_use');
+  const noticeAt = c.received.findIndex(message => message.method === 'notifications/tools/list_changed');
+  assert.ok(replyAt >= 0 && noticeAt > replyAt, 'the computer_use reply arrives before the list_changed notice');
 });
 
 test('lazy tools: switching the mode itself expands the list instead of dropping back to the bootstrap', async t => {

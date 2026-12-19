@@ -102,7 +102,7 @@ function Start-Helper([string]$path) {
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true
   $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
+  $psi.RedirectStandardError = $false
   $psi.CreateNoWindow = $true
   $utf8 = New-Object System.Text.UTF8Encoding $false
   # Windows PowerShell 5.1 runs on .NET Framework, where ProcessStartInfo has no StandardInputEncoding
@@ -112,12 +112,8 @@ function Start-Helper([string]$path) {
   $process = New-Object System.Diagnostics.Process
   $process.StartInfo = $psi
   [void]$process.Start()
-  $handler = [System.Diagnostics.DataReceivedEventHandler]{
-    param($sender, $event)
-    if ($event.Data) { [void]$script:stderr.AppendLine($event.Data) }
-  }
-  $process.add_ErrorDataReceived($handler)
-  $process.BeginErrorReadLine()
+  # Windows PowerShell 5.1: a DataReceivedEventHandler scriptblock can run on a thread-pool
+  # thread without a default runspace and crash the fixture. The helper stderr is only debug tail.
   return $process
 }
 

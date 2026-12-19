@@ -1,0 +1,96 @@
+{
+  "runDir": "D:\\evolution-computer-use\\artifacts\\run-1797592458222",
+  "steps": [],
+  "setMode": {
+    "why": null,
+    "elapsedMs": 11805,
+    "mode": "session"
+  },
+  "idle": {
+    "modeAfterMs": "session",
+    "descriptorExists": true
+  },
+  "openUrl": {
+    "text": "已在子会话里打开 https://www.bilibili.com（用子会话的默认浏览器，不占主桌面）。"
+  },
+  "browsers": {
+    "before": "1:22\r\n",
+    "after": "1:21\r\n"
+  },
+  "previewOn": {
+    "status": 200,
+    "text": "{\"ok\":true,\"value\":{\"visible\":true,\"preview\":{\"enabled\":true,\"fps\":60,\"allocatedBytes\":12292096,\"generation\":1,\"framesName\":\"Local\\\\evocu_session_2_12992_frames\",\"eventName\":\"Local\\\\evocu_session_2_12992_event\"},\"stats\":{\"allocations\":1,\"unmaps\":0,\"allocatedBytes\":12292096,\"generation\":1,\"enabled\":true,\"fps\":60}}}",
+    "json": {
+      "ok": true,
+      "value": {
+        "visible": true,
+        "preview": {
+          "enabled": true,
+          "fps": 60,
+          "allocatedBytes": 12292096,
+          "generation": 1,
+          "framesName": "Local\\evocu_session_2_12992_frames",
+          "eventName": "Local\\evocu_session_2_12992_event"
+        },
+        "stats": {
+          "allocations": 1,
+          "unmaps": 0,
+          "allocatedBytes": 12292096,
+          "generation": 1,
+          "enabled": true,
+          "fps": 60
+        }
+      }
+    }
+  },
+  "previewOff": {
+    "status": 200,
+    "text": "{\"ok\":true,\"value\":{\"visible\":false,\"preview\":{\"enabled\":false,\"fps\":0,\"allocatedBytes\":0,\"generation\":1,\"framesName\":null,\"eventName\":null},\"stats\":{\"allocations\":1,\"unmaps\":1,\"allocatedBytes\":0,\"generation\":1,\"enabled\":false,\"fps\":0}}}",
+    "json": {
+      "ok": true,
+      "value": {
+        "visible": false,
+        "preview": {
+          "enabled": false,
+          "fps": 0,
+          "allocatedBytes": 0,
+          "generation": 1,
+          "framesName": null,
+          "eventName": null
+        },
+        "stats": {
+          "allocations": 1,
+          "unmaps": 1,
+          "allocatedBytes": 0,
+          "generation": 1,
+          "enabled": false,
+          "fps": 0
+        }
+      }
+    }
+  },
+  "stop": {
+    "status": 200,
+    "text": "{\"ok\":true,\"status\":\"stopped\",\"message\":\"已停止子会话。\",\"value\":{\"ok\":true,\"status\":\"stopped\",\"message\":\"已停止子会话。\"}}",
+    "json": {
+      "ok": true,
+      "status": "stopped",
+      "message": "已停止子会话。",
+      "value": {
+        "ok": true,
+        "status": "stopped",
+        "message": "已停止子会话。"
+      }
+    }
+  },
+  "afterStop": {
+    "mode": "off",
+    "descriptorExists": false,
+    "ownedExists": false,
+    "auditFiles": [
+      "audit-live.tsv",
+      "trace-2026-12-18.1.trc"
+    ]
+  },
+  "auditDir": "D:\\evolution-computer-use\\artifacts\\run-1797592458222\\audit"
+}

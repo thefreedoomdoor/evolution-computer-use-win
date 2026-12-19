@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "ok": true,
+    "value": {
+      "visible": true,
+      "preview": {
+        "enabled": true,
+        "fps": 60,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "framesName": "Local\\evocu_session_2_37064_frames",
+        "eventName": "Local\\evocu_session_2_37064_event"
+      },
+      "stats": {
+        "allocations": 1,
+        "unmaps": 0,
+        "allocatedBytes": 12292096,
+        "generation": 1,
+        "enabled": true,
+        "fps": 60
+      }
+    }
+  }
+}

@@ -271,7 +271,9 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
     const url = typeof input.url === 'string' ? input.url.trim() : '';
     if (url) {
       if (!/^https?:\/\//.test(url)) throw new Error('url 要是 http:// 或 https:// 开头的网址');
-      return { text: 'session 模式访问网页优先用 page_* 工具（它用独立的 CDP profile，不会和主浏览器抢 profile 锁）；不要用主浏览器的 profile。' };
+      const opened = await wrap('url', { url, isolated: true });
+      const isolated = Boolean(opened && opened.isolated === true);
+      return { text: `已在子会话里打开 ${url}（${isolated ? '用子会话独立的浏览器配置，不占主桌面' : '用子会话的默认浏览器'}）。` };
     }
     if (typeof input.path === 'string' && input.path.trim()) {
       await wrap('launch', { path: input.path.trim() });

@@ -79,7 +79,7 @@ test('selectWindowsOtherSessions：坏快照、空用户名与坏条目一律跳
       { sessionId: 23, userName: 'Alice', winStationName: 'RDP-Tcp#15', state: 4 },
     ],
   };
-  assert.deepEqual(selectWindowsOtherSessions(snapshot as unknown as WindowsWtsSnapshot, USER), [eligible(23)]);
+  assert.deepEqual(selectWindowsOtherSessions(snapshot as unknown as WindowsWtsSnapshot, USER), [eligible(13), eligible(23)]);
   assert.deepEqual(selectWindowsOtherSessions(null, USER), []);
   assert.deepEqual(selectWindowsOtherSessions(undefined, USER), []);
   assert.deepEqual(selectWindowsOtherSessions({} as WindowsWtsSnapshot, USER), []);

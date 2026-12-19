@@ -29,6 +29,7 @@ function makeFake(initial: Array<typeof WINDOW> = [WINDOW]) {
     shot: args => { writeFileSync(String(args.file), Buffer.from('shot-bytes')); return { width: 800, height: 600, clientWidth: 800, clientHeight: 600, left: 100, top: 50 }; },
     screen: args => { writeFileSync(String(args.file), Buffer.from('screen-bytes')); return { width: 1000, height: 500, clientWidth: 1000, clientHeight: 500, left: 0, top: 0 }; },
     uia: () => ({ uia: UIA }),
+    url: () => ({ isolated: true }),
   };
   const helper = {
     call: async (op: string, args: Record<string, unknown> = {}) => {
@@ -155,12 +156,29 @@ test('a window that disappeared is an error, never a fabricated success', async 
   await assert.rejects(s.act({ action: 'shot' }), err => err instanceof Error && err.message === '窗口「记账」不见了（关掉了、最小化了或收进了托盘）：先 open 它');
 });
 
-test('open url prefers page_* and never touches a shared browser profile', async () => {
+test('open url launches the child session default browser with an isolated profile, not the main-desktop agent browser', async () => {
   const f = makeFake();
   const s = createSessionDesktop({ helper: f.helper, sessionId: 7 });
   const out = await s.act({ action: 'open', url: 'https://example.com' });
-  assert.match(out.text, /page_\*/);
-  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.calls, [['url', { url: 'https://example.com', isolated: true }]]);
+  assert.equal(out.text, '已在子会话里打开 https://example.com（用子会话独立的浏览器配置，不占主桌面）。');
+});
+
+test('open url falls back to the child-session default browser when isolation is unavailable', async () => {
+  const s = createSessionDesktop({
+    helper: { call: async (op, args) => { assert.equal(op, 'url'); assert.deepEqual(args, { url: 'https://example.com', isolated: true }); return {}; } },
+    sessionId: 7,
+  });
+  const out = await s.act({ action: 'open', url: 'https://example.com' });
+  assert.equal(out.text, '已在子会话里打开 https://example.com（用子会话的默认浏览器）。');
+});
+
+test('open url surfaces the helper failure and never pretends the page opened', async () => {
+  const s = createSessionDesktop({
+    helper: { call: async (op) => { assert.equal(op, 'url'); throw new Error('子会话里没有可用的默认浏览器'); } },
+    sessionId: 7,
+  });
+  await assert.rejects(s.act({ action: 'open', url: 'https://example.com' }), /子会话里没有可用的默认浏览器/);
 });
 
 test('a plain second look at the same child-session window still carries its picture', async () => {
