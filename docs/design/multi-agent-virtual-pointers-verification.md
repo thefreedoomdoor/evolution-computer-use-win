@@ -42,7 +42,7 @@
 - 旧实现是 180×30 的彩色 WinForms 文字标签；本轮完全移除。`scripts/multi-pointer.ps1` 现在编译同目录 `windows-takeover.cs` 并调用 `[DshTakeover.MultiPointerOverlay]::Run(statePath, logPath)`。
 - 覆层入口 `MultiPointerOverlay.Run` 创建 `MultiPointerFrame`：按 `SystemInformation.VirtualScreen` 建一个与虚拟屏同尺寸的 32bppPArgb 分层窗口，扩展样式 `0x80000 | 0x20 | 0x80 | 0x08000000`（分层、点击穿透、工具窗、不激活）。每次状态变化用 `PointerFrame.DrawVisuals(visuals, screen)` 画全部指针，再 `UpdateLayeredWindow` 呈现；空列表隐藏。它不读取或移动真实鼠标，也不接收输入。
 - 真实 DSH Desktop（主进程 10800，GUI http://127.0.0.1:6958，profile `C:\Users\freezingcold\.dsh\profiles\desktop\cordis.patch.yml`）加载活动插件 `D:\evolution-computer-use\probes\desktop-multi-pointer\index.mjs`。本轮派出 `cursor-demo-1/2/3` 三个直接子 Agent，state 文件出现 p4/p5/p6（Agent 4/5/6，粉/紫/青）；helper PID 16348 日志依次记录 `items=3 visuals=3 allowCapture=False`、`presented 3 visuals visible=True`，结束后 `items=2 → 1 → 0` 并隐藏。
-- 截图证据：`docs/design/acceptance/2026-11-25-round9/real-dsh-three-cursors.png`（2560×1440 全屏，三枚矢量鼠标箭头和 Agent 4/5/6 标签压在实际桌面之上；为让 CopyFromScreen 能拍到分层窗口，本次截图 helper 临时以 `DSH_MULTI_POINTER_CAPTURE=1` 启动，生产 helper 保持截图排除）。helper 日志与状态摘录见同目录 `helper.log`。
+- 截图证据：`docs/design/acceptance/2026-11-25-round9/real-dsh-three-cursors.png`（2560×1440 全屏，三枚矢量鼠标箭头和 Agent 4/5/6 标签压在实际桌面之上；为让 CopyFromScreen 能拍到分层窗口，本次截图 helper 临时以 `DSH_MULTI_POINTER_CAPTURE=1` 启动，生产 helper 保持截图排除）。helper 日志证据 `helper.log` 已清理；状态摘录见同目录 `README.md`。
 - 验证命令：`npm run typecheck` 退出 0；`npm test` 245 项、243 通过、0 失败、2 跳过（skip 为需真实 Edge/微信的 opt-in 项）；`npm test -- tests/desktopMultiPointer.test.mjs` 5/5；`npm test -- tests/desktopPointerRender.test.ts` 输出 `POINTER_RENDER_OK 14`。
 - 仍未验证：指针尚未随各 Agent 的桌面动作更新坐标（当前空闲锚点围绕真实鼠标分开展示）；未接多 Agent 输入路由、窗口级仲裁、真实鼠标回收、混合 DPI/多显示器/负坐标实屏，也没有嵌套孙 Agent 覆层证据。
 

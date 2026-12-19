@@ -16,7 +16,7 @@
 ## 证据
 
 - `real-dsh-three-cursors.png`：2560×1440 全屏截图，三枚矢量指针和 Agent 4/5/6 标签叠在实际桌面上。截图 helper 临时以 `DSH_MULTI_POINTER_CAPTURE=1` 启动，使 CopyFromScreen 能捕获分层窗口；生产 helper 保持截图排除。
-- `helper.log`：helper PID 16348 记录 `refresh items=3 visuals=3 allowCapture=False`、`presented 3 visuals visible=True`，随后 `items=2 → 1 → 0`。
+- （日志证据 `helper.log` 已清理）原记录：helper PID 16348 记录 `refresh items=3 visuals=3 allowCapture=False`、`presented 3 visuals visible=True`，随后 `items=2 → 1 → 0`。
 
 ## 实现要点
 

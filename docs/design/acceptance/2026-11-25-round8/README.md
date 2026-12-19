@@ -15,7 +15,7 @@
 | `round1-accept-report.json` | 首轮失败报告，唯一未过项 nested-grandchild-verified（maxDepth=1） |
 | `round1-identity.jsonl` | 首轮 3 个直接子的身份证据 |
 | `launch-record.json` | 启动/注册/验收/停止记录，含唯一注册回执与 acceptanceChecks |
-| `logs/*.log` | 两轮启动日志；所有 `token=` 值已替换为 `token=<redacted>` |
+| `logs/*.log` | 两轮启动日志（日志证据已清理）；所有 `token=` 值已替换为 `token=<redacted>` |
 | `scripts/` | 本次使用的 launch.ps1 / stop.ps1 / verify.ps1 / cordis-smoke.cjs 副本 |
 | `SHA256SUMS.txt` | 本目录文件的 SHA256 清单 |
 
