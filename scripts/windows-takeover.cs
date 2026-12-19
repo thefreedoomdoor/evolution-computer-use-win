@@ -178,7 +178,8 @@ namespace DshTakeover {
       catch (EntryPointNotFoundException) { }
       return Math.Max(1f, Math.Min(2f, bounds.Width / 1920f));
     }
-    internal static void KeepOnTop(IntPtr window) { SetWindowPos(window,new IntPtr(-1),0,0,0,0,0x213); }
+    internal static void EnsureTopMost(IntPtr window) { SetWindowPos(window,new IntPtr(-1),0,0,0,0,0x213); }
+    internal static void KeepOnTop(IntPtr window) { EnsureTopMost(window); }
   }
 
   // Where the user's own mouse last moved, for the overlay's lock button. A
@@ -377,6 +378,7 @@ namespace DshTakeover {
     Rectangle[] displays=new Rectangle[0],testDisplays;
     string displaySignature="";
     DateTime nextDisplayPoll=DateTime.MinValue;
+    DateTime nextOverlayTopMost=DateTime.MinValue;
     int displayRevision;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     volatile bool armed, paused, shuttingDown;
@@ -413,6 +415,7 @@ namespace DshTakeover {
         if(progressCloseWhenIdle&&progress!=null&&!progress.Adjusting)CloseProgress();
         TrackProgressPointer();
         AuditFollow();
+        EnsureOverlayTopMost(false);
 
         double elapsed = hideAt == DateTime.MaxValue ? -1 : (DateTime.UtcNow - hideAt).TotalMilliseconds;
         if (elapsed >= 160) { HideFrames(); HidePointer(); armed = false; hideAt = DateTime.MaxValue; SyncTimer(); return; }
@@ -434,6 +437,16 @@ namespace DshTakeover {
       bool active = !shuttingDown && (armed || hideAt != DateTime.MaxValue || frames.Count > 0 || pointer != null || progress != null || audit != null);
       if (active && !timer.Enabled) timer.Start();
       else if (!active && timer.Enabled) timer.Stop();
+    }
+
+    // The progress and audit windows are shown without activation, so another
+    // topmost window can cover them. Re-assert HWND_TOPMOST on a 500ms cadence
+    // while either exists; SWP_NOACTIVATE never takes focus from the user.
+    void EnsureOverlayTopMost(bool force) {
+      if (!force && DateTime.UtcNow < nextOverlayTopMost) return;
+      nextOverlayTopMost = DateTime.UtcNow.AddMilliseconds(500);
+      if (progress != null && !progress.IsDisposed && progress.IsHandleCreated) Native.EnsureTopMost(progress.Handle);
+      if (audit != null && !audit.IsDisposed && audit.IsHandleCreated) Native.EnsureTopMost(audit.Handle);
     }
 
     void SystemEventsSubscribe() { Microsoft.Win32.SystemEvents.DisplaySettingsChanged += DisplaysChanged; Microsoft.Win32.SystemEvents.SessionSwitch += SessionChanged; Microsoft.Win32.SystemEvents.UserPreferenceChanged += PreferencesChanged; }
@@ -559,6 +572,7 @@ namespace DshTakeover {
             if(enabled)progress.UpdateProgress(data);
             if(fresh||(enabled&&!progress.Visible))progress.Show();
             SyncAudit(settings);
+            EnsureOverlayTopMost(true);
             // The adjustment preview unlocks only while it lasts; the saved lock
             // state is untouched unless the user toggles it themselves.
             if(preview)progress.BeginPreview();else if(leavingPreview)progress.EndPreview();

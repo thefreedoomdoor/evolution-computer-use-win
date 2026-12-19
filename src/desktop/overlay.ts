@@ -30,6 +30,13 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, '..', '..', 'scripts', 'windows-takeover.ps1');
 const DEFAULT_ACTIVITY = join(homedir(), '.evolution-computer-use', 'activity.json');
 const POLL_MS = 1000;
+/**
+ * 写侧（plugin/lib/activity.mjs）一秒刷一次 activity.json，回合结束后还留 LINGER_MS=20s 的收尾。
+ * 读侧按同样的阈值兜底：回合结束后最多再显示 20s 收尾状态；超过 30s 没有任何刷新就当成
+ * 写侧已经不在了，自动收起浮窗，免得进程挂掉后浮窗永远留在屏幕上。
+ */
+export const ACTIVITY_LINGER_MS = 20_000;
+export const ACTIVITY_IDLE_MS = 30_000;
 /** 锁文件超过这么久没被持有者刷新，就算它已经不在了。 */
 const LOCK_STALE_MS = 5000;
 /** 助手反复起不来时最多重试几次，免得无限刷进程。 */
@@ -47,6 +54,10 @@ type Activity = {
   height?: number;
   opacity?: number;
   locked?: boolean;
+  /** 写侧最近一次 publish 的时间；旧版写侧没有，用文件 mtime 兜底。 */
+  updatedAt?: number;
+  /** 回合结束后写侧允许继续显示收尾状态的截止时间（约 now + 20s）。 */
+  lingerUntil?: number;
   progress?: {
     status?: string;
     step?: number;
@@ -92,6 +103,23 @@ const readJson = (file: string): Activity | undefined => {
     return undefined;
   }
 };
+
+/**
+ * 浮窗此刻该不该显示。纯函数，方便单测用假时钟验证 20s/30s 阈值：
+ * - 超过 ACTIVITY_IDLE_MS 没有刷新（updatedAt 优先，没有就退回文件 mtime）→ 自动禁用；
+ * - active 不为 false → 显示；
+ * - 回合结束（active=false）→ 只在 lingerUntil 之前继续显示收尾状态，且最多到
+ *   最后一次刷新后 ACTIVITY_LINGER_MS，防止异常的超大 lingerUntil 让浮窗一直挂着。
+ */
+export function activityVisible(activity: Activity | undefined, now: number, modifiedAt = 0): boolean {
+  if (!activity) return false;
+  const stamp = typeof activity.updatedAt === 'number' && Number.isFinite(activity.updatedAt) ? activity.updatedAt : modifiedAt;
+  if (stamp > 0 && now - stamp >= ACTIVITY_IDLE_MS) return false;
+  if (activity.active !== false) return true;
+  const until = typeof activity.lingerUntil === 'number' && Number.isFinite(activity.lingerUntil) ? activity.lingerUntil : 0;
+  if (until <= now) return false;
+  return stamp <= 0 || now < stamp + ACTIVITY_LINGER_MS;
+}
 
 /** 进程还在不在。signal 0 只用来探测存在，Windows 上 EPERM 也算在。 */
 const pidAlive = (pid: number): boolean => {
@@ -290,8 +318,12 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
     if (!enabled()) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
     const activity = readJson(activityFile);
+    let modifiedAt = 0;
+    try { modifiedAt = statSync(activityFile).mtimeMs; } catch { /* 文件不在了就按没有时间戳处理 */ }
     // DSH 插件设置里的总开关：overlayEnabled 为 false 时浮窗隐藏（助手留着，随时可再开）。
-    if (!activity || activity.overlayEnabled === false) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
+    // 没有活动文件、超过 30s 没刷新（写侧进程没了）或收尾窗口已过：收起浮窗，等下一次有活动再显示。
+    const visible = activityVisible(activity, Date.now(), modifiedAt);
+    if (!activity || activity.overlayEnabled === false || !visible) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
     // 外观来自 appearance.json（appearance 优先）；文件里还没写 thought 段时用
     // activity.json 的旧字段回退。审计窗没有旧版字段，始终跟随 appearance.audit。
     const appearance = readAppearance();
@@ -299,7 +331,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
     const audit = appearance.audit;
     const legacy = appearanceHasThought() ? undefined : activity;
     const payload = {
-      enabled: activity.active !== false,
+      enabled: visible,
       turnKey: (activity.sessionId ?? '') + ':' + (activity.turn ?? ''),
       settings: {
         progressOverlayEnabled: true,

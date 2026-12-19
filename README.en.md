@@ -167,7 +167,7 @@ The data folder after a first run:
 ├─ init-report.json          last full init report (plus init-report.md)
 ├─ startup-report.json       last startup scan/self-test result
 ├─ selftest/                 self-test screenshots
-├─ desktop-mode.json         written by the DSH plugin, read every 0.8 s
+├─ desktop-mode.json         written by the DSH plugin; settings switches apply instantly through the loopback control bridge, and startup follows this file
 ├─ session-control.json      loopback control port + token while a child session runs
 ├─ activity.json             overlay content, written by the DSH plugin
 ├─ activity-settings.json    overlay position, size, opacity, lock
@@ -378,7 +378,7 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 | `<data>/init-report.json` / `.md` | The last full `init` report. |
 | `<data>/startup-report.json` | The last automatic startup scan and self-test result. |
 | `<data>/selftest/` | Screenshots taken by the self-test. |
-| `<data>/desktop-mode.json` | Written by the DSH plugin at the fixed path `~/.evolution-computer-use/desktop-mode.json`, so `--data` does not move it; the server reads it every 0.8 s. |
+| `<data>/desktop-mode.json` | Written by the DSH plugin at the fixed path `~/.evolution-computer-use/desktop-mode.json`, so `--data` does not move it; a settings switch applies instantly through the loopback control bridge (`POST /desktop-mode` on the port in `session-preview-control.json`) and writes the file, and startup follows the saved file. |
 | `<data>/activity.json` | What the overlay shows; the plugin writes it at that fixed path. Set `EVOCU_ACTIVITY_FILE` if the server must read another file. |
 | `<data>/activity-settings.json` | Overlay position, size, opacity and lock; written and read by the plugin at the fixed path. |
 | `<data>/appearance.json` | Banner, thought panel and audit panel appearance; plugin-written at the fixed path. Missing keys fall back to defaults. |

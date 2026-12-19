@@ -9,6 +9,8 @@ wcu-win32-netfx.dll is compiled from the Add-Type C# block of src/desktop/win32.
 wcu-session-netfx.dll is compiled from the C# blocks of scripts/child-session-host.ps1
 and scripts/child-session-launch.ps1 (ChildSessionNative, ChildSessionCredentialNative,
 SessionLaunchNative).
+wcu-takeover-netfx.dll is compiled from scripts/windows-takeover.cs (the whole file, as
+the overlay host loads it in Windows PowerShell 5.1 without the WCU_CORE define).
 
 Roslyn (dotnet csc.dll) runs with /deterministic+ against the .NET Framework reference
 assemblies, so repeated runs over unchanged sources are byte-identical.
@@ -107,6 +109,13 @@ function Get-CompilerReferences {
     return $references
 }
 
+function Get-TakeoverReferences {
+    param([string]$FrameworkDirectory, [string[]]$BaseReferences)
+    $web = Join-Path $FrameworkDirectory 'System.Web.Extensions.dll'
+    if (-not [IO.File]::Exists($web)) { throw ('Missing reference assembly: ' + $web) }
+    return @($BaseReferences + $web)
+}
+
 function Invoke-Csc {
     param([string]$Dotnet, [string]$Csc, [string[]]$References, [string[]]$Sources, [string]$OutFile)
     $compilerArgs = @($Csc, '/nologo', '/noconfig', '/nostdlib+', '/target:library', '/deterministic+', '/optimize+', ('/out:' + $OutFile))
@@ -121,21 +130,25 @@ function Invoke-Csc {
 $win32Path = Join-Path $Root 'src\desktop\win32.ps1'
 $hostPath = Join-Path $Root 'scripts\child-session-host.ps1'
 $launchPath = Join-Path $Root 'scripts\child-session-launch.ps1'
-foreach ($sourcePath in @($win32Path, $hostPath, $launchPath)) {
+$takeoverPath = Join-Path $Root 'scripts\windows-takeover.cs'
+foreach ($sourcePath in @($win32Path, $hostPath, $launchPath, $takeoverPath)) {
     if (-not [IO.File]::Exists($sourcePath)) { throw ('Source file not found: ' + $sourcePath) }
 }
 
 $win32Text = [IO.File]::ReadAllText($win32Path, [Text.Encoding]::UTF8)
 $hostText = [IO.File]::ReadAllText($hostPath, [Text.Encoding]::UTF8)
 $launchText = [IO.File]::ReadAllText($launchPath, [Text.Encoding]::UTF8)
+$takeoverSource = [IO.File]::ReadAllText($takeoverPath, [Text.Encoding]::UTF8)
 $win32Block = Get-CSharpBlock $win32Text 'public static class Desk' $win32Path
 $hostBlock = Get-CSharpBlock $hostText 'public static class ChildSessionNative' $hostPath
 $launchBlock = Get-CSharpBlock $launchText 'public static class SessionLaunchNative' $launchPath
 $sessionSource = [string]::Join([string][char]10, @($hostBlock, $launchBlock))
+if (-not $takeoverSource.Contains('namespace DshTakeover')) { throw ('Unexpected takeover source: ' + $takeoverPath) }
 
 $compiler = Find-DotnetCsc
 $framework = Get-FrameworkDirectory
 $references = Get-CompilerReferences $framework
+$takeoverReferences = Get-TakeoverReferences $framework $references
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('wcu-native-build-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($stage) | Out-Null
 try {
@@ -143,25 +156,31 @@ try {
     $win32Cs = Join-Path $stage 'win32.cs'
     $hostCs = Join-Path $stage 'child-session-host.cs'
     $launchCs = Join-Path $stage 'child-session-launch.cs'
+    $takeoverCs = Join-Path $stage 'windows-takeover.cs'
     [IO.File]::WriteAllText($win32Cs, $win32Block, $utf8)
     [IO.File]::WriteAllText($hostCs, $hostBlock, $utf8)
     [IO.File]::WriteAllText($launchCs, $launchBlock, $utf8)
+    [IO.File]::WriteAllText($takeoverCs, $takeoverSource, $utf8)
 
     $win32Out = Join-Path $stage 'wcu-win32-netfx.dll'
     $sessionOut = Join-Path $stage 'wcu-session-netfx.dll'
+    $takeoverOut = Join-Path $stage 'wcu-takeover-netfx.dll'
     Invoke-Csc -Dotnet $compiler.Dotnet -Csc $compiler.Csc -References $references -Sources @($win32Cs) -OutFile $win32Out
     Invoke-Csc -Dotnet $compiler.Dotnet -Csc $compiler.Csc -References $references -Sources @($hostCs, $launchCs) -OutFile $sessionOut
+    Invoke-Csc -Dotnet $compiler.Dotnet -Csc $compiler.Csc -References $takeoverReferences -Sources @($takeoverCs) -OutFile $takeoverOut
 
     $win32Bytes = [IO.File]::ReadAllBytes($win32Out)
     $sessionBytes = [IO.File]::ReadAllBytes($sessionOut)
+    $takeoverBytes = [IO.File]::ReadAllBytes($takeoverOut)
     $win32Entry = [pscustomobject][ordered]@{ file = 'wcu-win32-netfx.dll'; sourceHash = (Get-NativeSourceHash $win32Block); sha256 = (Get-Sha256Hex $win32Bytes) }
     $sessionEntry = [pscustomobject][ordered]@{ file = 'wcu-session-netfx.dll'; sourceHash = (Get-NativeSourceHash $sessionSource); sha256 = (Get-Sha256Hex $sessionBytes) }
+    $takeoverEntry = [pscustomobject][ordered]@{ file = 'wcu-takeover-netfx.dll'; sourceHash = (Get-NativeSourceHash $takeoverSource); sha256 = (Get-Sha256Hex $takeoverBytes) }
 
     $manifest = [IO.File]::ReadAllText($manifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($manifest.schemaVersion -ne 1 -or $manifest.runtime -ne 'netfx-clr4') { throw 'Unsupported native manifest or runtime.' }
     if ($Check) {
         $ok = $true
-        foreach ($pair in @(@('win32', $win32Entry), @('session', $sessionEntry))) {
+        foreach ($pair in @(@('win32', $win32Entry), @('session', $sessionEntry), @('takeover', $takeoverEntry))) {
             $name = $pair[0]; $expected = $pair[1]
             $existing = $manifest.helpers.$name
             if ($null -eq $existing -or $existing.sourceHash -cne $expected.sourceHash -or $existing.sha256 -cne $expected.sha256 -or $existing.file -cne $expected.file) {
@@ -176,7 +195,8 @@ try {
     [IO.Directory]::CreateDirectory($nativeDir) | Out-Null
     [IO.File]::WriteAllBytes((Join-Path $nativeDir 'wcu-win32-netfx.dll'), $win32Bytes)
     [IO.File]::WriteAllBytes((Join-Path $nativeDir 'wcu-session-netfx.dll'), $sessionBytes)
-    foreach ($pair in @(@('win32', $win32Entry), @('session', $sessionEntry))) {
+    [IO.File]::WriteAllBytes((Join-Path $nativeDir 'wcu-takeover-netfx.dll'), $takeoverBytes)
+    foreach ($pair in @(@('win32', $win32Entry), @('session', $sessionEntry), @('takeover', $takeoverEntry))) {
         $name = $pair[0]; $entry = $pair[1]
         $property = $manifest.helpers.PSObject.Properties[$name]
         if ($null -eq $property) { $manifest.helpers | Add-Member -NotePropertyName $name -NotePropertyValue $entry }
@@ -186,6 +206,7 @@ try {
     [IO.File]::WriteAllText($manifestPath, $json, $utf8)
     Write-Output ('win32   sourceHash=' + $win32Entry.sourceHash + ' sha256=' + $win32Entry.sha256)
     Write-Output ('session sourceHash=' + $sessionEntry.sourceHash + ' sha256=' + $sessionEntry.sha256)
+    Write-Output ('takeover sourceHash=' + $takeoverEntry.sourceHash + ' sha256=' + $takeoverEntry.sha256)
 }
 finally {
     if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }

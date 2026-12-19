@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,11 +13,13 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 export const NATIVE_MANIFEST_PATH = join(ROOT, 'scripts', 'native', 'manifest.json');
 export const WIN32_DLL_PATH = join(ROOT, 'scripts', 'native', 'wcu-win32-netfx.dll');
 export const SESSION_DLL_PATH = join(ROOT, 'scripts', 'native', 'wcu-session-netfx.dll');
+export const TAKEOVER_DLL_PATH = join(ROOT, 'scripts', 'native', 'wcu-takeover-netfx.dll');
 export const NATIVE_LOADER_PATH = join(ROOT, 'scripts', 'native-loader.ps1');
 export const BUILD_NATIVE_PATH = join(ROOT, 'scripts', 'build-native.ps1');
 const WIN32_PS_PATH = join(ROOT, 'src', 'desktop', 'win32.ps1');
 const HOST_PS_PATH = join(ROOT, 'scripts', 'child-session-host.ps1');
 const LAUNCH_PS_PATH = join(ROOT, 'scripts', 'child-session-launch.ps1');
+const TAKEOVER_CS_PATH = join(ROOT, 'scripts', 'windows-takeover.cs');
 
 const POWERSHELL_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
 const WINDOWS_ONLY: string | false = process.platform === 'win32' ? false : 'Windows only';
@@ -44,6 +46,7 @@ export const LAUNCH_SOURCE_BLOCK = extractCSharpBlock(readFileSync(LAUNCH_PS_PAT
 export const SESSION_SOURCE_BLOCK = HOST_SOURCE_BLOCK + '\n' + LAUNCH_SOURCE_BLOCK;
 export const WIN32_SOURCE_HASH = nativeSourceHash(WIN32_SOURCE_BLOCK);
 export const SESSION_SOURCE_HASH = nativeSourceHash(SESSION_SOURCE_BLOCK);
+export const TAKEOVER_SOURCE_HASH = nativeSourceHash(readFileSync(TAKEOVER_CS_PATH, 'utf8'));
 
 function readManifest(): NativeManifest {
   return JSON.parse(readFileSync(NATIVE_MANIFEST_PATH, 'utf8')) as NativeManifest;
@@ -139,7 +142,7 @@ test('native manifest has both new helper entries with well-formed hashes', { sk
   const manifest = readManifest();
   assert.equal(manifest.schemaVersion, 1);
   assert.equal(manifest.runtime, 'netfx-clr4');
-  for (const [name, file] of [['win32', 'wcu-win32-netfx.dll'], ['session', 'wcu-session-netfx.dll']] as Array<[string, string]>) {
+  for (const [name, file] of [['win32', 'wcu-win32-netfx.dll'], ['session', 'wcu-session-netfx.dll'], ['takeover', 'wcu-takeover-netfx.dll']] as Array<[string, string]>) {
     const entry = manifest.helpers[name];
     assert.ok(entry, name + ' entry missing');
     assert.equal(entry.file, file);
@@ -152,13 +155,15 @@ test('manifest sourceHash equals the live source block hash for both helpers', {
   const manifest = readManifest();
   assert.equal(manifest.helpers.win32.sourceHash, WIN32_SOURCE_HASH);
   assert.equal(manifest.helpers.session.sourceHash, SESSION_SOURCE_HASH);
+  assert.equal(manifest.helpers.takeover.sourceHash, TAKEOVER_SOURCE_HASH);
   assert.equal(WIN32_SOURCE_HASH, 'bad77a3424f560d7');
   assert.equal(SESSION_SOURCE_HASH, 'c719eba04317a8f3');
+  assert.equal(TAKEOVER_SOURCE_HASH, '8e319985deba5bcf');
 });
 
 test('manifest sha256 equals the bytes of both built DLLs', { skip: WINDOWS_ONLY }, () => {
   const manifest = readManifest();
-  for (const [name, path] of [['win32', WIN32_DLL_PATH], ['session', SESSION_DLL_PATH]] as Array<[string, string]>) {
+  for (const [name, path] of [['win32', WIN32_DLL_PATH], ['session', SESSION_DLL_PATH], ['takeover', TAKEOVER_DLL_PATH]] as Array<[string, string]>) {
     assert.ok(existsSync(path), path + ' missing');
     assert.ok(readFileSync(path).length > 0);
     assert.equal(sha256File(path), manifest.helpers[name].sha256);
@@ -298,7 +303,8 @@ test('missing DLL is rejected with the exact message and no type is loaded', { s
     assert.equal(run.status, 0, run.stderr);
     assert.equal(parseFields(run.stdout).RESULT, 'False');
     assert.equal(parseFields(run.stdout).TYPE_LOADED_BEFORE, 'False');
-    const canonicalDllPath = join(realpathSync.native(dir), 'loader-root', 'native', 'wcu-takeover-netfx.dll');
+    // PowerShell reports the path exactly as given; mkdtemp keeps the TEMP casing, so do not canonicalize it.
+    const canonicalDllPath = join(dir, 'loader-root', 'native', 'wcu-takeover-netfx.dll');
     const expected = 'Precompiled takeover unavailable: Exception calling "GetAttributes" with "1" argument(s): "Could not find file \'' + canonicalDllPath + '\'." Falling back to source.';
     assert.equal(run.stderr.trim(), expected);
   });
@@ -417,12 +423,14 @@ test('build-native.ps1 is repeatable in a temp root and leaves production bytes 
   const baseline = readManifest();
   const baselineWin = sha256File(WIN32_DLL_PATH);
   const baselineSession = sha256File(SESSION_DLL_PATH);
+  const baselineTakeover = sha256File(TAKEOVER_DLL_PATH);
   withTemp('rebuild', (dir) => {
     mkdirSync(join(dir, 'src', 'desktop'), { recursive: true });
     mkdirSync(join(dir, 'scripts', 'native'), { recursive: true });
     cpSync(WIN32_PS_PATH, join(dir, 'src', 'desktop', 'win32.ps1'));
     cpSync(HOST_PS_PATH, join(dir, 'scripts', 'child-session-host.ps1'));
     cpSync(LAUNCH_PS_PATH, join(dir, 'scripts', 'child-session-launch.ps1'));
+    cpSync(TAKEOVER_CS_PATH, join(dir, 'scripts', 'windows-takeover.cs'));
     cpSync(NATIVE_LOADER_PATH, join(dir, 'scripts', 'native-loader.ps1'));
     cpSync(BUILD_NATIVE_PATH, join(dir, 'scripts', 'build-native.ps1'));
     cpSync(NATIVE_MANIFEST_PATH, join(dir, 'scripts', 'native', 'manifest.json'));
@@ -432,16 +440,20 @@ test('build-native.ps1 is repeatable in a temp root and leaves production bytes 
     assert.equal(run1.status, 0, run1.stderr + run1.stdout);
     const firstWin = sha256File(join(dir, 'scripts', 'native', 'wcu-win32-netfx.dll'));
     const firstSession = sha256File(join(dir, 'scripts', 'native', 'wcu-session-netfx.dll'));
+    const firstTakeover = sha256File(join(dir, 'scripts', 'native', 'wcu-takeover-netfx.dll'));
     const run2 = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', script, '-Root', dir], { timeout: 300000, encoding: 'utf8' });
     if (run2.error) throw run2.error;
     assert.equal(run2.status, 0, run2.stderr + run2.stdout);
     assert.equal(firstWin, baselineWin);
     assert.equal(firstSession, baselineSession);
+    assert.equal(firstTakeover, baselineTakeover);
     assert.equal(sha256File(join(dir, 'scripts', 'native', 'wcu-win32-netfx.dll')), firstWin);
     assert.equal(sha256File(join(dir, 'scripts', 'native', 'wcu-session-netfx.dll')), firstSession);
+    assert.equal(sha256File(join(dir, 'scripts', 'native', 'wcu-takeover-netfx.dll')), firstTakeover);
     const rebuilt = JSON.parse(readFileSync(join(dir, 'scripts', 'native', 'manifest.json'), 'utf8')) as NativeManifest;
     assert.equal(rebuilt.helpers.win32.sha256, baseline.helpers.win32.sha256);
     assert.equal(rebuilt.helpers.session.sha256, baseline.helpers.session.sha256);
+    assert.equal(rebuilt.helpers.takeover.sha256, baseline.helpers.takeover.sha256);
   });
 });
 

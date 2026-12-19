@@ -8,10 +8,12 @@ import { parseArgs } from 'node:util';
 import { createComputerUse } from './computer.ts';
 import { auditDir } from './appearance.ts';
 import type { DesktopMode } from './desktop/mode.ts';
+import { startupDesktopMode } from './desktop/modeFile.ts';
 import { STOPPED } from './desktop/turns.ts';
 import { INSTRUCTIONS } from './instructions.ts';
 import { serveMcp } from './mcp/server.ts';
 import { SESSION_PREVIEW_CONTROL_FILE, startSessionControlServer } from './desktop/sessionControl.ts';
+import { recoverStaleAutostartStores } from './desktop/sessionAutostart.ts';
 import { startThoughtOverlay } from './desktop/overlay.ts';
 import { auditRecordsToJsonl, decodeTrace } from './trace/codec.ts';
 import type { AuditRecord } from './trace/codec.ts';
@@ -277,7 +279,15 @@ async function serve(options: Options): Promise<void> {
     { name: 'evolution-computer-use-win', version: version(), instructions: options.lazy ? `${INSTRUCTIONS}\n\n（工具分两批：先用 computer_use 说明要操作的程序或网站，加载全部工具——page_*、procedure_*、desktop；加载后会通知你重新列举。）` : INSTRUCTIONS },
     options.lazy ? { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use', 'desktop_mode'] } } : undefined);
 
-  const mode = options.desktop as DesktopMode;
+  // 上次进程异常退出遗留的开机自启快照：CLI 一起来先恢复（和模式无关）。
+  try {
+    const recovered = recoverStaleAutostartStores({ dataDir: options.data });
+    for (const event of recovered.events) log(`启动时恢复上一次遗留的开机自启项：${event}`);
+    for (const fault of recovered.faults) log(fault);
+  } catch (error) { log(`恢复遗留开机自启失败：${errorText(error)}`); }
+  // 设置页保存的选择优先于 --desktop 的默认值：插件每次启动都会把 Config 的 desktopMode 当 --desktop 传进来，
+  // 若照用它就会把用户上次在设置页选好的模式文件覆写成默认的 background。
+  const mode = startupDesktopMode(options.data, options.desktop as DesktopMode);
   if (mode !== 'off') {
     if (mode === 'foreground') log('前台模式：正在请求管理员权限（Windows 会弹出确认）');
     if (mode === 'session') log('session 模式：正在启动子会话（必要时会请求管理员授权）');
@@ -298,6 +308,13 @@ async function serve(options: Options): Promise<void> {
       control: {
         preview: (visible, fps) => computer.previewSession(visible, fps),
         stop: () => computer.stopSessionFromUi(),
+        setDesktopMode: async target => {
+          const why = await computer.setDesktopMode(target);
+          const actual = computer.desktopMode() as DesktopMode;
+          if (why) return { ok: false, desktopMode: actual, message: why };
+          return { ok: true, desktopMode: actual };
+        },
+        getDesktopMode: () => computer.desktopMode() as DesktopMode,
       },
     });
   } catch (error) { log(`子会话预览控制桥没起来：${errorText(error)}`); }
@@ -309,23 +326,6 @@ async function serve(options: Options): Promise<void> {
       log(`启动检查：${report.scan.apps} 个程序${report.selftest ? `，自测${report.selftest.ok ? '通过' : '有失败项'}` : ''}`);
     }).catch(error => log(`启动检查失败：${errorText(error)}`));
   }
-  // 用户在 DSH 设置界面里选的前台/后台模式写在这个共享文件里，这里轮询让它即时生效，不用重启。
-  const modeFile = join(options.data, 'desktop-mode.json');
-  // 设置页每写一次文件就生效一次；内容没变就什么都不做，免得把工具刚切好的模式又按旧值轮询回去。
-  let lastModeText: string | undefined;
-  const modeTimer = setInterval(() => {
-    let text: string;
-    try { text = readFileSync(modeFile, 'utf8'); } catch { lastModeText = undefined; return; }
-    if (text === lastModeText) return;
-    lastModeText = text;
-    let wanted: string | undefined;
-    try { wanted = (JSON.parse(text.replace(/^\uFEFF/, '')) as { desktopMode?: string }).desktopMode; } catch { return; }
-    if (wanted !== 'off' && wanted !== 'background' && wanted !== 'session' && wanted !== 'foreground') return;
-    if (wanted === computer.desktopMode()) return;
-    void computer.setDesktopMode(wanted).then(why => { log(why ?? `桌面模式已切换为 ${wanted}（来自设置）`); });
-  }, 800);
-  modeTimer.unref();
-
   // 右上角思考/步骤浮窗：DSH 插件把活动写进 activity.json，这里转发给 PowerShell 助手画出来。
   // --no-overlay 是硬关（不启动助手进程）；软开关在 activity.json 的 overlayEnabled，由 overlay 自己判断。
   const overlay = options.overlay
@@ -336,7 +336,7 @@ async function serve(options: Options): Promise<void> {
   const end = () => {
     if (ending) return;
     ending = true;
-    clearInterval(modeTimer); overlay?.stop(); computer.stop();
+    overlay?.stop(); computer.stop();
     const finish = () => process.exit(0);
     if (!previewControl) { finish(); return; }
     const fallback = setTimeout(finish, 500);

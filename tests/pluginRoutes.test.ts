@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 // 纯 JS 插件模块，无 .d.ts；运行时没问题，tsc 需要个提示。
 // @ts-expect-error -- plugin/lib/routes.js is ESM JavaScript without type declarations
 import { createSettingsApi } from '../plugin/lib/routes.js';
+import { readSavedDesktopMode, startupDesktopMode } from '../src/desktop/modeFile.ts';
 
 const made: string[] = [];
 function temp(): string { const dir = mkdtempSync(join(tmpdir(), 'evocu-routes-')); made.push(dir); return dir; }
@@ -152,4 +153,18 @@ test('只读 GET /read 即使带跨站头也放行（它不改状态）', async 
   const reply = await call(route(api, '/read'), { method: 'GET', headers: { 'sec-fetch-site': 'cross-site' } });
   assert.equal(reply.status, 200);
   assert.equal(reply.json?.ok, true);
+});
+
+test('a desktop mode saved from the settings page survives the next start even though the plugin passes --desktop background', async () => {
+  const dataDir = temp();
+  const api = createSettingsApi({ dataDir });
+  const set = await call(route(api, '/set'), {
+    method: 'POST', headers: { 'sec-fetch-site': 'same-origin', origin: 'http://127.0.0.1:1234', host: '127.0.0.1:1234' },
+    body: { desktopMode: 'session' },
+  });
+  assert.equal(set.status, 200);
+  assert.equal(readSavedDesktopMode(dataDir), 'session');
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'session', 'the next DSH start uses the saved mode, not its --desktop background default');
+  const read = await call(route(api, '/read'), { method: 'GET' });
+  assert.equal(read.json?.value?.desktopMode, 'session', 're-entering the settings page shows the saved mode');
 });

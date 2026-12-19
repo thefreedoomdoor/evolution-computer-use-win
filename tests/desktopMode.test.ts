@@ -1,11 +1,12 @@
 // The four states the user's computer can be in, and the switch between them, without ever starting a real helper.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
 import { DESKTOP_MODES, isDesktopMode } from '../src/desktop/mode.ts';
+import { readSavedDesktopMode, startupDesktopMode } from '../src/desktop/modeFile.ts';
 
 const browser = () => ({
   run: async () => '', scratch: async () => '', show: async () => {},
@@ -163,4 +164,23 @@ test('a refused foreground switch records background, the mode that is actually 
   assert.equal(await computer.setDesktopMode('foreground'), '用户拒绝了管理员权限');
   assert.equal(computer.desktopMode(), 'background');
   assert.equal(savedMode(dataDir), 'background', 'the file never claims a mode the user refused');
+});
+
+test('at startup the settings page saved mode wins over the --desktop flag and a missing or broken file falls back to it', t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'computer-mode-saved-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'background', 'no file: the --desktop flag is the default');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'session' }));
+  assert.equal(readSavedDesktopMode(dataDir), 'session');
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'session', 'the saved choice wins over --desktop background');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), '\uFEFF' + JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'foreground', 'a BOM is tolerated');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'off' }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'off', 'a saved off is not overwritten by the flag');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'bogus' }));
+  assert.equal(readSavedDesktopMode(dataDir), undefined);
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'background');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), '{');
+  assert.equal(readSavedDesktopMode(dataDir), undefined);
+  assert.equal(startupDesktopMode(dataDir, 'foreground'), 'foreground');
 });

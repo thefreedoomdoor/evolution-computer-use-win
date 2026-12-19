@@ -481,12 +481,13 @@ export function createDesktop(deps: {
 
   // The sign: a banner the program words (never the agent's text) and a frame around the window the agent is on, while the agent acts.
   async function sign(show: boolean): Promise<void> {
-    if (!deps.companion || (show && !window)) return;
+    if (!deps.companion) return;
     try {
       // 字和样式都由 appearance.json 说了算：{app} 换成 agent 正在操作的程序名。
+      // 还没有选中窗口（open 早期、uia list）时退回全屏顶部胶囊（hwnd:0），别让用户看不到提示。
       const banner = readAppearance().banner;
-      await deps.driver.call('sign', show && window
-        ? { show: true, hwnd: window.hwnd, text: bannerText(window.app), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner }
+      await deps.driver.call('sign', show
+        ? { show: true, hwnd: window ? window.hwnd : 0, text: bannerText(window?.app), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner }
         : { show: false });
       deps.signFault?.(undefined);
     } catch (error) { deps.signFault?.(`操作提示没能显示：${error instanceof Error ? error.message : String(error)}`); }

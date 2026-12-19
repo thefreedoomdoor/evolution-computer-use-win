@@ -35,7 +35,8 @@ export interface SessionDesktopDeps {
   helper: SessionHelper;
   sessionId: number | string;
   audit?: SessionAuditSink;
-  sign?: (show: boolean) => Promise<void>;
+  /** 子会话存续期间的常驻横幅：show=false 只收提示；app 是当前在操作的窗口名。 */
+  sign?: (show: boolean, app?: string, task?: string) => Promise<void>;
   /** 可选帧回调（仅在预览开启且限帧放行时消费；不得缓存图像引用）。 */
   onFrame?: (frame: { data: Buffer; width: number; height: number }) => void;
   settleMs?: number;
@@ -52,6 +53,19 @@ const SETTLE_MS = 200;
 const SCROLL_STEPS: Record<string, [number, number]> = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] };
 const UIA_TEXT = UIA_OPS.join('、');
 
+/** 横幅上的程序名：窗口标题优先，没有标题时退回 exe 名（去掉路径与 .exe 后缀）。 */
+export function sessionAppLabel(entry: { title?: string; exe?: string } | undefined): string | undefined {
+  if (!entry) return undefined;
+  const title = entry.title?.trim();
+  if (title) return title;
+  const exe = entry.exe?.trim() ?? '';
+  if (!exe) return undefined;
+  const cut = exe.lastIndexOf('\\');
+  const base = cut >= 0 ? exe.slice(cut + 1) : exe;
+  const name = base.replace(/\.exe$/i, '').trim();
+  return name || undefined;
+}
+
 export function createSessionDesktop(deps: SessionDesktopDeps) {
   let current: Listed | undefined;
   let view: SessionView | undefined;
@@ -62,6 +76,14 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
   const wrap = (op: string, args: Record<string, unknown> = {}) => deps.helper.call(op, args).catch((error: unknown) => {
     throw new Error(`没做成：${error instanceof Error ? error.message : String(error)}`);
   });
+
+  // 子会话存续期间横幅常驻：turns 的动作开始/收尾都会 sign(true/false)，这里只转发显示，
+  // 忽略 sign(false) 的收尾闪烁（真正收起横幅由 computer 在 stopSession 里做一次）。
+  async function signThrough(show: boolean, app?: string, task?: string): Promise<void> {
+    if (!show || !deps.sign) return;
+    try { await deps.sign(true, app ?? sessionAppLabel(current), task); }
+    catch { /* 提示画不出来不该弄坏一次子会话操作 */ }
+  }
 
   async function listing(): Promise<{ windows: Listed[]; foreground: number }> {
     const data = await wrap('windows', {});
@@ -322,7 +344,7 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
 
   const turns = createTurns<SessionInput>({
     run,
-    sign: deps.sign ?? (async () => {}),
+    sign: signThrough,
     recording,
     app: () => current?.title,
     about: () => current ? { exe: current.exe, title: current.title, hwnd: current.hwnd } : undefined,

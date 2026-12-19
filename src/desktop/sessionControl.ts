@@ -6,6 +6,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
+import { isDesktopMode, type DesktopMode } from './mode.ts';
 
 export const SESSION_CONTROL_FILE = 'session-control.json';
 export const SESSION_PREVIEW_CONTROL_FILE = 'session-preview-control.json';
@@ -23,6 +24,14 @@ export interface SessionControlDescriptor {
 export interface SessionControlOperations {
   preview(visible: boolean, fps?: number): Promise<unknown>;
   stop(): Promise<unknown>;
+  setDesktopMode?(mode: DesktopMode): Promise<DesktopModeSwitchResult>;
+  getDesktopMode?(): DesktopMode;
+}
+
+export interface DesktopModeSwitchResult {
+  ok: boolean;
+  desktopMode: DesktopMode;
+  message?: string;
 }
 
 export interface SessionControlServer {
@@ -34,6 +43,8 @@ export interface SessionControlServer {
 export interface SessionControl {
   preview(visible: boolean, fps?: number): Promise<unknown>;
   stop(): Promise<unknown>;
+  setDesktopMode?(mode: DesktopMode): Promise<DesktopModeSwitchResult>;
+  getDesktopMode?(): Promise<DesktopMode>;
 }
 
 function tokenMatches(given: string | undefined, token: string): boolean {
@@ -78,17 +89,42 @@ export async function startSessionControlServer(options: { dataDir: string; cont
   const token = randomBytes(32).toString('hex');
   const descriptorPath = join(options.dataDir, options.fileName ?? SESSION_CONTROL_FILE);
   const server = createServer((req, res) => { void handle(req, res); });
+  let desktopSwitchPending = false;
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method || 'GET').toUpperCase();
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const path = (req.url || '').split('?')[0];
+    if (method !== 'POST' && !(method === 'GET' && path === '/desktop-mode')) { sendJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
     const header = req.headers['authorization'];
     const given = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : undefined;
     if (!tokenMatches(given, token)) { sendJson(res, 401, { ok: false, status: 'unauthorized', message: '未授权的请求：缺少或错误的令牌。' }); return; }
+    if (method === 'GET') {
+      if (typeof options.control.getDesktopMode !== 'function') { sendJson(res, 404, { ok: false, message: 'not found' }); return; }
+      try { sendJson(res, 200, { ok: true, desktopMode: options.control.getDesktopMode() }); }
+      catch (error) { sendJson(res, 500, { ok: false, message: error instanceof Error ? error.message : String(error) }); }
+      return;
+    }
     const parsed = await readJsonBody(req);
     if (!parsed.ok) { sendJson(res, parsed.status, { ok: false, message: parsed.message }); return; }
     if (!isObject(parsed.value)) { sendJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
-    const path = (req.url || '').split('?')[0];
     try {
+      if (path === '/desktop-mode') {
+        const candidate = parsed.value.mode;
+        if (candidate !== 'off' && candidate !== 'background' && candidate !== 'session' && candidate !== 'foreground') {
+          sendJson(res, 400, { ok: false, code: 'bad-mode', message: '桌面模式只能是 off、background、session、foreground。' });
+          return;
+        }
+        if (typeof options.control.setDesktopMode !== 'function') { sendJson(res, 404, { ok: false, message: 'not found' }); return; }
+        if (desktopSwitchPending) { sendJson(res, 409, { ok: false, code: 'busy', message: '正在切换桌面模式，请等当前切换结束。' }); return; }
+        desktopSwitchPending = true;
+        try {
+          const result = await options.control.setDesktopMode(candidate as DesktopMode);
+          if (!result.ok) { sendJson(res, 502, { ok: false, code: 'switch-failed', message: result.message || '切换桌面模式失败。', desktopMode: result.desktopMode }); return; }
+          sendJson(res, 200, { ok: true, desktopMode: result.desktopMode, applied: true, ...(result.message === undefined ? {} : { message: result.message }) });
+        } catch (error) {
+          sendJson(res, 502, { ok: false, code: 'switch-failed', message: error instanceof Error ? error.message : String(error) });
+        } finally { desktopSwitchPending = false; }
+        return;
+      }
       if (path === '/session/preview') {
         if (typeof parsed.value.visible !== 'boolean') { sendJson(res, 400, { ok: false, message: 'visible 必须是布尔值' }); return; }
         const hasFps = parsed.value.fps !== undefined;
@@ -178,6 +214,46 @@ function requestControl(descriptor: SessionControlDescriptor, path: '/session/pr
   });
 }
 
+function requestDesktopMode(descriptor: SessionControlDescriptor, mode: DesktopMode, timeoutMs = 310_000): Promise<DesktopModeSwitchResult> {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify({ mode }), 'utf8');
+    const req = httpRequest({ host: '127.0.0.1', port: descriptor.port, path: '/desktop-mode', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': payload.length, authorization: 'Bearer ' + descriptor.token } }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        let parsed: unknown;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { reject(new Error('桌面模式控制通道返回的不是 JSON。')); return; }
+        if (!isObject(parsed)) { reject(new Error('桌面模式控制通道返回了无效响应。')); return; }
+        if (res.statusCode !== 200 || parsed.ok !== true) { reject(new Error(typeof parsed.message === 'string' ? parsed.message : '桌面模式切换失败。')); return; }
+        if (typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) { reject(new Error('桌面模式控制通道返回了无效模式。')); return; }
+        resolve({ ok: true, desktopMode: parsed.desktopMode as DesktopMode, ...(typeof parsed.message === 'string' ? { message: parsed.message } : {}) });
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('桌面模式控制通道超时。')));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+function requestDesktopModeState(descriptor: SessionControlDescriptor, timeoutMs = 5000): Promise<DesktopMode> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port: descriptor.port, path: '/desktop-mode', method: 'GET', headers: { authorization: 'Bearer ' + descriptor.token } }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        let parsed: unknown;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { reject(new Error('桌面模式控制通道返回的不是 JSON。')); return; }
+        if (!isObject(parsed)) { reject(new Error('桌面模式控制通道返回了无效响应。')); return; }
+        if (res.statusCode !== 200 || parsed.ok !== true || typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) { reject(new Error(typeof parsed.message === 'string' ? parsed.message : '读取桌面模式失败。')); return; }
+        resolve(parsed.desktopMode as DesktopMode);
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('桌面模式控制通道超时。')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 /** 读 dataDir 里的描述符；没有、pid 已死或格式坏都算没有活动子会话（返回 undefined）。 */
 export async function resolveSessionControl(options: { dataDir: string; fileName?: string; timeoutMs?: number }): Promise<SessionControl | undefined> {
   const descriptorPath = join(options.dataDir, options.fileName ?? SESSION_CONTROL_FILE);
@@ -192,6 +268,8 @@ export async function resolveSessionControl(options: { dataDir: string; fileName
   return {
     preview: (visible, fps) => requestControl(descriptor, '/session/preview', fps === undefined ? { visible } : { visible, fps }, options.timeoutMs),
     stop: () => requestControl(descriptor, '/session/stop', { confirm: true }, options.timeoutMs),
+    setDesktopMode: (mode: DesktopMode) => requestDesktopMode(descriptor, mode),
+    getDesktopMode: () => requestDesktopModeState(descriptor),
   };
 }
 

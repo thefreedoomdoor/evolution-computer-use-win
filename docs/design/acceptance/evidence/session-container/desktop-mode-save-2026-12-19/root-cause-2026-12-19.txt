@@ -1,0 +1,1 @@
+desktop-mode.json mtime 2026-12-19T05:17:24.140Z size 29 content {"desktopMode":"background"}\n; CLI child command line includes --desktop background\n

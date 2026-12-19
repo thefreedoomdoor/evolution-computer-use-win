@@ -47,7 +47,12 @@ test('while she acts the partner sees the program\'s own words over the window s
   await s.desktop.act({ action: 'click', x: 10, y: 10 });
   const shown = s.signs().filter(args => args.show);
   assert.ok(shown.length >= 2);
-  for (const args of shown) {
+  // 还没选中窗口时退回全屏胶囊（hwnd:0），文案不带程序名；选中窗口后才是贴着窗口的「DSH正在操作微信」。
+  const windowed = shown.filter(args => args.hwnd !== 0);
+  assert.ok(windowed.length >= 2);
+  assert.equal(shown[0].hwnd, 0);
+  assert.equal(shown[0].text, 'DSH正在操作');
+  for (const args of windowed) {
     assert.equal(args.show, true);
     assert.equal(args.hwnd, WECHAT.hwnd);
     assert.equal(args.text, 'DSH正在操作微信', 'her words never reach the banner: the banner names the program');

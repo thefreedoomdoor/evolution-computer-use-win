@@ -38,7 +38,7 @@
    - `PolicyMode = 'background' | 'session' | 'foreground'`（保持对既有 `app-policies.json` 完全兼容）。
    - 支持按 `exe:` / `app:` / `title:` 将特定程序固定路由到 `session`（例如游戏、Electron 客户端、管理员工具），全局仍保持 `background`。
 3. **CLI / MCP / DSH 插件同步**：
-   - `src/cli.ts`：`--desktop off|background|session|foreground` 与 `desktop-mode.json` 轮询同步。
+   - `src/cli.ts`：`--desktop off|background|session|foreground`；启动时优先采用 `desktop-mode.json` 里保存的模式。设置页的切换经回环控制桥 `POST /desktop-mode`（复用 `session-preview-control.json` 所在端口）即时生效，不再用 0.8 秒文件轮询。
    - `src/plugin.ts`：`PluginConfig.desktopMode`、`bridgeConfig`、`managerConfig` 透传 `session`。
    - `src/tools.ts`：`desktop_mode` 接受 `session`。首次切到 `session` 或需要系统修复/凭据/提权投递时，需显式 `confirm: true`（见 §5 安全门控）。
 

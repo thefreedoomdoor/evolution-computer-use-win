@@ -167,7 +167,7 @@ evolution-computer-use-win [init|serve|resume|routines|status|trace <export|dist
 ├─ init-report.json          最近一次完整 init 报告（另有 init-report.md）
 ├─ startup-report.json       最近一次启动扫描与自测结果
 ├─ selftest/                 自测截图
-├─ desktop-mode.json         DSH 插件写入，每 0.8 秒读取一次
+├─ desktop-mode.json         DSH 插件写入；设置页切换时经回环控制桥即时生效，启动时以它为准
 ├─ session-control.json      子会话运行时的回环控制端口与令牌
 ├─ activity.json             浮窗内容，由 DSH 插件写入
 ├─ activity-settings.json    浮窗的位置、大小、不透明度、锁定
@@ -378,7 +378,7 @@ Agent 在回复或桌面工具报错里明确请用户「切到前台模式」�
 | `<data>/init-report.json` / `.md` | 最近一次完整 `init` 的报告。 |
 | `<data>/startup-report.json` | 最近一次自动启动扫描与自测的结果。 |
 | `<data>/selftest/` | 自测过程中截的图。 |
-| `<data>/desktop-mode.json` | DSH 插件固定写到 `~/.evolution-computer-use/desktop-mode.json`，`--data` 不会移动它；服务每 0.8 秒读一次。 |
+| `<data>/desktop-mode.json` | DSH 插件固定写到 `~/.evolution-computer-use/desktop-mode.json`，`--data` 不会移动它；设置页切换经回环控制桥（`session-preview-control.json` 的 `POST /desktop-mode`）即时生效并同步写回该文件，服务启动时优先采用文件里保存的模式。 |
 | `<data>/session-control.json` | 仅在子会话运行期间存在：127.0.0.1 回环控制端口的地址与随机令牌（原子写入，会话结束即删）。 |
 | `<data>/activity.json` | 浮窗显示的内容，插件写到同一个固定目录；要让服务读别处，设 `EVOCU_ACTIVITY_FILE`。 |
 | `<data>/activity-settings.json` | 浮窗的位置、大小、不透明度与锁定，由插件在固定目录里读写。 |

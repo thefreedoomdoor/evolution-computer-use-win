@@ -1,0 +1,4 @@
+typecheck: exit 0
+build: exit 0
+git diff --check: exit 0 output=""
+full test: 822 tests / 820 pass / 0 fail / 2 skipped / 50020.2749 ms exit 0

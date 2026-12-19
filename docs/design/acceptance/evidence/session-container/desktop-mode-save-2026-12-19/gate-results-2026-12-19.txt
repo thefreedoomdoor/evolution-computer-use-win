@@ -1,0 +1,7 @@
+desktop-mode save — 2026-12-19 gate results
+baseline 90fed9d
+typecheck: node node_modules/typescript/bin/tsc --noEmit -> exit 0
+build: rmSync(lib) + node node_modules/typescript/bin/tsc -p tsconfig.build.json -> exit 0
+npm test: 751 tests / 749 pass / 0 fail / 2 skipped / 34915.8206 ms -> exit 0
+targeted: tests/pluginRoutes.test.ts tests/desktopMode.test.ts -> 25 tests / 25 pass / 0 fail / 287.3436 ms -> exit 0
+git diff --check -> exit 0 (no output)

@@ -378,12 +378,17 @@ export function createSettingsApi(options) {
 
   // --- 路由 ---------------------------------------------------------------
 
-  function readRoute(req, res) {
+  async function readRoute(req, res) {
     if ((req.method || 'GET').toUpperCase() !== 'GET') {
       writeJson(res, 405, { ok: false, message: 'method not allowed' });
       return;
     }
-    writeJson(res, 200, { ok: true, value: { desktopMode: currentMode(), overlay: currentOverlay() } });
+    let runtimeMode;
+    try {
+      const control = await sessionControlOf();
+      if (control && typeof control.getDesktopMode === 'function') runtimeMode = await control.getDesktopMode();
+    } catch { /* runtime mode is optional; the saved mode still answers the settings page */ }
+    writeJson(res, 200, { ok: true, value: { desktopMode: currentMode(), overlay: currentOverlay(), ...(runtimeMode === undefined ? {} : { runtimeMode }) } });
   }
 
   async function setRoute(req, res) {
@@ -429,6 +434,29 @@ export function createSettingsApi(options) {
       writeJson(res, 400, { ok: false, message: 'mode 只能是 off、background、session、foreground' });
       return;
     }
+    let control;
+    try { control = await sessionControlOf(); } catch { control = undefined; }
+    if (control && typeof control.setDesktopMode === 'function') {
+      let result;
+      try { result = await control.setDesktopMode(mode); }
+      catch (error) {
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        if (code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENOENT') {
+          try { writeMode(mode); } catch { /* saved-only fallback also writes below */ }
+          writeJson(res, 200, { ok: true, value: { desktopMode: mode, overlay: currentOverlay(), transport: 'saved-only' } });
+          return;
+        }
+        writeJson(res, 502, { ok: false, message: '切换桌面模式失败：' + messageOf(error) });
+        return;
+      }
+      if (!result || result.ok !== true) {
+        writeJson(res, 502, { ok: false, message: (result && result.message) || '切换桌面模式失败。', ...(result && result.desktopMode ? { desktopMode: result.desktopMode } : {}) });
+        return;
+      }
+      try { writeMode(mode); } catch (error) { console.error('[evolution-desktop-mode] 写模式文件失败：', error); }
+      writeJson(res, 200, { ok: true, value: { desktopMode: result.desktopMode || mode, overlay: currentOverlay(), transport: 'control' } });
+      return;
+    }
     try {
       writeMode(mode);
     } catch (error) {
@@ -436,7 +464,7 @@ export function createSettingsApi(options) {
       writeJson(res, 500, { ok: false, message: '写入模式文件失败' });
       return;
     }
-    writeJson(res, 200, { ok: true, value: { desktopMode: mode, overlay: currentOverlay() } });
+    writeJson(res, 200, { ok: true, value: { desktopMode: mode, overlay: currentOverlay(), transport: 'saved-only' } });
   }
 
   async function appearanceRoute(req, res) {
