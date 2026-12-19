@@ -17,10 +17,10 @@
 
 | 门禁 | 结果 | 日志 |
 | --- | --- | --- |
-| typecheck | exit 0 | `docs/design/acceptance/evidence/2026-12-07-uia/uia-tc-1796630266962.log` |
-| build | exit 0 | `docs/design/acceptance/evidence/2026-12-07-uia/uia-build-1796630266962.log` |
-| 专项 `tests/desktopUia.test.ts tests/desktopUiaInput.test.ts` | 15/15 pass，0 fail，8188.4ms（真实窗口用例 8073.97ms，17 条检查） | `docs/design/acceptance/evidence/2026-12-07-uia/uia-tests9-1796630236068.tap` |
-| 全量 `npm test` | 237 tests / 235 pass / 0 fail / 2 skipped / 8785.0ms | `docs/design/acceptance/evidence/2026-12-07-uia/uia-full-1796630287637.tap` |
+| typecheck | exit 0 | （日志证据 `uia-tc-1796630266962.log` 已清理） |
+| build | exit 0 | （日志证据 `uia-build-1796630266962.log` 已清理） |
+| 专项 `tests/desktopUia.test.ts tests/desktopUiaInput.test.ts` | 15/15 pass，0 fail，8188.4ms（真实窗口用例 8073.97ms，17 条检查） | （日志证据 `uia-tests9-1796630236068.tap` 已清理） |
+| 全量 `npm test` | 237 tests / 235 pass / 0 fail / 2 skipped / 8785.0ms | （日志证据 `uia-full-1796630287637.tap` 已清理） |
 
 专项前八轮失败与修复均在夹具内：`AddArgument($sync)` 缺失导致窗口 ready 永假（180s ETIMEDOUT）、PS 5.1 无 `StandardInputEncoding`、未拆 `{id,data}` 回复、stdin 非 UTF-8 导致中文乱码、select 观测方式错（WinForms 的 SelectionItemPattern.Select 不触发托管 SelectedIndexChanged）、`Write-Output` 的 NOTE 污染失败原因、夹具内 `exit` 关键字被宿主改写（`exit 42` → 2）。最后一类改用 `[Console]::Out.Flush(); [Environment]::Exit(n)`。
 
