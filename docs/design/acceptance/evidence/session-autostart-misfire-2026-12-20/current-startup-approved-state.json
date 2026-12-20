@@ -1,0 +1,177 @@
+{
+  "checkedAt": "2026-12-20T13:37:28.3330970+08:00",
+  "runCount": 23,
+  "startupFolderCount": 4,
+  "startupFolder": [
+    {
+      "name": "Watt Toolkit.lnk",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "Ollama.lnk",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "MEGAsync.lnk",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "SAO Utils.lnk",
+      "hex": "020000000000000000000000"
+    }
+  ],
+  "run": [
+    {
+      "name": "MicrosoftEdgeAutoLaunch_2146953A26C14202B295ADB050D6FA43",
+      "hex": "03000000bfb2ce0e3eeadb01"
+    },
+    {
+      "name": "OneDrive",
+      "hex": "030000007e7a96b50210db01"
+    },
+    {
+      "name": "QQNT",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "Steam",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "Wechat",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "BaiduYunDetect",
+      "hex": "0300000039bac333ab2edb01"
+    },
+    {
+      "name": "Thunder",
+      "hex": "03000000121b4135ab2edb01"
+    },
+    {
+      "name": "EpicGamesLauncher",
+      "hex": "03000000388bb0773f38db01"
+    },
+    {
+      "name": "DoudouAI",
+      "hex": "030000006def1613e216db01"
+    },
+    {
+      "name": "EADM",
+      "hex": "03000000da948749f529db01"
+    },
+    {
+      "name": "Mathworks Service Host",
+      "hex": "0300000052ca1927ab2edb01"
+    },
+    {
+      "name": "Docker Desktop",
+      "hex": "030000000000000000000000"
+    },
+    {
+      "name": "夸克网盘",
+      "hex": "03000000adb187802775db01"
+    },
+    {
+      "name": "RiotClient",
+      "hex": "03000000e5efda335c78db01"
+    },
+    {
+      "name": "KOOK",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "UWST_Agent",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "Ditto",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "红叶",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "GameViewer",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "MCHOSE HUB Watcher",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "sesvc",
+      "hex": "030000005b7d50628584dd01"
+    },
+    {
+      "name": "Feishu",
+      "hex": "020000000000000000000000"
+    },
+    {
+      "name": "gitport-github",
+      "hex": "020000000000000000000000"
+    }
+  ],
+  "runValues": [
+    {
+      "name": "Steam",
+      "value": "\"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent"
+    },
+    {
+      "name": "Wechat",
+      "value": "\"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe\" -autorun"
+    },
+    {
+      "name": "EpicGamesLauncher",
+      "value": "\"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe\" -silent -launchcontext=boot"
+    },
+    {
+      "name": "夸克网盘",
+      "value": "C:\\Program Files (x86)\\quark-cloud-drive\\QuarkCloudDrive.exe --launch-from=loginitem"
+    },
+    {
+      "name": "Docker Desktop",
+      "value": "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"
+    },
+    {
+      "name": "Ditto",
+      "value": "D:\\Program Files\\Ditto\\Ditto.exe"
+    },
+    {
+      "name": "QQNT",
+      "value": "\"C:\\Program Files\\Tencent\\QQNT\\QQ.exe\" /background"
+    },
+    {
+      "name": "Mathworks Service Host",
+      "value": "\"C:\\Users\\freezingcold\\AppData\\Local\\MathWorks\\ServiceHost\\v2026.5.0.3\\bin\\win64\\MathWorksServiceHost.exe\" service --realm-id companion@prod@production"
+    },
+    {
+      "name": "MCHOSE HUB Watcher",
+      "value": "\"C:\\Program Files\\MCHOSE HUB\\MCHOSE HUB Watcher.exe\""
+    },
+    {
+      "name": "sesvc",
+      "value": "\"D:\\360se6\\Application\\components\\sesvc\\sesvc.exe\" /b:1 /c:1"
+    },
+    {
+      "name": "GameViewer",
+      "value": "\"C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe\" --auto-run"
+    },
+    {
+      "name": "electron.app.Bitwarden",
+      "value": "\"C:\\Program Files\\Bitwarden\\Bitwarden.exe\" --autostart"
+    },
+    {
+      "name": "gitport-github",
+      "value": "\"E:\\download\\gitport\\gitport-github.exe\" -tray"
+    },
+    {
+      "name": "magpie",
+      "value": "\"D:\\magpie\\magpie.exe\" tray"
+    }
+  ],
+  "sessionAutostartDir": "C:\\Users\\freezingcold\\.evolution-computer-use\\session-autostart",
+  "sessionAutostartFiles": []
+}

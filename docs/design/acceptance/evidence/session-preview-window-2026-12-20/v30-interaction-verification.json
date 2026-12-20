@@ -1,0 +1,39 @@
+{
+  "checkedAt": "2026-12-20T08:07:11.408Z",
+  "window": {
+    "processId": 31532,
+    "hwnd": 2819320,
+    "title": "DSH sub-session preview"
+  },
+  "method": "PostMessage/SendMessage WM_LBUTTONDOWN(0x0201) → WM_MOUSEMOVE(0x0200) → WM_LBUTTONUP(0x0202) to the window's own child HWND (same messages a real click delivers to a WinForms window)",
+  "results": [
+    {
+      "case": "drag by custom title bar",
+      "targetHwnd": 1248880,
+      "targetClass": "WindowsForms10.STATIC.app.0.33c586c_r8_ad1",
+      "before": "20,20-1300,820",
+      "after": "77,63-1357,863",
+      "pass": true,
+      "note": "上一进程 10756 / hwnd1181144"
+    },
+    {
+      "case": "close by custom X button",
+      "targetHwnd": 5508800,
+      "targetClass": "WindowsForms10.BUTTON.app.0.33c586c_r8_ad1",
+      "before": "process 10756 alive",
+      "after": "process 10756 gone; session-control.json and owned-child-sessions.json removed",
+      "pass": true,
+      "note": "Form.Close() → FormClosing → preview-hidden → 临时预览会话停止"
+    },
+    {
+      "case": "resize by bottom-right grip",
+      "targetHwnd": 8980746,
+      "targetClass": "WindowsForms10.Window.8.app.0.3ac1af_r8_ad1",
+      "before": "20,20-1300,820",
+      "after": "20,20-1334,872",
+      "pass": true,
+      "note": "new preview session 9, host proc 31532 hwnd 2819320"
+    }
+  ],
+  "note": "合成鼠标事件（SetCursorPos+mouse_event）在本自动化会话不送达该窗口（GetForegroundWindow 变 0、坐标不变），不能作为行为证据；因此用窗口自己收到的 WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP 验证自绘 chrome 的处理器。"
+}

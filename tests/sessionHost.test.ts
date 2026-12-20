@@ -115,6 +115,30 @@ test('child-session-host.ps1: credential ladder and warm-reuse primitives are pr
   }
 });
 
+test('child-session-host.ps1: preview window is borderless with its own drag bar, close button and resize grip', () => {
+  assert.equal(SCRIPT_SOURCE.includes('FormBorderStyle]::None'), true);
+  assert.equal(SCRIPT_SOURCE.includes('FormBorderStyle]::Sizable'), false);
+  for (const needle of ['ChromeDragStart', 'ChromeDragMove', 'ChromeDragEnd', 'ChromeGrip', 'SizeNWSE', 'ChromeClose.Add_Click', '$script:Form.Close()']) {
+    assert.equal(SCRIPT_SOURCE.includes(needle), true, needle);
+  }
+});
+
+test('child-session-host.ps1: chrome input polls GetAsyncKeyState because the connected RDP ActiveX swallows button messages', () => {
+  for (const needle of ['GetAsyncKeyState', 'ChildSessionInput', 'ChromeWatch', 'ChromeUpTicks', 'ChromeAction.Kind -eq \'drag\'', 'ChromeAction.Kind -eq \'resize\'', '$script:ChromeWatch.Start()']) {
+    assert.equal(SCRIPT_SOURCE.includes(needle), true, needle);
+  }
+  assert.equal(SCRIPT_SOURCE.includes('if ($null -eq $script:ChromeAction)'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$script:ChromeWatch.Interval = 20'), true);
+});
+
+test('child-session-host.ps1: chrome drag release comes from a WH_MOUSE_LL button hook instead of a sampled key state', () => {
+  for (const needle of ['ChildSessionMouseState', 'SetWindowsHookEx(14', 'public static volatile int Down', 'if (m == 0x0201) Down = 1; else if (m == 0x0202) Down = 0;']) {
+    assert.equal(SCRIPT_SOURCE.includes(needle), true, needle);
+  }
+  assert.equal(SCRIPT_SOURCE.includes('if ([ChildSessionMouseState]::Installed) { $down = [ChildSessionMouseState]::Down -ne 0 } else { $down = ([ChildSessionInput]::GetAsyncKeyState(1) -band 0x8000) -ne 0 }'), true);
+  assert.ok(SCRIPT_SOURCE.indexOf('ChildSessionMouseState]::Install()') < SCRIPT_SOURCE.indexOf('$script:ChromeWatch.Start()'));
+});
+
 class FakeHost implements SessionHostChild {
   readonly written: string[] = [];
   readonly lineListeners = new Set<(line: string) => void>();
@@ -410,6 +434,31 @@ test('createSessionHost: preview, status, disconnect lifecycle', async () => {
     assert.equal(error.message, SESSION_HOST_NOT_READY_MESSAGE);
     return true;
   });
+  host.dispose();
+});
+
+test('createSessionHost: preview-hidden event clears previewVisible without disconnecting', async () => {
+  const fake = new FakeHost();
+  const host = createSessionHost({ spawnHost: () => fake, connectTimeoutMs: 1000 });
+  await connectHost(host, fake, { childSessionId: 12, termServiceProcessId: 888 });
+  const events: SessionHostEvent[] = [];
+  host.onEvent((event) => events.push(event));
+
+  const previewPending = host.preview(true);
+  await flush();
+  const previewMessage = fake.messages()[1]!;
+  fake.emit({ v: 1, id: previewMessage.id, ok: true, command: 'preview', visible: true });
+  assert.deepEqual(await previewPending, { visible: true });
+  assert.equal(host.getSnapshot().previewVisible, true);
+
+  fake.emit({ v: 1, event: 'preview-hidden' });
+  await waitFor(() => events.some((event) => event.type === 'preview-hidden'));
+  const hidden = events.find((event) => event.type === 'preview-hidden');
+  if (hidden === undefined || hidden.type !== 'preview-hidden') throw new Error('missing preview-hidden event');
+  assert.equal(hidden.snapshot.previewVisible, false);
+  assert.equal(host.getSnapshot().previewVisible, false);
+  assert.equal(host.getSnapshot().state, 'ready');
+  assert.equal(events.some((event) => event.type === 'disconnect'), false);
   host.dispose();
 });
 

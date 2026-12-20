@@ -1,0 +1,27 @@
+{
+  "task": "v32",
+  "checkedAt": "2026-12-20T09:10:29.026Z",
+  "problem": "v31 修好后用户报告：拖动后窗口移动状态无法消除，窗口一直跟随鼠标",
+  "rootCause": {
+    "finding": "v31 的拖动释放完全依赖 20ms Timer 对 GetAsyncKeyState(1) 的瞬时采样加 ChromeUpTicks 3 tick 防抖；它不接收真正鼠标松开事件。GetAsyncKeyState 是异步键状态，与窗口消息不同步；用户现场松手后采样没有回到 0 时，$script:ChromeUpTicks 被反复清零，$script:ChromeAction 永远保持 drag，每 tick 的 Form.Location 赋值让窗口一直跟着光标。",
+    "syntheticAttempt": "setcursor+mouse_event 的简单 drag / 20步连续 drag / 快速 click / 100x20ms 采样 GetAsyncKeyState 后都正常释放（nonzero_count=0），未能在本机合成输入复现用户现场，故改由事件源消除对采样的依赖。"
+  },
+  "fix": {
+    "file": "scripts/child-session-host.ps1",
+    "summary": "在 v31 轮询块前 Add-Type ChildSessionMouseState 并 Install 一个 WH_MOUSE_LL 低级鼠标钩子 (SetWindowsHookEx(14))；callback: 0x0201 WM_LBUTTONDOWN -> Down=1, 0x0202 WM_LBUTTONUP -> Down=0。$down 优先 = [ChildSessionMouseState]::Down -ne 0，未装上才 fallback 原 GetAsyncKeyState 轮询。原 timer/3tick 防抖/drag/resize/close 状态机保留。"
+  },
+  "manualVerification": {
+    "session20": "hwnd 5507940, start 20,20,1300,820",
+    "afterDrag": "80,60,1360,860",
+    "afterUpAndFreeMove": "80,60,1360,860 (不再跟随)",
+    "afterResize": "80,60,1440,900",
+    "afterClose": "session-control.json 消失，host pid 40472 退出；session ended"
+  },
+  "checks": {
+    "typecheckExit": 0,
+    "targeted": "124 tests / 124 pass / 0 fail / 0 skipped / 3193.3ms",
+    "gitDiffCheckExit": 0,
+    "fullTests": "816 tests / 814 pass / 0 fail / 2 skipped / 39031.9ms / FULL_EXIT=0"
+  },
+  "hookTest": "WH_MOUSE_LL hook: 按下一段日志为 1（5 个 20ms tick），松开后回 0"
+}

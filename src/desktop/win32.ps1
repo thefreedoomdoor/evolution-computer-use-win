@@ -1225,6 +1225,8 @@ public static class Sign {
   static HookProc hook;
   static IntPtr target = IntPtr.Zero;
   static bool active;
+  /** Whether the full-screen edge glow is drawn with a windowless sign; the sub-session banner turns it off. */
+  static bool showGlow = true;
   static string name = "", hint = "", stopText = "", stoppedText = "";
   /** Where the button is on the capsule, for the click; empty once the agent has been stopped. */
   static Rectangle button = Rectangle.Empty;
@@ -1566,6 +1568,7 @@ public static class Sign {
     h["signPosition"] = stylePosition; h["signAlign"] = styleAlign;
     h["signWidth"] = styleWidth; h["signHeight"] = styleHeight;
     h["signVisible"] = active;
+    h["signGlow"] = glow != null && glow.Visible;
     h["cursorVisible"] = pointerVisible;
     var cursor = new Hashtable();
     cursor["x"] = pointerBounds.X; cursor["y"] = pointerBounds.Y; cursor["width"] = pointerBounds.Width; cursor["height"] = pointerBounds.Height;
@@ -1644,6 +1647,12 @@ public static class Sign {
   /** A soft blue glow with rounded corners just around the window; kept just above it, so under whatever covers it. */
   static void Follow() {
     FollowPointer();
+    if (!showGlow) {
+      if (glow.Visible) glow.Hide();
+      glowAt = Rectangle.Empty;
+      if (active && target == IntPtr.Zero) SetWindowPos(capsule.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+      return;
+    }
     RECT r;
     int spread = S(9);
     // No window: foreground mode, where the agent has the whole screen; the glow runs just inside its edge.
@@ -1730,15 +1739,17 @@ public static class Sign {
     capsule.BeginInvoke(work);
   }
 
-  public static void Show(long hwnd, string who, string help, string stop, string stopped, string styleJson) {
+  public static void Show(long hwnd, string who, string help, string stop, string stopped, string styleJson, bool withGlow) {
     OnUi(delegate {
       fade.Stop();
       var next = new IntPtr(hwnd);
+      showGlow = withGlow;
       if (next != target) { glow.Hide(); glowAt = Rectangle.Empty; target = next; }
+      if (!showGlow) { glow.Hide(); glowAt = Rectangle.Empty; }
       if (next != pointerTarget) { if (pointerVisible) HidePointer(); pointerTarget = next; }
       if (pointerVisible) { pointerFade.Stop(); pointerFade.Start(); }
       // Set every time: the elevated helper's first sign is on the whole screen, which is no change from where it starts.
-      glow.TopMost = target == IntPtr.Zero;
+      glow.TopMost = target == IntPtr.Zero && showGlow;
       name = who; hint = help; stopText = stop; stoppedText = stopped;
       ApplyStyle(styleJson);
       if (!active) lastEscape = 0;
@@ -1765,7 +1776,9 @@ public static class Sign {
       if ($a.style -is [string]) { $styleJson = [string]$a.style }
       else { $styleJson = ConvertTo-Json -InputObject $a.style -Compress -Depth 8 }
     }
-    [Sign]::Show([long]$a.hwnd, [string]$a.text, [string]$a.hint, [string]$a.stop, [string]$a.stopped, $styleJson)
+    $withGlow = $true
+    if ($null -ne $a.glow) { $withGlow = [bool]$a.glow }
+    [Sign]::Show([long]$a.hwnd, [string]$a.text, [string]$a.hint, [string]$a.stop, [string]$a.stopped, $styleJson, $withGlow)
   } else { [Sign]::Hide() }
   return @{}
 }

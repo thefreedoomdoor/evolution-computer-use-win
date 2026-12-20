@@ -1,0 +1,17 @@
+[
+  {
+    "name": "QQNT",
+    "startupApproved": "02-00-00-00-00-00-00-00-00-00-00-00",
+    "firstByte": 2
+  },
+  {
+    "name": "Steam",
+    "startupApproved": "02-00-00-00-00-00-00-00-00-00-00-00",
+    "firstByte": 2
+  },
+  {
+    "name": "Wechat",
+    "startupApproved": "02-00-00-00-00-00-00-00-00-00-00-00",
+    "firstByte": 2
+  }
+]

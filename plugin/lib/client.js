@@ -352,9 +352,11 @@ window.__ModuleLoader__.load({
     }
 
     // 子会话环境自检 / 一键修复（POST 前必须有用户确认）/ 预览开关与帧率 / 一键停下。
-    function SessionPanel() {
+    function SessionPanel(props) {
+      const mode = props && props.mode;
       const [report, setReport] = react.useState(null);
-      const [busy, setBusy] = react.useState(false);
+      // 首屏就当作检查中：环境探测要跑约 1.7 秒，期间 running 还不知道，不能拿初始的 false 去弹确认框。
+      const [busy, setBusy] = react.useState(true);
       const [error, setError] = react.useState('');
       const [notice, setNotice] = react.useState('');
       const [asking, setAsking] = react.useState(false);
@@ -381,7 +383,7 @@ window.__ModuleLoader__.load({
         alive.current = true;
         check();
         return () => { alive.current = false; };
-      }, []);
+      }, [mode]);
 
       const repair = () => {
         setAsking(false); setBusy(true); setError(''); setNotice('');
@@ -443,10 +445,19 @@ window.__ModuleLoader__.load({
       const requestPreview = () => {
         if (preview) { togglePreview(false); return; }
         if (fps === 0) { togglePreview(true); return; }
+        // 状态还没查完时点击不弹确认框（按钮此时也禁用）；等结果回来再点。
+        if (busy) return;
         if (!running) { setConfirmPreview(true); return; }
         togglePreview(true);
       };
       const confirmOpenPreview = () => { setConfirmPreview(false); togglePreview(true); };
+      // 确认框已弹出后才查清「其实有运行中的子会话」：收掉确认框，直接兑现刚才的打开预览。
+      react.useEffect(() => {
+        if (confirmPreview && running && !busy) {
+          setConfirmPreview(false);
+          togglePreview(true);
+        }
+      }, [confirmPreview, running, busy]);
       const findings = diagnosis && Array.isArray(diagnosis.findings) ? diagnosis.findings : [];
       return h(
         Card,
@@ -469,7 +480,7 @@ window.__ModuleLoader__.load({
             },
           },
             SESSION_PREVIEW_FPS_OPTIONS.map((value) => h('option', { key: value, value: String(value), style: selectOptionStyle }, value === 0 ? '0（不预览）' : String(value) + ' fps'))),
-          h('button', { type: 'button', style: buttonStyle, onClick: requestPreview }, preview ? '关闭预览' : '打开预览'),
+          h('button', { type: 'button', style: buttonStyle, disabled: busy && !preview, onClick: requestPreview }, preview ? '关闭预览' : '打开预览'),
           h('button', { type: 'button', style: buttonStyle, onClick: stopSession }, '一键停下')
         ),
         diagnosis
@@ -676,7 +687,7 @@ window.__ModuleLoader__.load({
             )
           )
         ),
-        h(SessionPanel)
+        h(SessionPanel, { mode })
       );
 
       if (compact) {

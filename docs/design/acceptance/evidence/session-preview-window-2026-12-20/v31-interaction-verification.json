@@ -1,0 +1,35 @@
+{
+  "task": "v31",
+  "checkedAt": "2026-12-20T08:56:49.711Z",
+  "problem": "v30 自绘 chrome 之后，子会话预览窗仍无法用真实鼠标移动、缩放、关闭",
+  "rootCause": {
+    "finding": "连接后的 RDP ActiveX 让该窗口收不到 WM_LBUTTONDOWN/WM_LBUTTONUP（WinForms 消息过滤器只看到 WM_MOUSEMOVE），v30 的 Add_MouseDown 自绘 chrome 处理器对真实鼠标从不触发",
+    "evidence": [
+      "真实 mouse_event down→move→up: foreground 从 Edge 266076 变为预览窗口 1904308，但 rect 不变 20,20,1300,820，GetGUIThreadInfo capture=0",
+      "WinForms Application.AddMessageFilter 在点击期间只记到一条 200 h=5050148 w=1 l=655640 (WM_MOUSEMOVE)；无 0x201/0x202",
+      "直接 PostMessage 标题 label 460124 WM_LBUTTONDOWN + WM_MOUSEMOVE + WM_LBUTTONUP → rect 20,20,1300,820 变 80,60,1360,860（自绘 handler 本身没坏）",
+      "最小 WinForms 普通 Form + Label 用真 mouse_event: MouseDown/Move/Up 日志齐全",
+      "最小 WinForms + 未连接 MsTscAx.MsTscAx.10: 真 mouse_event 同様に MouseDown 正常 (artifacts/mouse-rdp-test.log)",
+      "IsWindowEnabled=true, WM_NCHITTEST(400,80)=HTCLIENT(1), token integrity 全 Medium 8192 (排除 UIPI)"
+    ]
+  },
+  "fix": {
+    "file": "scripts/child-session-host.ps1",
+    "summary": "不用依赖会被 RDP ActiveX 吞掉的 MouseDown 消息，改 20ms WinForms Timer 轮询 GetAsyncKeyState(1)+Cursor.Position 驱动 drag/resize/close；带 3 tick 的释放防抖（GetAsyncKeyState 偶尔短暂读 0，防误释放/重入）",
+    "insertedAfter": "$script:ChromeTitle.Add_MouseUp($script:ChromeDragEnd)"
+  },
+  "manualVerification": {
+    "sequence": "session17 hwnd 3935766: drag→resize→close in one command",
+    "start": "20,20,1300,820",
+    "afterDrag": "80,60,1360,860",
+    "afterResize": "80,60,1440,900",
+    "afterClose": "session-control.json 消失、DSH sub-session preview 进程退出",
+    "earlier": "session14 单独 drag 20,20 → 80,60,1360,860；单独 resize → 1450,900；session15 默认坐标点 X → CLOSECALL 成功",
+    "preFixDebugLog": "artifacts/chrome-poll-debug.log（v31 过程中临时采集，含防抖前的异常序列）"
+  },
+  "checks": {
+    "typecheckExit": 0,
+    "targeted": "123 tests / 123 pass / 0 fail / 0 skipped / 3115.5ms",
+    "gitDiffCheckExit": 0
+  }
+}

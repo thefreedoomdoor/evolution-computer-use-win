@@ -1,0 +1,30 @@
+{
+  "checkedAt": "2026-12-19T20:45:56.9982715+08:00",
+  "desktopMode": {
+    "desktopMode": "background"
+  },
+  "ownedExists": false,
+  "autostartFiles": [],
+  "states": [
+    "Steam=02",
+    "Wechat=02",
+    "Ditto=02",
+    "QQNT=02",
+    "MCHOSE HUB Watcher=02",
+    "GameViewer=02",
+    "electron.app.Bitwarden=none",
+    "gitport-github=02",
+    "magpie=none",
+    "EpicGamesLauncher=03",
+    "夸克网盘=03",
+    "Docker Desktop=03",
+    "Mathworks Service Host=03",
+    "sesvc=03"
+  ],
+  "sessions": [
+    "SESSIONNAME USERNAME ID STATE TYPE DEVICE",
+    "services 0 Disc",
+    ">console thefreedomdoor 1 Active",
+    "rdp-tcp 65537 Listen"
+  ]
+}

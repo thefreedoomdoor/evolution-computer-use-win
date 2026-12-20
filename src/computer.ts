@@ -22,7 +22,7 @@ import { loadIndex, resolveApp } from './apps/index.ts';
 import { runInit, hasInitReport, indexMissing, type InitOptions, type InitReport, type InitSessionEnvCheck } from './init.ts';
 import { probeSessionEnv, type SessionEnvReport } from './desktop/sessionEnv.ts';
 import { createSessionHost, SESSION_HOST_DEFAULT_HEIGHT, SESSION_HOST_DEFAULT_WIDTH, type SessionHost } from './desktop/sessionHost.ts';
-import { createSessionDesktop, sessionAppLabel, type SessionDesktop, type SessionHelper } from './desktop/session.ts';
+import { createSessionDesktop, type SessionDesktop, type SessionHelper } from './desktop/session.ts';
 import { createMainDesktopSign, type MainDesktopSign } from './desktop/sessionBanner.ts';
 import { deliverSessionHelper, type SessionHelperDelivery, type SessionHelperRequest, type SessionLaunchLink, type SessionLaunchPipe } from './desktop/sessionLauncher.ts';
 import {
@@ -39,7 +39,7 @@ import {
 } from './desktop/sessionPreview.ts';
 import { createSessionTracker, enumerateWindowsOtherSessions, logoffWindowsSession, type EnumerateOtherSessions, type LogoffSession, type SessionTracker } from './desktop/sessionTracker.ts';
 import { startSessionControlServer, type SessionControlServer } from './desktop/sessionControl.ts';
-import { beginAutostartIsolation, endAutostartIsolation, recoverStaleAutostartStores, type AutostartDeps } from './desktop/sessionAutostart.ts';
+import { beginSessionStartupGuard, enumerateAutostartEntries, planSessionStartupGuard, type StartupGuardDeps, type SessionStartupGuardPlan } from './desktop/sessionStartupGuard.ts';
 
 /** A helper as the module uses it; only foreground mode's is started ahead of use. */
 type Hands = Pick<DesktopDriver, 'call' | 'running' | 'stop'> & Partial<Pick<DesktopDriver, 'start'>>;
@@ -166,8 +166,8 @@ export interface ComputerUseOptions {
   sessionUserSid?: string;
   /** 子会话闲置多久自动清理（毫秒）；默认 5 分钟。 */
   sessionIdleMs?: number;
-  /** 仅供测试注入：子会话登录时的开机自启隔离（脚本执行器、时钟、进程存活与开机时间）。 */
-  sessionAutostartDeps?: AutostartDeps;
+  /** 仅供测试注入：子会话登录时的启动项看护（只读枚举 + 在子会话内清理启动项进程；绝不改开机自启设置）。 */
+  sessionAutostartDeps?: StartupGuardDeps;
   /** 仅供测试注入：子会话存续期间画在主桌面上的横幅；默认走主桌面的辅助进程。 */
   sessionSign?: MainDesktopSign;
 }
@@ -224,6 +224,14 @@ export function createComputerUse(options: ComputerUseOptions) {
     idleTimer?: ReturnType<typeof setTimeout>;
   };
   let sessionUse: SessionUse | undefined;
+  /** 子会话登录后的启动项看护：只在子会话内清理被启动项拉起的进程，不写任何开机自启设置。 */
+  let sessionStartupGuard: { stop: () => void } | undefined;
+  function stopSessionStartupGuard(): void {
+    const active = sessionStartupGuard;
+    if (!active) return;
+    sessionStartupGuard = undefined;
+    try { active.stop(); } catch (error) { options.log?.(`停止子会话启动项看护失败：${errorText(error)}`); }
+  }
   let sessionControlServer: SessionControlServer | undefined;
   /** 正在进行的 startSession：并发调用共用同一个 Promise，只 connect 一次。 */
   let sessionStarting: Promise<string | undefined> | undefined;
@@ -267,8 +275,8 @@ export function createComputerUse(options: ComputerUseOptions) {
   const sessionMocked = () => Boolean(options.sessionHost || options.sessionDeliver);
   const resolveSessionEnumerate = (): EnumerateOtherSessions => options.sessionEnumerate ?? (sessionMocked() ? () => [] : enumerateWindowsOtherSessions);
   const resolveSessionLogoff = (): LogoffSession => options.sessionLogoff ?? (sessionMocked() ? () => false : logoffWindowsSession);
-  /** 开机自启隔离的参数：测试注入优先；假宿主下未注入就完全不碰真实注册表；生产路径用真 PowerShell。 */
-  const autostartDeps = (): AutostartDeps | undefined => {
+  /** 启动项看护的参数：测试注入优先；假宿主下未注入就完全不碰真实进程枚举；生产路径用真 PowerShell。 */
+  const autostartDeps = (): StartupGuardDeps | undefined => {
     if (options.sessionAutostartDeps) return options.sessionAutostartDeps;
     if (sessionMocked()) return undefined;
     return {};
@@ -310,9 +318,10 @@ export function createComputerUse(options: ComputerUseOptions) {
   async function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
     sessionEpoch += 1;
     const current = sessionUse;
-    if (!current) return;
+    if (!current) { stopSessionStartupGuard(); return; }
     clearSessionIdle();
     sessionUse = undefined;
+    stopSessionStartupGuard();
     const controlServer = sessionControlServer;
     sessionControlServer = undefined;
     if (controlServer) { try { await controlServer.close(); } catch { /* ignore */ } }
@@ -420,8 +429,8 @@ export function createComputerUse(options: ComputerUseOptions) {
     const epoch = sessionEpoch;
     const aborted = () => sessionEpoch !== epoch;
     const ABORTED_MESSAGE = '子会话启动被中止：已经收到停止请求。';
-    const isolationDeps = autostartDeps();
-    let autostartId: string | undefined;
+    const startupGuardDeps = autostartDeps();
+    let startupGuardPlan: SessionStartupGuardPlan | undefined;
     try { mkdirSync(options.dataDir, { recursive: true }); } catch { /* 让后面的投递报真实错误 */ }
     let host: SessionHost | undefined;
     let preview: SessionPreviewController | undefined;
@@ -434,19 +443,11 @@ export function createComputerUse(options: ComputerUseOptions) {
       if (host) await releaseSessionHost(host);
     };
       try {
-        if (isolationDeps) {
-          // 登录前先临时禁用当前用户的开机自启项（QQ/微信等），登录完成/失败后再恢复；遗留快照先恢复。
+        if (startupGuardDeps) {
           try {
-            const recovered = recoverStaleAutostartStores({ dataDir: options.dataDir, ...isolationDeps });
-            for (const event of recovered.events) options.log?.(`启动时恢复上一次遗留的开机自启项：${event}`);
-            for (const fault of recovered.faults) options.log?.(fault);
-            if (recovered.faults.length > 0) faults.set('session-autostart', recovered.faults[0]);
-            else faults.clear('session-autostart');
-          } catch (error) { options.log?.(`恢复遗留开机自启失败：${errorText(error)}`); }
-          const begun = beginAutostartIsolation({ dataDir: options.dataDir, sessionId: 'pending', ...isolationDeps });
-          autostartId = begun.id;
-          if (begun.summary) options.log?.(begun.summary);
-          for (const warning of begun.warnings) options.log?.(warning);
+            startupGuardPlan = planSessionStartupGuard(enumerateAutostartEntries(startupGuardDeps));
+            for (const warning of startupGuardPlan.warnings) options.log?.(warning);
+          } catch (error) { options.log?.(`子会话启动项扫描失败：${errorText(error)}`); }
         }
         const activeHost = options.sessionHost ?? createSessionHost({});
         host = activeHost;
@@ -485,14 +486,26 @@ export function createComputerUse(options: ComputerUseOptions) {
       });
       if (typeof activeHost.onEvent === 'function') {
         unbindHostEvent = activeHost.onEvent((event) => {
-          if (event.type === 'disconnect' && sessionUse?.host === activeHost) {
+          if (sessionUse?.host !== activeHost) return;
+          if (event.type === 'disconnect' || event.type === 'preview-hidden') {
             try { activePreview.disable(); } catch { /* ignore */ }
+          }
+          if (event.type === 'preview-hidden') {
+            if (sessionUse.previewOnly) {
+              setImmediate(() => { if (sessionUse?.host === activeHost) void stopSession('preview').catch(() => {}); });
+            } else {
+              touchSession();
+            }
           }
         });
       }
       if (aborted()) { await releaseLocal(); return ABORTED_MESSAGE; }
       tracker.recordSession(connection.childSessionId);
       const entry: SessionUse = { host: activeHost, helper: linkedHelper, desktop, tracker, preview: activePreview, unbindHostEvent, sessionId: connection.childSessionId, explicit, previewOnly };
+      if (startupGuardPlan && startupGuardDeps) {
+        try { sessionStartupGuard = beginSessionStartupGuard(connection.childSessionId, startupGuardPlan, startupGuardDeps); }
+        catch (error) { options.log?.(`子会话启动项看护没起来：${errorText(error)}`); }
+      }
       sessionUse = entry;
       touchSession();
       let controlServer: SessionControlServer | undefined;
@@ -507,11 +520,11 @@ export function createComputerUse(options: ComputerUseOptions) {
       } catch (error) { options.log?.(`子会话控制桥没起来：${errorText(error)}`); }
       if (sessionEpoch !== epoch || sessionUse !== entry) {
         if (controlServer) { try { await controlServer.close(); } catch { /* ignore */ } }
+        stopSessionStartupGuard();
         return ABORTED_MESSAGE;
       }
       if (controlServer) sessionControlServer = controlServer;
-      // 子会话已经接好：先让用户在主桌面上看到「正在子会话中操作」，再放工具表。
-      await signSessionBanner(true, sessionAppLabel(desktop.about()));
+      // 子会话已经接好：只放工具表。横幅等第一个真正操作的动作由 turns 的 sign 点亮。
       options.onToolsChanged?.();
       return undefined;
     } catch (error) {
@@ -522,18 +535,6 @@ export function createComputerUse(options: ComputerUseOptions) {
         await closeSessionBanner();
       }
       return errorText(error);
-    } finally {
-      if (autostartId) {
-        try {
-          const restored = endAutostartIsolation({ dataDir: options.dataDir, id: autostartId, ...isolationDeps });
-          if (restored.summary) options.log?.(restored.summary);
-          for (const warning of restored.warnings) options.log?.(warning);
-          if (restored.fault) faults.set('session-autostart', restored.fault);
-          else faults.clear('session-autostart');
-        } catch (error) {
-          options.log?.(`恢复开机自启失败：${errorText(error)}`);
-        }
-      }
     }
   }
 
@@ -875,7 +876,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     }),
     /** Brings the agent's browser window forward, for the user to log in or watch. */
     show: () => browser.show(),
-    stop: () => { browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
+    stop: () => { stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
 /** 审计里的 action：工具名加上这次用的参数；中文说法在 audit.ts 那边生成。 */

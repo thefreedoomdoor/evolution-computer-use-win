@@ -1,0 +1,85 @@
+{
+  "checkedAt": "2026-12-19T20:44:49.7945186+08:00",
+  "desktopMode": {
+    "desktopMode": "session"
+  },
+  "owned": {
+    "sessionId": 9,
+    "bootTimeUtc": 1797657010695
+  },
+  "snapshotFile": "autostart-1797684200499-10452-f86de452.json",
+  "snapshotState": "active",
+  "snapshotSessionId": "pending",
+  "items": [
+    {
+      "name": "Steam",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent"
+    },
+    {
+      "name": "Wechat",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe\" -autorun"
+    },
+    {
+      "name": "Ditto",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "D:\\Program Files\\Ditto\\Ditto.exe"
+    },
+    {
+      "name": "QQNT",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files\\Tencent\\QQNT\\QQ.exe\" /background"
+    },
+    {
+      "name": "MCHOSE HUB Watcher",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files\\MCHOSE HUB\\MCHOSE HUB Watcher.exe\""
+    },
+    {
+      "name": "GameViewer",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe\" --auto-run"
+    },
+    {
+      "name": "electron.app.Bitwarden",
+      "approvedBefore": null,
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"C:\\Program Files\\Bitwarden\\Bitwarden.exe\" --autostart"
+    },
+    {
+      "name": "gitport-github",
+      "approvedBefore": "AgAAAAAAAAAAAAAA",
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"E:\\download\\gitport\\gitport-github.exe\" -tray"
+    },
+    {
+      "name": "magpie",
+      "approvedBefore": null,
+      "approvedNow": "03 00 00 00 00 00 00 00 00 00 00 00",
+      "runValuePresent": true,
+      "runValue": "\"D:\\magpie\\magpie.exe\" tray"
+    }
+  ],
+  "sessions": [
+    "SESSIONNAME USERNAME ID STATE TYPE DEVICE",
+    "services 0 Disc",
+    ">console thefreedomdoor 1 Active",
+    "7a78855482a04fa781dc#0 thefreedomdoor 9 Active",
+    "rdp-tcp 65537 Listen"
+  ]
+}

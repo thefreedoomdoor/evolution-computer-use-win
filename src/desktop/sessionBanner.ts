@@ -2,6 +2,7 @@
 // 子会话模式的主桌面提示（G4）：切到子会话后，原机（主桌面）仍要显示
 // 「DSH 正在子会话中操作 {app}」。子会话里的输入、截图都落在子会话桌面，
 // 这条横幅走主桌面 helper 的 sign 命令：hwnd:0 是全屏顶部胶囊（和 screen 模式同一条路），
+// 但 glow:false 只要胶囊、不要全屏边缘光框（用户：“原桌面为什么会有一个框”）。
 // 不抢焦点、不改用户的前台窗口。显隐只由子会话存续决定，不因每个动作闪。
 import { bannerText, readAppearance } from '../appearance.ts';
 
@@ -20,7 +21,7 @@ export function createMainDesktopSign(deps: MainDesktopSignDeps): MainDesktopSig
     try {
       const banner = readAppearance().banner;
       const args: Record<string, unknown> = show
-        ? { show: true, hwnd: 0, text: bannerText(app, { mode: 'session', task }), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner }
+        ? { show: true, hwnd: 0, text: bannerText(app, { mode: 'session', task }), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner, glow: false }
         : { show: false };
       await deps.call('sign', args);
       deps.signFault?.(undefined);

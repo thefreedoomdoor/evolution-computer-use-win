@@ -1,0 +1,36 @@
+{
+  "checkedAt": "2026-12-20T05:37:54.084Z",
+  "scope": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run and StartupFolder",
+  "current": {
+    "runCount": 23,
+    "startupFolderCount": 4,
+    "enabledRun": 11,
+    "disabledRun": 12,
+    "startupFolderEnabled": 4
+  },
+  "baseline": "docs/design/acceptance/evidence/session-container/realtime-mode-verify-2026-12-19/g3-00-startup-approved-run-before.json",
+  "comparison": {
+    "sameMultiset": true,
+    "byteExact": true,
+    "note": "23/23 StartupApproved\\Run 值的十六进制（含时间戳字节）与 2026-12-19 改动前基线完全相同；StartupFolder 4 项全部 02（该基线未采集 StartupFolder，但与 12-19 after-stop-restore-check 的 4 项 02 一致）。"
+  },
+  "v20ActiveSessionEvidence": {
+    "file": "docs/design/acceptance/evidence/session-autostart-lifetime-2026-12-19/fresh-session-registry-check.json",
+    "checkedAt": "2026-12-19T20:44:49.7945186+08:00",
+    "changedCount": 9,
+    "changedNames": [
+      "Steam",
+      "Wechat",
+      "Ditto",
+      "QQNT",
+      "MCHOSE HUB Watcher",
+      "GameViewer",
+      "electron.app.Bitwarden",
+      "gitport-github",
+      "magpie"
+    ],
+    "note": "子会话 9 运行时这 9 项的 StartupApproved\\Run 值为 03 00...（其中 7 项原值 AgAAAAAAAAAAAAAA=02，2 项原本无值）；20:45:56 停止后已由 endAutostartIsolation 恢复/删除（after-stop-restore-check.json）。"
+  },
+  "action": "当前 23 项和 4 项均与原始基线一致，没有仍被关闭的残留项；无需再次写注册表。已留此比对记录。",
+  "result": "restored-verified-no-residual"
+}

@@ -4,7 +4,7 @@
 // and one show / one hide across the session lifetime (including failed starts).
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_APPEARANCE, bannerText, forgetAppearance, readAppearance } from '../src/appearance.ts';
@@ -42,7 +42,7 @@ test('the main-desktop sign shows the session banner full-screen (hwnd:0) with t
   const sign = createMainDesktopSign({ call: async (op, args = {}) => { calls.push([op, args]); return {}; }, signFault: text => faults.push(text) });
   await sign(true, '记事本');
   const banner = readAppearance().banner;
-  assert.deepEqual(calls[0], ['sign', { show: true, hwnd: 0, text: 'DSH 正在子会话中操作 记事本', hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner }]);
+  assert.deepEqual(calls[0], ['sign', { show: true, hwnd: 0, text: 'DSH 正在子会话中操作 记事本', hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner, glow: false }]);
   assert.equal(faults.at(-1), undefined);
   await sign(false);
   assert.deepEqual(calls[1], ['sign', { show: false }]);
@@ -146,13 +146,15 @@ function makeComputer(t: TestContext, extra: Record<string, unknown> = {}, hostO
   return { computer, fakes, signs, dataDir };
 }
 
-test('starting the session shows the main-desktop banner once without an app, and stopping hides it exactly once', async (t) => {
+test('switching to session mode shows no banner; the first real action shows it and stopping hides it exactly once', async (t) => {
   const { computer, signs } = makeComputer(t);
   const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
   assert.equal(started.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
-  assert.deepEqual(signs, [{ show: true, app: undefined, task: undefined }]);
+  assert.equal(signs.length, 0, 'switching to session mode alone must not show the banner');
+  await computer.call('desktop', { action: 'shot', app: '记事本' });
+  assert.ok(signs.some(sign => sign.show), 'the first real action shows the banner');
   await computer.call('desktop_mode', { mode: 'off' });
-  assert.deepEqual(signs.slice(1), [{ show: false, app: undefined, task: undefined }]);
+  assert.deepEqual(signs.at(-1), { show: false, app: undefined, task: undefined });
   await computer.call('desktop_mode', { mode: 'off' });
   assert.equal(signs.filter(sign => !sign.show).length, 1, 'a second off never hides twice');
 });
@@ -176,13 +178,18 @@ test('a failed session start leaves no banner behind and never shows one', async
   assert.deepEqual(signs, []);
 });
 
-test('a start that succeeds and then fails on tools-changed still hides the banner', async (t) => {
-  let hideCount = 0;
+test('a start that succeeds and then fails on tools-changed leaves no banner behind', async (t) => {
   const { computer, signs } = makeComputer(t, { onToolsChanged: () => { if (computer.desktopMode() === 'session') throw new Error('tools changed listener broke'); } });
   const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
   assert.match(started.text, /tools changed listener broke/);
-  assert.equal(signs.filter(sign => sign.show).length, 1);
-  assert.equal(signs.filter(sign => !sign.show).length, 1);
-  hideCount = signs.filter(sign => !sign.show).length;
-  assert.equal(hideCount, 1);
+  assert.deepEqual(signs, [], 'nothing was shown, so there is nothing to hide');
+});
+
+test('the sub-session banner asks for the capsule only: windowless sign glow is off while the helper default stays on', () => {
+  const source = readFileSync(new URL('../src/desktop/win32.ps1', import.meta.url), 'utf8');
+  assert.match(source, /static bool showGlow = true;/);
+  assert.match(source, /public static void Show\(long hwnd, string who, string help, string stop, string stopped, string styleJson, bool withGlow\)/);
+  assert.match(source, /glow\.TopMost = target == IntPtr\.Zero && showGlow;/);
+  assert.match(source, /\$withGlow = \$true\n\s*if \(\$null -ne \$a\.glow\) \{ \$withGlow = \[bool\]\$a\.glow \}/);
+  assert.match(source, /if \(!showGlow\) \{ glow\.Hide\(\); glowAt = Rectangle\.Empty; \}/);
 });

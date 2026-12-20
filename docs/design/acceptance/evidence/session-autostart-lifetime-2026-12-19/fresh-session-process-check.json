@@ -1,0 +1,217 @@
+{
+  "checkedAt": "2026-12-19T20:45:41.4806316+08:00",
+  "sessionId": 9,
+  "processes": [
+    {
+      "name": "avpui",
+      "id": 4164,
+      "start": "20:43:34"
+    },
+    {
+      "name": "conhost",
+      "id": 22348,
+      "start": ""
+    },
+    {
+      "name": "crashpad_handler",
+      "id": 29072,
+      "start": ""
+    },
+    {
+      "name": "csrss",
+      "id": 26984,
+      "start": ""
+    },
+    {
+      "name": "ctfmon",
+      "id": 35788,
+      "start": "20:43:39"
+    },
+    {
+      "name": "dwm",
+      "id": 45344,
+      "start": ""
+    },
+    {
+      "name": "explorer",
+      "id": 22940,
+      "start": "20:43:29"
+    },
+    {
+      "name": "fontdrvhost",
+      "id": 36808,
+      "start": ""
+    },
+    {
+      "name": "GameViewerServer",
+      "id": 27616,
+      "start": ""
+    },
+    {
+      "name": "NahimicAPO4Volume",
+      "id": 13648,
+      "start": "20:43:29"
+    },
+    {
+      "name": "nvcontainer",
+      "id": 34656,
+      "start": "20:43:29"
+    },
+    {
+      "name": "nvcontainer",
+      "id": 37524,
+      "start": "20:43:29"
+    },
+    {
+      "name": "nvcontainer",
+      "id": 47312,
+      "start": ""
+    },
+    {
+      "name": "NVDisplay.Container",
+      "id": 46388,
+      "start": ""
+    },
+    {
+      "name": "powershell",
+      "id": 45636,
+      "start": ""
+    },
+    {
+      "name": "rdpclip",
+      "id": 31684,
+      "start": "20:43:29"
+    },
+    {
+      "name": "RuntimeBroker",
+      "id": 47052,
+      "start": "20:43:32"
+    },
+    {
+      "name": "SearchHost",
+      "id": 38732,
+      "start": "20:43:32"
+    },
+    {
+      "name": "ShellHost",
+      "id": 36388,
+      "start": "20:43:29"
+    },
+    {
+      "name": "sihost",
+      "id": 41284,
+      "start": "20:43:29"
+    },
+    {
+      "name": "smartscreen",
+      "id": 46836,
+      "start": "20:43:55"
+    },
+    {
+      "name": "StartMenuExperienceHost",
+      "id": 31700,
+      "start": "20:43:32"
+    },
+    {
+      "name": "svchost",
+      "id": 47900,
+      "start": "20:43:29"
+    },
+    {
+      "name": "svchost",
+      "id": 37360,
+      "start": "20:45:29"
+    },
+    {
+      "name": "svchost",
+      "id": 19272,
+      "start": "20:43:29"
+    },
+    {
+      "name": "svchost",
+      "id": 28340,
+      "start": "20:43:31"
+    },
+    {
+      "name": "svchost",
+      "id": 12060,
+      "start": "20:43:32"
+    },
+    {
+      "name": "svchost",
+      "id": 1244,
+      "start": "20:43:29"
+    },
+    {
+      "name": "svchost",
+      "id": 18256,
+      "start": "20:43:29"
+    },
+    {
+      "name": "SystrayComponent",
+      "id": 17440,
+      "start": "20:43:54"
+    },
+    {
+      "name": "TabTip",
+      "id": 42112,
+      "start": "20:43:39"
+    },
+    {
+      "name": "taskhostw",
+      "id": 41676,
+      "start": "20:43:29"
+    },
+    {
+      "name": "TextInputHost",
+      "id": 46712,
+      "start": "20:43:42"
+    },
+    {
+      "name": "ThrottleStop",
+      "id": 3940,
+      "start": ""
+    },
+    {
+      "name": "winlogon",
+      "id": 19556,
+      "start": ""
+    }
+  ],
+  "serviceSpawnedHelpers": [
+    {
+      "name": "ThrottleStop.exe",
+      "pid": 3940,
+      "parent": "svchost.exe",
+      "parentPid": 2704,
+      "created": "2026-12-19T20:43:29.937302+08:00",
+      "path": null
+    },
+    {
+      "name": "GameViewerServer.exe",
+      "pid": 27616,
+      "parent": "GameViewerService.exe",
+      "parentPid": 5908,
+      "created": "2026-12-19T20:43:30.545058+08:00",
+      "path": null
+    },
+    {
+      "name": "avpui.exe",
+      "pid": 4164,
+      "parent": "avp.exe",
+      "parentPid": 5744,
+      "created": "2026-12-19T20:43:34.17254+08:00",
+      "path": null
+    },
+    {
+      "name": "SystrayComponent.exe",
+      "pid": 17440,
+      "parent": "sihost.exe",
+      "parentPid": 41284,
+      "created": "2026-12-19T20:43:54.587897+08:00",
+      "path": "C:\\Program Files\\WindowsApps\\ControlCenter3_5.17.49.10_x64__h329z55cwnj8g\\Win32\\SystrayComponent.exe"
+    }
+  ],
+  "runKeyProgramsPresent": [],
+  "runKeyProgramsPresentNote": "GameViewerServer is spawned by GameViewerService (session 0), not the disabled GameViewer Run entry"
+}

@@ -1,23 +1,23 @@
 #requires -Version 5.1
 <#
-session-autostart.ps1 - G3 child-session autostart isolation helper.
+session-startup-guard.ps1 - v24 read-only child-session startup guard.
 
   -Action enumerate  Read-only report of user autostart sources plus machine
                      sources, scheduled tasks and auto services.
-  -Action disable    Write the StartupApproved disabled flag for the supplied
-                     item list (HKCU StartupApproved only).
-  -Action restore    Write back the original StartupApproved bytes, or delete
-                     only the StartupApproved value this module created.
+  -Action watch      Poll processes in one Windows session (SessionId) and
+                     stop only processes whose name/path matches a target.
 
-Safety: never deletes a Run/RunOnce value or a Startup folder file; never
-writes to services or scheduled tasks.
+Never writes the registry, startup folders, services or scheduled tasks.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('enumerate', 'disable', 'restore')]
+    [ValidateSet('enumerate', 'watch')]
     [string]$Action,
-    [string]$PayloadBase64 = ''
+    [string]$PayloadBase64 = '',
+    [int]$SessionId = 0,
+    [int]$WindowMs = 20000,
+    [int]$PollMs = 200
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +27,6 @@ $script:HkcuRunOnceKey = 'Software\Microsoft\Windows\CurrentVersion\RunOnce'
 $script:HkcuApprovedRunKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $script:HkcuApprovedStartupFolderKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'
 $script:MachineWowRunKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
-$script:ApprovedKeys = @($script:HkcuApprovedRunKey, $script:HkcuApprovedStartupFolderKey)
 
 function Write-JsonResult {
     param($Payload)
@@ -145,81 +144,74 @@ function Get-AutostartEnumerate {
     }
 }
 
-function Read-PayloadItems {
-    if ([string]::IsNullOrWhiteSpace($PayloadBase64)) { throw 'PayloadBase64 is required' }
+function Get-WatchTargets {
+    if ([string]::IsNullOrWhiteSpace($PayloadBase64)) { return @() }
     $json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PayloadBase64))
     $payload = $json | ConvertFrom-Json
     if ($null -eq $payload) { return @() }
-    $items = $payload.items
-    if ($null -eq $items) { return @() }
-    return @($items)
+    return @($payload.targets)
 }
 
-function Invoke-DisableAction {
-    $results = @()
-    try { $items = @(Read-PayloadItems) } catch {
-        Write-JsonResult ([ordered]@{ ok = $false; action = 'disable'; error = $_.Exception.Message })
-        return
+function Test-ProcessTarget {
+    param($Process, $Targets)
+    $pathText = ''
+    try { $pathText = [string]$Process.Path } catch { }
+    $leaf = ''
+    if (-not [string]::IsNullOrWhiteSpace($pathText)) {
+        try { $leaf = [System.IO.Path]::GetFileName($pathText).ToLowerInvariant() } catch { }
     }
-    foreach ($item in $items) {
-        $entry = @{ id = [string]$item.id; ok = $false; error = $null }
-        try {
-            $sub = Read-ApprovedSubKey ([string]$item.approvedKey)
-            if ($null -eq $sub) { throw 'approvedKey is not an allowed StartupApproved subkey' }
-            $valueName = [string]$item.approvedName
-            if ([string]::IsNullOrWhiteSpace($valueName)) { throw 'approvedName is required' }
-            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
-            if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub) }
-            if ($null -eq $key) { throw 'cannot open StartupApproved key' }
-            try {
-                $bytes = [byte[]]::new(12)
-                $bytes[0] = 3
-                $key.SetValue($valueName, $bytes, [Microsoft.Win32.RegistryValueKind]::Binary)
-            } finally { $key.Close() }
-            $entry.ok = $true
-        } catch { $entry.error = $_.Exception.Message }
-        $results += $entry
+    $pname = [string]$Process.ProcessName
+    foreach ($t in $Targets) {
+        foreach ($n in @($t.names)) {
+            $nameText = [string]$n
+            if ($nameText.Length -eq 0) { continue }
+            if ($leaf -ne '' -and $leaf -eq $nameText.ToLowerInvariant()) { return [string]$t.id }
+            $stem = $nameText.ToLowerInvariant()
+            if ($stem.EndsWith('.exe')) { $stem = $stem.Substring(0, $stem.Length - 4) }
+            if ($pname.ToLowerInvariant() -eq $stem) { return [string]$t.id }
+        }
     }
-    Write-JsonResult ([ordered]@{ ok = $true; action = 'disable'; results = @($results); warnings = @() })
+    return $null
 }
 
-function Invoke-RestoreAction {
-    $results = @()
-    try { $items = @(Read-PayloadItems) } catch {
-        Write-JsonResult ([ordered]@{ ok = $false; action = 'restore'; error = $_.Exception.Message })
+function Invoke-WatchAction {
+    $targets = @()
+    try { $targets = @(Get-WatchTargets) } catch {
+        Write-JsonResult ([ordered]@{ ok = $false; action = 'watch'; error = $_.Exception.Message })
         return
     }
-    foreach ($item in $items) {
-        $entry = @{ id = [string]$item.id; ok = $false; error = $null }
+    if ($SessionId -le 0) {
+        Write-JsonResult ([ordered]@{ ok = $false; action = 'watch'; error = 'SessionId is required' })
+        return
+    }
+    $killed = @()
+    $seen = @{}
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(0, $WindowMs))
+    while ($true) {
         try {
-            $sub = Read-ApprovedSubKey ([string]$item.approvedKey)
-            if ($null -eq $sub) { throw 'approvedKey is not an allowed StartupApproved subkey' }
-            $valueName = [string]$item.approvedName
-            if ([string]::IsNullOrWhiteSpace($valueName)) { throw 'approvedName is required' }
-            $before = $item.approvedBefore
-            if ($null -eq $before -or [string]::IsNullOrEmpty([string]$before)) {
-                $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
-                if ($null -ne $key) {
-                    try { $key.DeleteValue($valueName, $false) } finally { $key.Close() }
-                }
-            } else {
-                $bytes = [Convert]::FromBase64String([string]$before)
-                $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
-                if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub) }
-                if ($null -eq $key) { throw 'cannot open StartupApproved key' }
-                try { $key.SetValue($valueName, $bytes, [Microsoft.Win32.RegistryValueKind]::Binary) } finally { $key.Close() }
+            foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+                try { if ([int]$p.SessionId -ne $SessionId) { continue } } catch { continue }
+                $pidNow = [int]$p.Id
+                if ($seen.ContainsKey($pidNow)) { continue }
+                $targetId = Test-ProcessTarget $p $targets
+                if ($null -eq $targetId) { continue }
+                $entry = [ordered]@{ pid = $pidNow; name = [string]$p.ProcessName; targetId = $targetId }
+                try {
+                    Stop-Process -Id $pidNow -Force -ErrorAction Stop
+                    $seen[$pidNow] = $true
+                    $killed += $entry
+                } catch { }
             }
-            $entry.ok = $true
-        } catch { $entry.error = $_.Exception.Message }
-        $results += $entry
+        } catch { }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds ([Math]::Max(50, $PollMs))
     }
-    Write-JsonResult ([ordered]@{ ok = $true; action = 'restore'; results = @($results); warnings = @() })
+    Write-JsonResult ([ordered]@{ ok = $true; action = 'watch'; sessionId = $SessionId; killed = @($killed) })
 }
 
 try {
     if ($Action -eq 'enumerate') { Write-JsonResult (Get-AutostartEnumerate) }
-    elseif ($Action -eq 'disable') { Invoke-DisableAction }
-    elseif ($Action -eq 'restore') { Invoke-RestoreAction }
+    elseif ($Action -eq 'watch') { Invoke-WatchAction }
 } catch {
     Write-JsonResult ([ordered]@{ ok = $false; error = $_.Exception.Message })
 }

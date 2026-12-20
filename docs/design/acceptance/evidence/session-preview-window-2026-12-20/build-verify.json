@@ -1,0 +1,19 @@
+{
+  "checkedAt": "2026-12-20T07:21:54.379Z",
+  "buildExit": 0,
+  "log": "build.log",
+  "files": [
+    {
+      "path": "lib/desktop/sessionHost.js",
+      "size": 22075,
+      "previewHiddenOccurrences": 2,
+      "nodeCheckExit": 0
+    },
+    {
+      "path": "lib/computer.js",
+      "size": 53808,
+      "previewHiddenOccurrences": 2,
+      "nodeCheckExit": 0
+    }
+  ]
+}

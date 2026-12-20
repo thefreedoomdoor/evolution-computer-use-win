@@ -13,7 +13,6 @@ import { STOPPED } from './desktop/turns.ts';
 import { INSTRUCTIONS } from './instructions.ts';
 import { serveMcp } from './mcp/server.ts';
 import { SESSION_PREVIEW_CONTROL_FILE, startSessionControlServer } from './desktop/sessionControl.ts';
-import { recoverStaleAutostartStores } from './desktop/sessionAutostart.ts';
 import { startThoughtOverlay } from './desktop/overlay.ts';
 import { auditRecordsToJsonl, decodeTrace } from './trace/codec.ts';
 import type { AuditRecord } from './trace/codec.ts';
@@ -279,12 +278,6 @@ async function serve(options: Options): Promise<void> {
     { name: 'evolution-computer-use-win', version: version(), instructions: options.lazy ? `${INSTRUCTIONS}\n\n（工具分两批：先用 computer_use 说明要操作的程序或网站，加载全部工具——page_*、procedure_*、desktop；加载后会通知你重新列举。）` : INSTRUCTIONS },
     options.lazy ? { lazy: { bootstrap: ['computer_use', 'desktop_mode'], expandOn: ['computer_use', 'desktop_mode'] } } : undefined);
 
-  // 上次进程异常退出遗留的开机自启快照：CLI 一起来先恢复（和模式无关）。
-  try {
-    const recovered = recoverStaleAutostartStores({ dataDir: options.data });
-    for (const event of recovered.events) log(`启动时恢复上一次遗留的开机自启项：${event}`);
-    for (const fault of recovered.faults) log(fault);
-  } catch (error) { log(`恢复遗留开机自启失败：${errorText(error)}`); }
   // 设置页保存的选择优先于 --desktop 的默认值：插件每次启动都会把 Config 的 desktopMode 当 --desktop 传进来，
   // 若照用它就会把用户上次在设置页选好的模式文件覆写成默认的 background。
   const mode = startupDesktopMode(options.data, options.desktop as DesktopMode);

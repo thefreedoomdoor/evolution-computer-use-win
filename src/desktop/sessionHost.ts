@@ -94,7 +94,8 @@ export interface SessionHostDisconnectResult {
 
 export type SessionHostEvent =
   | { type: 'state'; snapshot: SessionHostSnapshot }
-  | { type: 'disconnect'; snapshot: SessionHostSnapshot; disconnect: SessionHostDisconnectInfo };
+  | { type: 'disconnect'; snapshot: SessionHostSnapshot; disconnect: SessionHostDisconnectInfo }
+  | { type: 'preview-hidden'; snapshot: SessionHostSnapshot };
 
 export type SessionHostListener = (event: SessionHostEvent) => void;
 
@@ -388,6 +389,12 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
           : '子会话宿主返回了失败。';
         entry.reject(new SessionHostError(code, message));
       }
+      return;
+    }
+    if (parsed.event === 'preview-hidden') {
+      snapshot.previewVisible = false;
+      snapshot.updatedAt = now();
+      emit({ type: 'preview-hidden', snapshot: getSnapshot() });
       return;
     }
     if (parsed.event === 'disconnect') {

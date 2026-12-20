@@ -1,0 +1,29 @@
+{
+  "checkedAt": "2026-12-20T06:02:54.749Z",
+  "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\session-startup-guard.ps1 -Action enumerate",
+  "exitCode": 0,
+  "outputChars": 13127,
+  "keys": [
+    "ok",
+    "warnings",
+    "userRun",
+    "userRunOnce",
+    "userStartupFolder",
+    "approvedRun",
+    "approvedStartupFolder",
+    "machineRun",
+    "machineRunOnce",
+    "machineStartupFolder",
+    "scheduledTasks",
+    "services",
+    "uwpStartupTasks"
+  ],
+  "candidates": 1,
+  "note": "Windows PowerShell 5.1 实际执行 enumerate 成功；只读，不改注册表。",
+  "watchSmoke": {
+    "checkedAt": "2026-12-20T06:04:14.809Z",
+    "command": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\session-startup-guard.ps1 -Action watch -SessionId 1 -WindowMs 100 -PollMs 50",
+    "exitCode": 0,
+    "output": "{\"ok\":true,\"action\":\"watch\",\"sessionId\":1,\"killed\":[]}"
+  }
+}

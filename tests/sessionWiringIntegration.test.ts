@@ -23,11 +23,16 @@ function sessionFakes() {
     record: [] as number[], clear: [] as number[],
     cleanup: [] as { activeId: number | null | undefined; others: unknown[]; logoffIsFn: boolean }[],
   };
+  const eventListeners: Array<(event: any) => void> = [];
   const host = {
     connect: async () => { calls.connect++; return { childSessionId: 4242, credentialLevel: 'basic', termServiceProcessId: 7, reused: false }; },
     disconnect: async () => { calls.disconnect++; },
     dispose: () => { calls.dispose++; },
-    preview: async () => ({}), status: () => ({}), getSnapshot: () => ({}), onEvent: () => () => {},
+    preview: async () => ({}), status: () => ({}), getSnapshot: () => ({}),
+    onEvent: (listener: (event: any) => void) => {
+      eventListeners.push(listener);
+      return () => { const at = eventListeners.indexOf(listener); if (at >= 0) eventListeners.splice(at, 1); };
+    },
   };
   const writes: string[] = [];
   const ops: Array<[string, Record<string, unknown>]> = [];
@@ -59,7 +64,7 @@ function sessionFakes() {
       return [];
     },
   };
-  return { calls, host, link, delivery, tracker, writes, ops };
+  return { calls, host, link, delivery, tracker, writes, ops, eventListeners };
 }
 
 function makeComputer(t: TestContext, extra: Record<string, unknown> = {}) {
@@ -202,6 +207,33 @@ test('closing the preview keeps an explicit session running', async (t) => {
   assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
   await waitFor(() => fakes.calls.clear.length === 1, 'ui stop cleanup');
   assert.equal(computer.desktopMode(), 'off');
+});
+
+test('preview-hidden from the child host closes the temporary preview and stops its session', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  assert.equal(fakes.eventListeners.length, 1);
+  fakes.eventListeners[0]!({ type: 'preview-hidden', snapshot: {} });
+  await waitFor(() => fakes.calls.clear.length === 1, 'preview-hidden cleanup');
+  assert.equal(computer.desktopMode(), 'off');
+  assert.equal(fakes.calls.clear[0], 4242);
+  assert.equal(fakes.calls.disconnect, 1);
+  assert.equal(fakes.calls.dispose, 1);
+});
+
+test('preview-hidden from the child host keeps an explicit session running', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.running, true);
+  fakes.eventListeners[0]!({ type: 'preview-hidden', snapshot: {} });
+  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  assert.equal(computer.desktopMode(), 'session');
+  assert.equal(fakes.calls.clear.length, 0);
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
+  await waitFor(() => fakes.calls.clear.length === 1, 'ui stop cleanup');
 });
 
 test('an explicitly chosen session mode survives the idle threshold', async (t) => {

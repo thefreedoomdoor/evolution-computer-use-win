@@ -14,6 +14,7 @@
 #   {"v":1,"id":1,"ok":true,"command":"connect","state":"ready","childSessionId":4,...}
 #   {"v":1,"id":1,"ok":false,"command":"connect","errorCode":"CREDENTIAL_CANCELLED","message":"..."}
 #   {"v":1,"event":"disconnect","reasonCode":516,"message":"..."}
+#   {"v":1,"event":"preview-hidden"}
 #
 # Auxiliary read-only entry point:
 #   powershell -File child-session-host.ps1 -Action describe
@@ -337,6 +338,10 @@ $script:TermServiceProcessId = 0
 $script:Stopping = $false
 $script:LastConnectError = ''
 $script:Reused = $false
+$script:PreviewLastLocation = $null
+$script:AllowFormClose = $false
+$script:ChromeDrag = $null
+$script:ChromeResize = $null
 
 function Write-JsonLine {
     param($Value)
@@ -393,8 +398,13 @@ function Initialize-RdpControl {
     # progIDs are the fallback ladder (MsTscAx.MsTscAx.10 -> 11 -> 12 -> 9).
     $script:Rdp = New-ChildSessionAxHost
     $script:Form = New-Object System.Windows.Forms.Form
-    $script:Form.Text = 'evolution-computer-use child session host'
+    $script:Form.Text = 'DSH sub-session preview'
+    # The DoEvents message loop gives this borderless window no usable
+    # non-client hit-test, so the title bar and resize grip below are our own
+    # controls: drag them with ordinary client mouse events.
     $script:Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $script:Form.MinimizeBox = $false
+    $script:Form.MinimumSize = New-Object System.Drawing.Size(640, 480)
     $script:Form.ShowInTaskbar = $false
     $script:Form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
     $script:Form.Location = New-Object System.Drawing.Point(-32000, -32000)
@@ -403,6 +413,182 @@ function Initialize-RdpControl {
     $script:Form.Opacity = 0
     $script:Form.Controls.Add($script:Rdp)
     $script:Rdp.Dock = [System.Windows.Forms.DockStyle]::Fill
+
+    $script:Chrome = New-Object System.Windows.Forms.Panel
+    $script:Chrome.Dock = [System.Windows.Forms.DockStyle]::Top
+    $script:Chrome.Height = 32
+    $script:Chrome.BackColor = [System.Drawing.Color]::FromArgb(244, 244, 244)
+    $script:ChromeTitle = New-Object System.Windows.Forms.Label
+    $script:ChromeTitle.Text = 'DSH sub-session preview'
+    $script:ChromeTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $script:ChromeTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $script:ChromeTitle.Padding = New-Object System.Windows.Forms.Padding(10, 0, 0, 0)
+    $script:ChromeClose = New-Object System.Windows.Forms.Button
+    $script:ChromeClose.Text = 'X'
+    $script:ChromeClose.Width = 40
+    $script:ChromeClose.Dock = [System.Windows.Forms.DockStyle]::Right
+    $script:ChromeClose.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $script:ChromeClose.TabStop = $false
+    $script:ChromeClose.Add_Click({ $script:Form.Close() })
+    $script:Chrome.Controls.Add($script:ChromeTitle)
+    $script:Chrome.Controls.Add($script:ChromeClose)
+
+    $script:ChromeDragStart = {
+        param($sender, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            $script:ChromeDrag = @{ Cursor = [System.Windows.Forms.Cursor]::Position; Location = $script:Form.Location }
+            $sender.Capture = $true
+        }
+    }
+    $script:ChromeDragMove = {
+        param($sender, $e)
+        if ($null -ne $script:ChromeDrag) {
+            $p = [System.Windows.Forms.Cursor]::Position
+            $x = $script:ChromeDrag.Location.X + $p.X - $script:ChromeDrag.Cursor.X
+            $y = $script:ChromeDrag.Location.Y + $p.Y - $script:ChromeDrag.Cursor.Y
+            $script:Form.Location = New-Object System.Drawing.Point($x, $y)
+        }
+    }
+    $script:ChromeDragEnd = {
+        param($sender, $e)
+        $script:ChromeDrag = $null
+        $sender.Capture = $false
+    }
+    $script:Chrome.Add_MouseDown($script:ChromeDragStart)
+    $script:Chrome.Add_MouseMove($script:ChromeDragMove)
+    $script:Chrome.Add_MouseUp($script:ChromeDragEnd)
+    $script:ChromeTitle.Add_MouseDown($script:ChromeDragStart)
+    $script:ChromeTitle.Add_MouseMove($script:ChromeDragMove)
+    $script:ChromeTitle.Add_MouseUp($script:ChromeDragEnd)
+
+    # The connected RDP ActiveX swallows WM_LBUTTONDOWN/WM_LBUTTONUP for this window:
+    # WinForms never raises MouseDown here (only WM_MOUSEMOVE reaches the loop), so
+    # the Add_MouseDown handlers above never fire for real mouse input. Use a
+    # low-level mouse hook for the real left-button down/up edges, with the
+    # GetAsyncKeyState poll as a fallback if the hook cannot be installed.
+    Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class ChildSessionInput { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey); }'
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ChildSessionMouseState
+{
+    public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string lpModuleName);
+    private static HookProc s_proc;
+    private static IntPtr s_hook = IntPtr.Zero;
+    public static volatile int Down;
+    public static bool Installed { get { return s_hook != IntPtr.Zero; } }
+    public static void Install()
+    {
+        s_proc = Callback;
+        s_hook = SetWindowsHookEx(14, s_proc, GetModuleHandle(null), 0);
+    }
+    public static void Uninstall()
+    {
+        if (s_hook != IntPtr.Zero) { UnhookWindowsHookEx(s_hook); s_hook = IntPtr.Zero; }
+    }
+    private static IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0) { int m = wParam.ToInt32(); if (m == 0x0201) Down = 1; else if (m == 0x0202) Down = 0; }
+        return CallNextHookEx(s_hook, nCode, wParam, lParam);
+    }
+}
+'@
+    [ChildSessionMouseState]::Install()
+    $script:ChromeAction = $null
+    $script:ChromeUpTicks = 0
+    $script:ChromeWatch = New-Object System.Windows.Forms.Timer
+    $script:ChromeWatch.Interval = 20
+    $script:ChromeWatch.Add_Tick({
+        if (-not $script:PreviewVisible) {
+            $script:ChromeAction = $null
+            $script:ChromeUpTicks = 0
+            return
+        }
+        if ([ChildSessionMouseState]::Installed) { $down = [ChildSessionMouseState]::Down -ne 0 } else { $down = ([ChildSessionInput]::GetAsyncKeyState(1) -band 0x8000) -ne 0 }
+        $pt = [System.Windows.Forms.Cursor]::Position
+        if ($null -eq $script:ChromeAction) {
+            if (-not $down) { $script:ChromeUpTicks = 0; return }
+            if ($script:ChromeClose.ClientRectangle.Contains($script:ChromeClose.PointToClient($pt))) {
+                $script:ChromeAction = @{ Kind = 'close' }
+            } elseif ($script:ChromeGrip.ClientRectangle.Contains($script:ChromeGrip.PointToClient($pt))) {
+                $script:ChromeAction = @{ Kind = 'resize'; Cursor = $pt; Size = $script:Form.Size }
+            } elseif ($script:Chrome.ClientRectangle.Contains($script:Chrome.PointToClient($pt))) {
+                $script:ChromeAction = @{ Kind = 'drag'; Cursor = $pt; Location = $script:Form.Location }
+            }
+            return
+        }
+        if ($down) {
+            $script:ChromeUpTicks = 0
+            if ($script:ChromeAction.Kind -eq 'drag') {
+                $x = $script:ChromeAction.Location.X + $pt.X - $script:ChromeAction.Cursor.X
+                $y = $script:ChromeAction.Location.Y + $pt.Y - $script:ChromeAction.Cursor.Y
+                $script:Form.Location = New-Object System.Drawing.Point($x, $y)
+            } elseif ($script:ChromeAction.Kind -eq 'resize') {
+                $w = [Math]::Max($script:Form.MinimumSize.Width, $script:ChromeAction.Size.Width + $pt.X - $script:ChromeAction.Cursor.X)
+                $h = [Math]::Max($script:Form.MinimumSize.Height, $script:ChromeAction.Size.Height + $pt.Y - $script:ChromeAction.Cursor.Y)
+                $script:Form.Size = New-Object System.Drawing.Size($w, $h)
+            }
+            return
+        }
+        # GetAsyncKeyState can briefly read 0 while the button is still down; wait
+        # three ticks before treating it as a real release.
+        $script:ChromeUpTicks++
+        if ($script:ChromeUpTicks -lt 3) { return }
+        if ($script:ChromeAction.Kind -eq 'close' -and $script:ChromeClose.ClientRectangle.Contains($script:ChromeClose.PointToClient($pt))) {
+            $script:Form.Close()
+        }
+        $script:ChromeAction = $null
+        $script:ChromeUpTicks = 0
+    })
+    $script:ChromeWatch.Start()
+
+    $script:ChromeGrip = New-Object System.Windows.Forms.Panel
+    $script:ChromeGrip.Size = New-Object System.Drawing.Size(18, 18)
+    $script:ChromeGrip.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $script:ChromeGrip.BackColor = [System.Drawing.Color]::FromArgb(150, 150, 150)
+    $script:ChromeGrip.Cursor = [System.Windows.Forms.Cursors]::SizeNWSE
+    $script:ChromeGrip.Location = New-Object System.Drawing.Point(($script:Form.ClientSize.Width - 18), ($script:Form.ClientSize.Height - 18))
+    $script:ChromeGrip.Add_MouseDown({
+        param($sender, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            $script:ChromeResize = @{ Cursor = [System.Windows.Forms.Cursor]::Position; Size = $script:Form.Size }
+            $sender.Capture = $true
+        }
+    })
+    $script:ChromeGrip.Add_MouseMove({
+        param($sender, $e)
+        if ($null -ne $script:ChromeResize) {
+            $p = [System.Windows.Forms.Cursor]::Position
+            $w = [Math]::Max($script:Form.MinimumSize.Width, $script:ChromeResize.Size.Width + $p.X - $script:ChromeResize.Cursor.X)
+            $h = [Math]::Max($script:Form.MinimumSize.Height, $script:ChromeResize.Size.Height + $p.Y - $script:ChromeResize.Cursor.Y)
+            $script:Form.Size = New-Object System.Drawing.Size($w, $h)
+        }
+    })
+    $script:ChromeGrip.Add_MouseUp({
+        param($sender, $e)
+        $script:ChromeResize = $null
+        $sender.Capture = $false
+    })
+    $script:Form.Controls.Add($script:Chrome)
+    $script:Form.Controls.Add($script:ChromeGrip)
+    $script:Chrome.BringToFront()
+    $script:ChromeGrip.BringToFront()
+    $script:Form.Add_FormClosing({
+        param($sender, $eventArgs)
+        if (-not $script:AllowFormClose) {
+            $eventArgs.Cancel = $true
+            if ($script:PreviewVisible) { Set-PreviewVisible -Visible $false }
+            $hiddenEvent = [ordered]@{}
+            $hiddenEvent['v'] = 1
+            $hiddenEvent['event'] = 'preview-hidden'
+            Write-JsonLine $hiddenEvent
+        }
+    })
     $script:Form.Show()
     [System.Windows.Forms.Application]::DoEvents()
     $script:RdpOcx = $script:Rdp.Ocx
@@ -413,13 +599,21 @@ function Set-PreviewVisible {
     $script:PreviewVisible = $Visible
     if ($null -ne $script:Form) {
         if ($Visible) {
-            $script:Form.Location = New-Object System.Drawing.Point(20, 20)
+            if ($null -ne $script:PreviewLastLocation) {
+                $script:Form.Location = $script:PreviewLastLocation
+            } else {
+                $script:Form.Location = New-Object System.Drawing.Point(20, 20)
+            }
+            $script:Form.ShowInTaskbar = $true
             $script:Form.Opacity = 1
         } else {
+            if ($script:Form.Location.X -ne -32000) {
+                $script:PreviewLastLocation = $script:Form.Location
+            }
+            $script:Form.ShowInTaskbar = $false
             $script:Form.Location = New-Object System.Drawing.Point(-32000, -32000)
             $script:Form.Opacity = 0
         }
-        $script:Form.ShowInTaskbar = $false
     }
 }
 
@@ -769,6 +963,7 @@ try {
         Start-Sleep -Milliseconds 30
     }
 } finally {
+    $script:AllowFormClose = $true
     try { if ($null -ne $script:Rdp) { $script:RdpOcx.Disconnect() } } catch { }
     try { if ($null -ne $script:Form) { $script:Form.Close() } } catch { }
 }

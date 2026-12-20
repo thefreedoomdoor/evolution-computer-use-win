@@ -175,6 +175,10 @@ function createReactRuntime() {
         scope.dirty = false;
         render();
       },
+      setProps(next: Json) {
+        scope.props = { ...scope.props, ...next };
+        scope.dirty = true;
+      },
       async settle(): Promise<void> {
         for (let i = 0; i < 20; i++) {
           await new Promise<void>((resolve) => setImmediate(resolve));
@@ -292,7 +296,7 @@ function createClientHarness() {
     exports,
     calls,
     setResponder(next: Responder) { respond = next; },
-    mount(): Json { return runtime.createRoot(SessionPanel, {}); },
+    mount(props: Json = {}): Json { return runtime.createRoot(SessionPanel, props); },
     view(root: Json): Json { return runtime.expand(root.tree); },
   };
 }
@@ -552,4 +556,114 @@ test('没有运行中的子会话时确认「是」才请求预览，之后关�
   assert.deepEqual(bodies, [{ visible: true, fps: 60 }, { visible: false, fps: 60 }]);
   assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
   assert.deepEqual(textsByRole(harness, root, 'status'), ['已关闭子会话预览。']);
+});
+
+test('从后台切到子会话模式时重新查询状态，预览不再误弹确认框', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  const bodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(statusCount === 1 ? STATUS_IDLE_PAYLOAD : STATUS_PAYLOAD);
+    }
+    if (url === API + '/session/preview') {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return jsonResponse({ ok: true, value: { visible: body.visible } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount({ mode: 'background' });
+  await root.settle();
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  root.setProps({ mode: 'session' });
+  await root.settle();
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status', API + '/session/status']);
+
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }]);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('切到子会话模式后仍没有运行中的子会话时，打开预览仍先弹确认框', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(STATUS_IDLE_PAYLOAD);
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount({ mode: 'background' });
+  await root.settle();
+  root.setProps({ mode: 'session' });
+  await root.settle();
+  assert.equal(statusCount, 2);
+
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  const dialogs = findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog');
+  assert.equal(dialogs.length, 1);
+  assert.equal(previewCalls(harness.calls).length, 0);
+});
+
+test('首次环境检查还在进行时「打开预览」禁用、不弹确认框，检查到运行中后可直接打开预览', async () => {
+  const harness = createClientHarness();
+  let releaseStatus: (payload: Json) => void = () => {};
+  const gate = new Promise<Json>((resolve) => { releaseStatus = resolve; });
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return gate.then((payload) => ({ json: () => Promise.resolve(payload) }));
+    if (url === API + '/session/preview') return jsonResponse({ ok: true, value: { visible: true, running: true } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+
+  const pending = buttonByText(harness, root, '打开预览');
+  assert.equal(pending.props.disabled, true);
+  pending.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 0);
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  releaseStatus(STATUS_PAYLOAD);
+  await root.settle();
+  assert.equal(buttonByText(harness, root, '打开预览').props.disabled, false);
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(previewCalls(harness.calls).length, 1);
+  assert.deepEqual(JSON.parse(previewCalls(harness.calls)[0].init.body), { visible: true, fps: 60 });
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('确认框弹出后才查清有运行中的子会话：自动收起确认框并直接打开预览', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(statusCount === 1 ? STATUS_IDLE_PAYLOAD : STATUS_PAYLOAD);
+    }
+    if (url === API + '/session/preview') return jsonResponse({ ok: true, value: { visible: true, running: true } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 1);
+  assert.equal(previewCalls(harness.calls).length, 0);
+
+  clickButton(harness, root, '检查环境');
+  await root.settle();
+  assert.equal(statusCount, 2);
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 1);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
 });
