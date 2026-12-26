@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
       { value: 'session', label: '子会话', tip: '独立子会话容器里用真实输入，不占主桌面键鼠；首次开启会请求管理员授权' },
       { value: 'foreground', label: '前台', tip: '真实鼠标键盘，切换时会请求管理员授权' },
     ];
+    const SAVED_ONLY_HINT = '已保存，下次启动生效';
 
     const BANNER_POSITIONS = [
       { value: 'top-left', label: '左上' },
@@ -60,9 +61,10 @@ window.__ModuleLoader__.load({
     ];
     const DEFAULT_FONT_FAMILIES = ['Microsoft YaHei UI', 'Segoe UI'];
 
-    // 选中态背景用 brand-primary；部分主题（当前深色主题）里它是近白色，
-    // 因此选中态文字必须用深色，否则会白底白字完全不可见。
-    const onBrandText = 'var(--dsw-alias-brand-foreground, #0b0d10)';
+    // 选中态背景用 brand-primary：深色主题里它是近白色，浅色（白天）主题里它是近黑色。
+    // 选中态文字不能依赖 brand-foreground（浅色主题下它与背景同为深色，会黑底黑字），
+    // 而是取页面底色变量 bg-base：浅色主题得到白字、深色主题得到深字，两种主题都能对比。
+    const onBrandText = 'var(--dsw-alias-bg-base, #ffffff)';
 
     const buttonStyle = {
       fontSize: '11px',
@@ -161,7 +163,7 @@ window.__ModuleLoader__.load({
 
       const play = (which, volume) => {
         try {
-          const url = API + '/foreground-sound/audio' + (which ? '?preset=' + encodeURIComponent(which) : '') + '&t=' + Date.now();
+          const url = API + '/foreground-sound/audio' + (which ? '?preset=' + encodeURIComponent(which) + '&t=' : '?t=') + Date.now();
           const audio = new Audio(url);
           audio.volume = clampNumber(volume == null ? 0.8 : volume, 0, 1, 0.8);
           if (audioRef.current) { try { audioRef.current.pause(); } catch (e) { /* ignore */ } }
@@ -319,30 +321,137 @@ window.__ModuleLoader__.load({
 
     // 常驻轮询：页面加载后就开始监听服务端的提示音 cue，命中就播放。
     const FOREGROUND_SOUND_POLL_MS = 1500;
+    // 多个标签页共享同一份 localStorage：同一个 cue 只让第一个标签页播放。
+    // ack 分两阶段：播放前先占位（state=playing，短 TTL），play() 成功后才写 done（30 秒 TTL）；
+    // 播放失败/被拦截会释放占位，下一次轮询仍会拿到这个 cue 并重试。
+    // ack 记录 cue.id 与 cue.at 的组合，序号文件丢失导致 id 重用时，新 cue 不会被旧 ack 吞掉。
+    const FOREGROUND_SOUND_ACK_KEY = 'evolution-computer-use:foreground-sound-ack';
+    const FOREGROUND_SOUND_ACK_LOCK = 'evolution-computer-use:foreground-sound-ack';
+    const FOREGROUND_SOUND_ACK_DONE_MS = 30000;
+    const FOREGROUND_SOUND_ACK_PLAYING_MS = 5000;
+    function foregroundCueKey(cue) {
+      return String(cue.id) + '|' + (typeof cue.at === 'string' ? cue.at : '');
+    }
+    function hasForegroundAckStorage() {
+      try { return typeof localStorage !== 'undefined' && !!localStorage; } catch (e) { return false; }
+    }
+    function readForegroundAck() {
+      try {
+        const raw = localStorage.getItem(FOREGROUND_SOUND_ACK_KEY);
+        if (!raw) return null;
+        const ack = JSON.parse(raw);
+        return ack && typeof ack === 'object' ? ack : null;
+      } catch (e) { return null; }
+    }
+    function writeForegroundAck(ack) {
+      try { localStorage.setItem(FOREGROUND_SOUND_ACK_KEY, JSON.stringify(ack)); } catch (e) { /* ignore */ }
+    }
+    function foregroundAckState(ack, key) {
+      if (!ack || ack.cue !== key) return 'none';
+      const age = Date.now() - Number(ack.at || 0);
+      if (age < 0) return 'none';
+      if (ack.state === 'playing') return age < FOREGROUND_SOUND_ACK_PLAYING_MS ? 'playing' : 'none';
+      if (ack.state === 'done') return age < FOREGROUND_SOUND_ACK_DONE_MS ? 'done' : 'none';
+      // 兼容旧格式 {cue, at}：视为已播。
+      return age < FOREGROUND_SOUND_ACK_DONE_MS ? 'done' : 'none';
+    }
+    // 跨标签页串行化 get+set：优先用 Web Locks（同一浏览器内跨标签页互斥），没有时退化为同步 get+set。
+    function withForegroundAckLock(task) {
+      try {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        const locks = nav && nav.locks && typeof nav.locks.request === 'function' ? nav.locks : null;
+        if (locks) return locks.request(FOREGROUND_SOUND_ACK_LOCK, task);
+      } catch (e) { /* 不支持 Web Locks 时走同步退化路径 */ }
+      return Promise.resolve().then(task);
+    }
+    function claimForegroundCue(cue) {
+      const key = foregroundCueKey(cue);
+      if (!hasForegroundAckStorage()) return Promise.resolve({ ok: true, key, token: null, state: 'none' });
+      const token = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10);
+      return withForegroundAckLock(() => {
+        const state = foregroundAckState(readForegroundAck(), key);
+        if (state !== 'none') return { ok: false, key, token: null, state };
+        writeForegroundAck({ cue: key, at: Date.now(), state: 'playing', token });
+        return { ok: true, key, token, state: 'none' };
+      }).catch(() => ({ ok: true, key, token: null, state: 'none' }));
+    }
+    function settleForegroundCue(claim, played) {
+      if (!claim || !claim.token || !hasForegroundAckStorage()) return Promise.resolve();
+      return withForegroundAckLock(() => {
+        const ack = readForegroundAck();
+        if (!ack || ack.cue !== claim.key || ack.token !== claim.token) return;
+        if (played) writeForegroundAck({ cue: claim.key, at: Date.now(), state: 'done', token: claim.token });
+        else writeForegroundAck({ cue: '', at: Date.now(), state: 'none', token: '' });
+      }).catch(() => { /* ignore */ });
+    }
     function startForegroundSoundWatcher() {
+      // 首次成功响应只取基线（记住当前最新 cue 的 id，不播放），避免刷新/新开页面重放旧 cue。
+      // 之后不再只认“id 大于 lastId”：服务端序号回退时会把更小 id 的 cue 送回来，客户端按 cue.id|cue.at 去重并接受。
+      let primed = false;
       let lastId = 0;
+      let lastKey = null;
+      let pendingKey = null;
       let stopped = false;
       let timer = null;
       let current = null;
       const tick = () => {
         if (stopped) return;
-        fetch(API + '/foreground-sound?since=' + lastId, { cache: 'no-store' })
+        const url = API + '/foreground-sound' + (primed ? '?since=' + lastId : '');
+        fetch(url, { cache: 'no-store' })
           .then((response) => response.json())
           .then((data) => {
             if (stopped || !data || !data.ok || !data.value) return;
             const cue = data.value.cue;
             const settings = data.value.settings || {};
-            if (!cue || typeof cue.id !== 'number') return;
-            lastId = cue.id;
-            if (settings.enabled === false) return;
-            try {
-              if (current) { try { current.pause(); } catch (e) { /* ignore */ } }
-              const audio = new Audio(API + '/foreground-sound/audio?t=' + Date.now());
-              audio.volume = clampNumber(settings.volume == null ? 0.8 : settings.volume, 0, 1, 0.8);
-              current = audio;
-              const p = audio.play();
-              if (p && typeof p.catch === 'function') p.catch(() => { /* 自动播放可能被浏览器拦截，忽略 */ });
-            } catch (e) { /* ignore */ }
+            const cueId = cue && typeof cue.id === 'number' && Number.isFinite(cue.id) ? cue.id : null;
+            if (!primed) {
+              // 首次只建立基线：不播当前已有 cue，只记住它的 id 与 key（当前没有 cue 时从 0 开始）。
+              primed = true;
+              lastId = cueId === null ? 0 : cueId;
+              lastKey = cueId === null ? null : foregroundCueKey(cue);
+              return;
+            }
+            if (cueId === null) return;
+            const key = foregroundCueKey(cue);
+            // 已处理过或本页正在播放的 cue 不重复播放（也接受 id 小于 lastId 的回退 cue）。
+            if (key === lastKey || key === pendingKey) return;
+            if (settings.enabled === false) { lastId = cueId; lastKey = key; return; }
+            claimForegroundCue(cue).then((claim) => {
+              if (stopped || !claim) return;
+              if (!claim.ok) {
+                // 别的标签页已经播完：对齐基线；它还在播则先不推进，等它失败释放后本页还能重试。
+                if (claim.state === 'done') { lastId = cueId; lastKey = key; }
+                return;
+              }
+              pendingKey = key;
+              let audio;
+              try {
+                if (current) { try { current.pause(); } catch (e) { /* ignore */ } }
+                audio = new Audio(API + '/foreground-sound/audio?t=' + Date.now());
+                audio.volume = clampNumber(settings.volume == null ? 0.8 : settings.volume, 0, 1, 0.8);
+                current = audio;
+              } catch (e) {
+                pendingKey = null;
+                settleForegroundCue(claim, false);
+                return;
+              }
+              const done = (played) => {
+                if (pendingKey === key) pendingKey = null;
+                if (!played) { settleForegroundCue(claim, false); return; }
+                settleForegroundCue(claim, true).then(() => {
+                  if (stopped) return;
+                  lastId = cueId;
+                  lastKey = key;
+                });
+              };
+              try {
+                const p = audio.play();
+                if (p && typeof p.then === 'function') p.then(() => done(true), () => done(false));
+                else done(true);
+              } catch (e) {
+                done(false);
+              }
+            }).catch(() => { /* ignore */ });
           })
           .catch(() => { /* 接口没起来时静默重试 */ });
       };
@@ -516,6 +625,8 @@ window.__ModuleLoader__.load({
     function DesktopModeControl(props) {
       const compact = !props || props.view === 'summary';
       const [mode, setMode] = react.useState(null);
+      const [savedOnly, setSavedOnly] = react.useState(false);
+      const [notice, setNotice] = react.useState('');
       const [busy, setBusy] = react.useState(false);
       const [error, setError] = react.useState('');
       const [showOverlay, setShowOverlay] = react.useState(false);
@@ -529,7 +640,11 @@ window.__ModuleLoader__.load({
           .then((data) => {
             if (!alive.current) return;
             if (data && data.ok && data.value) {
-              setMode(data.value.desktopMode);
+              const saved = data.value.desktopMode;
+              setMode(saved);
+              // 运行中的 MCP 服务器还在用另一个模式时，保存的选择不会立刻生效。
+              setSavedOnly(typeof data.value.runtimeMode === 'string' && data.value.runtimeMode !== saved);
+              setNotice('');
               setError('');
             } else setError((data && data.message) || '读取模式失败');
           })
@@ -550,9 +665,10 @@ window.__ModuleLoader__.load({
       }, []);
 
       const change = (next) => {
-        if (busy || next === mode) return;
+        if (busy || (next === mode && !savedOnly)) return;
         setBusy(true);
         setError('');
+        setNotice('');
         fetch(API + '/set', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -561,8 +677,12 @@ window.__ModuleLoader__.load({
           .then((response) => response.json())
           .then((data) => {
             if (!alive.current) return;
-            if (data && data.ok && data.value) setMode(data.value.desktopMode);
-            else setError((data && data.message) || '保存失败');
+            if (data && data.ok && data.value) {
+              const savedOnlyNow = data.value.transport === 'saved-only';
+              setMode(data.value.desktopMode || next);
+              setSavedOnly(savedOnlyNow);
+              setNotice(savedOnlyNow && typeof data.value.message === 'string' ? data.value.message : '');
+            } else setError((data && data.message) || '保存失败');
           })
           .catch((err) => {
             if (alive.current) setError(String(err && err.message ? err.message : err));
@@ -648,7 +768,7 @@ window.__ModuleLoader__.load({
             color: error ? 'var(--dsw-alias-state-error-primary, inherit)' : undefined,
           },
         },
-        busy ? '保存中…' : error ? error : mode === null ? '加载中…' : ''
+        busy ? '保存中…' : error ? error : mode === null ? '加载中…' : savedOnly ? (notice ? SAVED_ONLY_HINT + '：' + notice : SAVED_ONLY_HINT) : ''
       );
 
       const retry = error ? h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: load }, '重试') : null;
@@ -665,7 +785,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { fontSize: '11px', opacity: 0.75, lineHeight: '16px' } },
-          '关闭＝不控制电脑；后台＝只向目标窗口投递输入，不动用户的鼠标键盘；子会话＝独立子会话容器里用真实输入，不占主桌面键鼠；前台＝真实鼠标键盘，切换时请求管理员授权。选择后立即生效：设置页通过本机回环控制接口通知正在运行的 evolution-computer-use MCP 服务器直接切换，无需重启。'
+          '关闭＝不控制电脑；后台＝只向目标窗口投递输入，不动用户的鼠标键盘；子会话＝独立子会话容器里用真实输入，不占主桌面键鼠；前台＝真实鼠标键盘，切换时请求管理员授权。有运行中的 evolution-computer-use MCP 服务器时，设置页通过本机回环控制接口通知它直接切换，立即生效；没有可用的运行中服务器或切换超时时会先保存，下次启动生效。'
         ),
         h(
           'div',
@@ -901,7 +1021,7 @@ window.__ModuleLoader__.load({
           height: '18px',
           borderRadius: '4px',
           border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.5))',
-          background: props.value,
+          background: cssColor(props.value),
           flex: '0 0 auto',
           display: 'inline-block',
         },
@@ -1212,8 +1332,19 @@ window.__ModuleLoader__.load({
 
     // --- 字体 ---------------------------------------------------------------
 
+    function cssColor(value) {
+      const text = typeof value === 'string' ? value.trim() : '';
+      const argb = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(text);
+      if (!argb) return text;
+      const a = Math.round((parseInt(argb[1], 16) / 255) * 1000) / 1000;
+      const r = parseInt(argb[2], 16);
+      const g = parseInt(argb[3], 16);
+      const b = parseInt(argb[4], 16);
+      return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + a + ')';
+    }
+
     function fontStack(family) {
-      const picked = family || DEFAULT_FONT_FAMILIES[0];
+      const picked = String(family || DEFAULT_FONT_FAMILIES[0]).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       return '"' + picked + '", "Microsoft YaHei UI", "Segoe UI", sans-serif';
     }
 
@@ -1412,9 +1543,9 @@ window.__ModuleLoader__.load({
               boxSizing: 'border-box',
               padding: '0 ' + pad + 'px',
               borderRadius: Math.min(height / 2, 24) + 'px',
-              background: colors.bg || '#EC181A20',
-              border: '1px solid ' + (colors.border || 'transparent'),
-              color: colors.text || '#F5F7FA',
+              background: cssColor(colors.bg || '#EC181A20'),
+              border: '1px solid ' + cssColor(colors.border || 'transparent'),
+              color: cssColor(colors.text || '#F5F7FA'),
               opacity: (Number(banner.opacity) || 100) / 100,
               transform: 'translate(' + offsetX * 0.4 + 'px, ' + offsetY * 0.4 + 'px)',
               maxWidth: '100%',
@@ -1453,7 +1584,7 @@ window.__ModuleLoader__.load({
               fontFamily: fontStack(stop.family),
               fontWeight: stop.bold ? 600 : 400,
               color: colors.stopText || '#F0F2F6',
-              background: colors.stopBg || '#22FFFFFF',
+              background: cssColor(colors.stopBg || '#22FFFFFF'),
               borderRadius: '999px',
               padding: '3px 10px',
               whiteSpace: 'nowrap',
@@ -1482,8 +1613,8 @@ window.__ModuleLoader__.load({
               maxWidth: '100%',
               boxSizing: 'border-box',
               borderRadius: '10px',
-              border: '1px solid ' + (colors.border || '#75A1DA'),
-              background: colors.bg || '#99191D26',
+              border: '1px solid ' + cssColor(colors.border || '#75A1DA'),
+              background: cssColor(colors.bg || '#99191D26'),
               opacity: (Number(thought.opacity) || 60) / 100,
               padding: '10px 12px',
               display: 'flex',
@@ -1552,8 +1683,8 @@ window.__ModuleLoader__.load({
               maxWidth: '100%',
               boxSizing: 'border-box',
               borderRadius: '10px',
-              border: '1px solid ' + (colors.border || '#2A3140'),
-              background: colors.bg || '#EB0B0D12',
+              border: '1px solid ' + cssColor(colors.border || '#2A3140'),
+              background: cssColor(colors.bg || '#EB0B0D12'),
               opacity: (Number(audit.opacity) || 88) / 100,
               padding: (Number(layout.padding) || 12) + 'px',
               display: 'flex',
@@ -1949,6 +2080,7 @@ window.__ModuleLoader__.load({
       { id: 'audit', label: '审计窗' },
       { id: 'apps', label: '按应用' },
       { id: 'sound', label: '提示音' },
+      { id: 'status', label: '状态检测' },
     ];
 
     const POLICY_MODES = [
@@ -2178,6 +2310,8 @@ window.__ModuleLoader__.load({
         body = h(PerAppPanel, null);
       } else if (tab === 'sound') {
         body = h(ForegroundSoundPanel, null);
+      } else if (tab === 'status') {
+        body = h(PluginStatusPanel, null);
       } else if (!appearance) {
         body = h('div', { style: hintStyle }, busy ? '正在读取外观设置…' : '还没有读取到外观设置，请点「重新读取」。');
       } else if (tab === 'banner') {
@@ -2307,7 +2441,6 @@ window.__ModuleLoader__.load({
       };
 
       const send = (next) => {
-        lastGood.current = policies;
         setPolicies(next);
         setSaving(true);
         setError('');
@@ -2495,12 +2628,14 @@ window.__ModuleLoader__.load({
             h('div', { style: hintStyle },
               selectedMode === 'foreground'
                 ? '该程序的操作会先请求管理员助手（UAC），用户拒绝则操作失败。'
-                : selectedMode === 'background'
-                  ? '该程序的操作会降到后台模式，不动用户的鼠标键盘。'
-                  : '使用上方「模式」里的全局设置；保存后会删掉该程序的前后台策略。'
+                : selectedMode === 'session'
+                  ? '该程序的操作会在独立子会话容器里用真实输入完成，不占主桌面鼠标键盘。'
+                  : selectedMode === 'background'
+                    ? '该程序的操作会降到后台模式，不动用户的鼠标键盘。'
+                    : '使用上方「模式」里的全局设置；保存后会删掉该程序的前后台策略。'
             )
           )
-        : h('div', { style: hintStyle }, '点击下方窗口卡片，为它指定跟随全局 / 只能前台 / 只能后台。');
+        : h('div', { style: hintStyle }, '点击下方窗口卡片，为它指定跟随全局 / 只能前台 / 只能后台 / 只能子会话。');
 
       const grid = h(
         'div',
@@ -2547,7 +2682,7 @@ window.__ModuleLoader__.load({
             policy
               ? h('div', {
                   style: { alignSelf: 'flex-start', fontSize: '10px', lineHeight: '15px', padding: '0 6px', borderRadius: '999px', background: policy.mode === 'foreground' ? 'rgba(91,141,239,.22)' : 'rgba(74,222,128,.18)', color: 'inherit' },
-                }, policy.mode === 'foreground' ? '只能前台' : '只能后台')
+                }, policy.mode === 'foreground' ? '只能前台' : policy.mode === 'session' ? '只能子会话' : '只能后台')
               : h('div', { style: { fontSize: '10px', opacity: 0.45 } }, '跟随全局')
           );
         })
@@ -2565,7 +2700,7 @@ window.__ModuleLoader__.load({
                 { key: String(policy.match) + '#' + index, style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', flexWrap: 'wrap' } },
                 h('span', { style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '10px', opacity: 0.8 } }, policy.match),
                 h('span', { style: { flex: '1 1 100px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, policy.label || ''),
-                h('span', { style: { opacity: 0.7 } }, policy.mode === 'foreground' ? '只能前台' : '只能后台'),
+                h('span', { style: { opacity: 0.7 } }, policy.mode === 'foreground' ? '只能前台' : policy.mode === 'session' ? '只能子会话' : '只能后台'),
                 h('button', { type: 'button', style: buttonStyle, disabled: saving, onClick: () => removePolicy(policy) }, '删除')
               )
             )
@@ -2588,6 +2723,137 @@ window.__ModuleLoader__.load({
             ? grid
             : h('div', { style: hintStyle }, '没有可选择的窗口。先把要控制的程序窗口打开，再点「刷新窗口」。'),
         policyList
+      );
+    }
+
+    // --- 插件状态检测与专用浏览器安装 ---------------------------------------
+
+    function PluginStatusPanel() {
+      const [status, setStatus] = react.useState(null);
+      const [loading, setLoading] = react.useState(false);
+      const [working, setWorking] = react.useState('');
+      const [message, setMessage] = react.useState('');
+      const [output, setOutput] = react.useState('');
+      const [error, setError] = react.useState('');
+      const alive = react.useRef(true);
+
+      const load = (verify) => {
+        setLoading(true);
+        setError('');
+        fetchJson(API + '/plugin-status' + (verify ? '?verify=1' : ''), { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data;
+            if (data && data.ok && data.value) setStatus(data.value);
+            else setError((data && data.message) || '读取插件状态失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('读取插件状态失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setLoading(false); });
+      };
+
+      const runBrowser = (opts, label) => {
+        if (working) return;
+        setWorking(label);
+        setError('');
+        setMessage('');
+        setOutput('');
+        fetchJson(API + '/browser/install', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(opts || {}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.status) setStatus(data.status);
+            if (typeof data.output === 'string' && data.output) setOutput(data.output);
+            if (data.ok) setMessage(data.message || '操作已完成。');
+            else setError(data.message || '操作失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        load(false);
+        return () => { alive.current = false; };
+      }, []);
+
+      const checks = status && Array.isArray(status.checks) ? status.checks : [];
+      const browser = status && status.browser ? status.browser : null;
+      const busy = loading || Boolean(working);
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '插件状态检测'),
+          h('div', { style: hintStyle }, '检查 Node 运行时、构建产物、原生加速 DLL、专用浏览器与桌面模式状态。专用浏览器按钮会拉取并校验固定版本的预编译 Chromium headless shell（不是从 C++ 源码编译）。'),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => load(false) }, loading ? '检测中…' : '刷新检测'),
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => runBrowser({ verifyOnly: true }, 'verify') }, working === 'verify' ? '校验中…' : '校验浏览器哈希'),
+            h('button', {
+              type: 'button',
+              style: Object.assign({}, buttonStyle, {
+                background: 'var(--dsw-alias-brand-primary, #5b8def)',
+                color: onBrandText,
+                borderColor: 'var(--dsw-alias-brand-primary, #5b8def)',
+              }),
+              disabled: busy || (status && status.canInstallBrowser === false),
+              onClick: () => runBrowser({ force: false }, 'install'),
+            }, working === 'install' ? '安装中…' : (browser && browser.ready ? '检查/修复专用浏览器' : '下载并安装专用浏览器'))
+          ),
+          message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, message) : null,
+          error ? h(ErrorLine, { text: error }) : null
+        ),
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '检查明细'),
+          checks.length
+            ? checks.map((item) => {
+                const icon = item.status === 'ok' ? '✓' : item.status === 'warn' ? '!' : '✗';
+                const color = item.status === 'ok' ? 'var(--dsw-alias-state-success, #3ba55d)' : item.status === 'warn' ? 'var(--dsw-alias-state-warning, #e0a33b)' : 'var(--dsw-alias-state-danger, #e06c75)';
+                return h(
+                  'div',
+                  { key: item.id, style: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '12px', lineHeight: 1.4 } },
+                  h('span', { style: { color, fontWeight: 700, width: '14px', textAlign: 'center', flex: '0 0 auto' } }, icon),
+                  h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+                    h('span', { style: { fontWeight: 600 } }, item.label),
+                    h('span', { style: { fontSize: '11px', opacity: 0.78, wordBreak: 'break-word' } }, item.detail || '')
+                  )
+                );
+              })
+            : h('div', { style: hintStyle }, loading ? '正在检测…' : '暂无检测结果。'),
+          status && status.checkedAt ? h('div', { style: { fontSize: '10px', opacity: 0.55 } }, '检测时间：' + status.checkedAt) : null
+        ),
+        output
+          ? h(
+              Card,
+              null,
+              h(CardTitle, null, '执行输出'),
+              h('pre', {
+                style: {
+                  margin: 0,
+                  padding: '8px',
+                  borderRadius: '6px',
+                  background: 'var(--dsw-alias-bg-module-platform, rgba(0,0,0,.18))',
+                  fontSize: '11px',
+                  lineHeight: 1.4,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-all',
+                  maxHeight: '220px',
+                  overflow: 'auto',
+                },
+              }, output)
+            )
+          : null
       );
     }
 
@@ -2626,6 +2892,7 @@ window.__ModuleLoader__.load({
     exports.AppearanceSettings = AppearanceSettings;
     exports.PerAppPanel = PerAppPanel;
     exports.ForegroundSoundPanel = ForegroundSoundPanel;
+    exports.PluginStatusPanel = PluginStatusPanel;
     exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;

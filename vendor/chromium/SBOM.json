@@ -1,0 +1,52 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "evolution-computer-use-win bundled chromium runtime",
+  "documentNamespace": "https://github.com/thefreedoomdoor/evolution-computer-use-win/spdx/bundled-chromium-159.0.8154.112",
+  "creationInfo": {
+    "created": "2026-12-23T00:00:00Z",
+    "creators": [
+      "Tool: evolution-computer-use-win packaging"
+    ]
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-ChromiumHeadlessShell",
+      "name": "chrome-headless-shell",
+      "versionInfo": "159.0.8154.112",
+      "downloadLocation": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-headless-shell-win64.zip",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "3447dd83b710b350a045daa0590ad126d1923840b6907d3e19b4965982e20c41"
+        }
+      ],
+      "licenseConcluded": "BSD-3-Clause AND LGPL-2.1-or-later AND other third-party licenses (see LICENSE.headless_shell)",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "Copyright 2026 Google LLC and Chromium contributors",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:generic/chrome-headless-shell@159.0.8154.112"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-EvolutionComputerUseWin",
+      "name": "evolution-computer-use-win",
+      "versionInfo": "0.5.0",
+      "downloadLocation": "NOASSERTION",
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT"
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-ChromiumHeadlessShell"
+    }
+  ]
+}

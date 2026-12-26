@@ -41,6 +41,7 @@ $script:InvalidFpsMessage = 'FRAME_BUFFER_INVALID_FPS: fps must be one of 30, 60
 $script:InvalidSidMessage = 'FRAME_BUFFER_INVALID_SID: user SID must look like S-1-... .'
 $script:InvalidActionMessage = 'FRAME_BUFFER_INVALID_ACTION: action must be describe, plan or host.'
 $script:InvalidNamespaceMessage = 'FRAME_BUFFER_INVALID_NAMESPACE: namespace must be Global, Local or Auto.'
+$script:LineTooLargeMessage = 'FRAME_BUFFER_LINE_TOO_LARGE: stdin line exceeds {0} bytes.'
 
 function Stop-Invalid {
     param([Parameter(Mandatory = $true)][string]$Message)
@@ -106,6 +107,8 @@ function Get-DescribeObject {
         defaultFps = 60
         frameBytes1080p = 8294400
         totalBytes1080p = 24887296
+        maxLineOverheadBytes = 4096
+        maxLineBytes1080p = 22373720
         framesNamePattern = 'Global\evocu_<id>_frames'
         eventNamePattern = 'Global\evocu_<id>_event'
         sddlPrefix = 'D:(A;;GA;;;SY)(A;;GA;;;BA)'
@@ -163,6 +166,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -175,6 +179,9 @@ public sealed class EvocuFrameBridge : IDisposable
     public const uint Magic = 0x42465645;
     public const uint Version = 1;
     public const uint PixelFormatBgra = 1;
+    public const int MaxPngBytes = 16 * 1024 * 1024;
+    public const int MaxLineOverheadBytes = 4096;
+    private const int ErrorAlreadyExists = 183;
     private const int LatestSequenceOffset = 16;
     private const int LatestTimestampOffset = 56;
 
@@ -189,6 +196,20 @@ public sealed class EvocuFrameBridge : IDisposable
     public int Stride { get; private set; }
     public int SlotCapacity { get; private set; }
     public int Fps { get; private set; }
+
+    // Upper bound for one stdin JSON line: the base64 payload of the largest
+    // accepted frame (PNG or raw BGRA for this buffer) plus JSON field overhead.
+    // The host reads stdin through EvocuBoundedLineReader and rejects anything
+    // larger before the bytes become a string or reach ConvertFrom-Json.
+    public static int MaxLineBytes(int width, int height)
+    {
+        if (width < 1 || width > 7680 || height < 1 || height > 4320)
+            throw new ArgumentOutOfRangeException("width");
+        long rawChars = (((long)width * height * 4 + 2) / 3) * 4;
+        long pngChars = (((long)MaxPngBytes + 2) / 3) * 4;
+        long payload = rawChars > pngChars ? rawChars : pngChars;
+        return checked((int)(payload + MaxLineOverheadBytes));
+    }
 
     public static EvocuFrameBridge Create(string id, int width, int height, int fps, string userSid)
     {
@@ -219,13 +240,25 @@ public sealed class EvocuFrameBridge : IDisposable
             string framesName = prefix + "\\evocu_" + id + "_frames";
             string eventName = prefix + "\\evocu_" + id + "_event";
             SafeFileHandle mapping = CreateFileMappingW(new IntPtr(-1), ref attrs, PAGE_READWRITE, 0, (uint)total, framesName);
-            if (mapping.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int mappingError = Marshal.GetLastWin32Error();
+            if (mapping.IsInvalid) throw new Win32Exception(mappingError);
+            if (mappingError == ErrorAlreadyExists)
+            {
+                mapping.Dispose();
+                throw new InvalidOperationException("FRAME_BUFFER_NAME_CONFLICT: shared frame buffer already exists.");
+            }
             SafeWaitHandle frameEvent = CreateEventW(ref attrs, false, false, eventName);
+            int eventError = Marshal.GetLastWin32Error();
             if (frameEvent.IsInvalid)
             {
-                int err = Marshal.GetLastWin32Error();
                 mapping.Dispose();
-                throw new Win32Exception(err);
+                throw new Win32Exception(eventError);
+            }
+            if (eventError == ErrorAlreadyExists)
+            {
+                mapping.Dispose();
+                frameEvent.Dispose();
+                throw new InvalidOperationException("FRAME_BUFFER_NAME_CONFLICT: shared frame buffer event already exists.");
             }
             IntPtr view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, UIntPtr.Zero);
             if (view == IntPtr.Zero)
@@ -314,6 +347,7 @@ public sealed class EvocuFrameBridge : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException("EvocuFrameBridge");
         if (pngBytes == null || pngBytes.Length == 0) throw new ArgumentException("Empty PNG frame.", "pngBytes");
+        if (pngBytes.Length > MaxPngBytes) throw new ArgumentException("FRAME_BUFFER_PNG_TOO_LARGE: PNG frame exceeds MaxPngBytes.", "pngBytes");
         using (MemoryStream ms = new MemoryStream(pngBytes, false))
         using (Bitmap src = new Bitmap(ms))
         {
@@ -422,6 +456,68 @@ public sealed class EvocuFrameBridge : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetEvent(SafeWaitHandle handle);
 }
+
+// Reads newline-delimited UTF-8 commands from stdin with a hard byte cap.
+// A line that would exceed the cap is refused as soon as the cap is crossed,
+// so an oversized line never gets buffered, decoded or parsed in full.
+public sealed class EvocuBoundedLineReader
+{
+    private readonly Stream _input;
+    private readonly byte[] _chunk = new byte[65536];
+    private int _offset;
+    private int _count;
+    private bool _eof;
+
+    public EvocuBoundedLineReader(Stream input)
+    {
+        if (input == null) throw new ArgumentNullException("input");
+        _input = input;
+    }
+
+    // Returns null at end of input. Sets tooLarge and returns null when the next
+    // line is longer than maxBytes; the caller must stop reading at that point.
+    public string ReadLine(int maxBytes, out bool tooLarge)
+    {
+        tooLarge = false;
+        if (maxBytes < 1) throw new ArgumentOutOfRangeException("maxBytes");
+        byte[] buffer = new byte[Math.Min(maxBytes, 4096)];
+        int length = 0;
+        bool sawAny = false;
+        while (true)
+        {
+            if (_offset >= _count)
+            {
+                if (_eof) break;
+                _count = _input.Read(_chunk, 0, _chunk.Length);
+                _offset = 0;
+                if (_count <= 0) { _count = 0; _eof = true; break; }
+            }
+            sawAny = true;
+            int newline = Array.IndexOf(_chunk, (byte)10, _offset, _count - _offset);
+            int take = (newline >= 0 ? newline : _count) - _offset;
+            if (length + take > maxBytes) { tooLarge = true; return null; }
+            if (length + take > buffer.Length)
+            {
+                long wanted = Math.Max((long)buffer.Length * 2, (long)length + take);
+                if (wanted > maxBytes) wanted = maxBytes;
+                byte[] grown = new byte[wanted];
+                Buffer.BlockCopy(buffer, 0, grown, 0, length);
+                buffer = grown;
+            }
+            Buffer.BlockCopy(_chunk, _offset, buffer, length, take);
+            length += take;
+            if (newline >= 0)
+            {
+                _offset = newline + 1;
+                break;
+            }
+            _offset = _count;
+        }
+        if (!sawAny) return null;
+        if (length > 0 && buffer[length - 1] == 13) length--;
+        return new UTF8Encoding(false, true).GetString(buffer, 0, length);
+    }
+}
 '@
 
 function Invoke-Host {
@@ -465,8 +561,20 @@ function Invoke-Host {
         }
         [Console]::Out.WriteLine(($ready | ConvertTo-Json -Compress))
         [Console]::Out.Flush()
+        $maxLineBytes = [EvocuFrameBridge]::MaxLineBytes($w, $h)
+        $lineReader = [EvocuBoundedLineReader]::new([Console]::OpenStandardInput())
         while ($true) {
-            $line = [Console]::In.ReadLine()
+            $lineTooLarge = $false
+            try {
+                $line = $lineReader.ReadLine($maxLineBytes, [ref]$lineTooLarge)
+            } catch {
+                [Console]::Error.WriteLine(('FRAME_BRIDGE_BAD_COMMAND: ' + $_.Exception.Message))
+                exit 3
+            }
+            if ($lineTooLarge) {
+                [Console]::Error.WriteLine(('FRAME_BRIDGE_BAD_COMMAND: ' + ($script:LineTooLargeMessage -f $maxLineBytes)))
+                exit 3
+            }
             if ($null -eq $line) { break }
             $line = $line.Trim()
             if ($line -eq '') { continue }
@@ -489,7 +597,11 @@ function Invoke-Host {
                 $tsProp = $cmd.PSObject.Properties['timestampUs']
                 $ts = if ($null -ne $tsProp) { [long]$tsProp.Value } else { 0L }
                 if ($null -ne $pngProp -and ([string]$pngProp.Value).Length -gt 0) {
-                    $pngBytes = [Convert]::FromBase64String([string]$pngProp.Value)
+                    $pngText = [string]$pngProp.Value
+                    $maxPngChars = [int]([Math]::Ceiling([EvocuFrameBridge]::MaxPngBytes / 3.0) * 4)
+                    if ($pngText.Length -gt $maxPngChars) { throw ("FRAME_BUFFER_PNG_TOO_LARGE: PNG frame exceeds {0} bytes." -f [EvocuFrameBridge]::MaxPngBytes) }
+                    $pngBytes = [Convert]::FromBase64String($pngText)
+                    if ($pngBytes.Length -gt [EvocuFrameBridge]::MaxPngBytes) { throw ("FRAME_BUFFER_PNG_TOO_LARGE: PNG frame exceeds {0} bytes." -f [EvocuFrameBridge]::MaxPngBytes) }
                     $seq = $bridge.WritePng($pngBytes, $ts)
                     [Console]::Out.WriteLine(([ordered]@{ ok = $true; action = 'host'; event = 'frame'; sequence = $seq } | ConvertTo-Json -Compress))
                     continue

@@ -1,15 +1,16 @@
 // src/audit.ts
 // 审计落盘：一天一个 audit-YYYY-MM-DD.jsonl（一行一个 JSON 对象）、审计窗每步读的 audit-live.tsv、
 // 以及按策略保留的截图。契约见 docs/design/appearance.md：三个窗口读的同一批文件就在这里。
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { gunzipSync } from 'node:zlib';
 import { auditDir, readAppearance, sharedDataDir } from './appearance.ts';
 import { errorText } from './shared/faults.ts';
 import { ARCHIVE_BYTES_LIMIT, ARCHIVE_STEPS_LIMIT, archiveDueSegments, archiveTraceSegment, localDayKey, readTraceFile } from './trace/archive.ts';
 import { gcVisualBlobs, storeVisualBlob } from './trace/cas.ts';
-import { createTraceEncoder, encodeTrace } from './trace/codec.ts';
+import { auditRecordToLine, createTraceEncoder, decodeTrace, encodeTrace } from './trace/codec.ts';
 import type { AuditRecord, TraceEncoder } from './trace/codec.ts';
 import { buildVisualDiff, persistVisualDiff, verifyVisualDiff, visualizeDiffManifest } from './trace/visualDiff.ts';
 import type { StoredVisualDiffBlob, VisualDiffManifest, VisualDiffTimeline, VisualFrame } from './trace/visualDiff.ts';
@@ -154,7 +155,7 @@ const DIRECTIONS: Record<string, string> = { up: '↑', down: '↓', left: '←'
 const MODIFIERS: Record<string, string> = { ctrl: 'Ctrl', control: 'Ctrl', shift: 'Shift', alt: 'Alt', win: 'Win', meta: 'Win' };
 /** 工具名到审计窗里的中文说法。 */
 const TOOL_WORDS: Array<[string, string]> = [
-  ['computer_use', '找操作'], ['page_open', '打开网址'], ['page_read', '读页面'], ['page_click', '点击页面'],
+  ['computer_use', '找操作'], ['page_open', '打开网址'], ['page_read', '读页面'], ['page_close', '关闭页面'], ['page_click', '点击页面'],
   ['page_type', '在页面输入'], ['page_press', '页面按键'], ['page_scroll', '滚动页面'], ['page_wait', '等待页面'],
   ['page_shot', '页面截图'], ['page_eval', '跑页面脚本'], ['procedure_run', '运行操作'], ['procedure_save', '保存操作'],
   ['procedure_note', '写目录说明'], ['procedure_routines', '跑例行操作'], ['inbox_read', '看信箱'], ['desktop_mode', '切换桌面模式'],
@@ -204,10 +205,23 @@ export function detailOf(entry: AuditEntry): string {
  * 审计：把 agent 在用户电脑上做的每一步写成文件，给另外两个窗口看。
  * 任何一步失败都只记日志——审计不能弄坏一次操作。
  */
+const testingAuditRoots = new Set<string>();
+let testingAuditCleanupInstalled = false;
+/** node --test 里没人指定目录时 createAudit 会把审计落到 tmpdir；进程退出时把它删掉，别把硬盘越攒越满。 */
+function trackTestingAuditRoot(root: string): void {
+  testingAuditRoots.add(root);
+  if (testingAuditCleanupInstalled) return;
+  testingAuditCleanupInstalled = true;
+  process.on('exit', () => {
+    for (const dir of testingAuditRoots) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  });
+}
+
 export function createAudit(options: AuditOptions = {}): Audit {
   // 测试进程（node --test）不该往用户真实的审计目录里写：没人指定目录时退到临时目录。
   const testing = !options.dir?.trim() && !process.env.EVOCU_AUDIT_DIR?.trim() && !!process.env.NODE_TEST_CONTEXT;
   const root = options.dir?.trim() || (testing ? join(tmpdir(), `evocu-audit-test-${process.pid}`) : auditDir());
+  if (testing) trackTestingAuditRoot(root);
   const log = options.log ?? (() => {});
   const activityFile = options.activityFile?.trim() || process.env.EVOCU_ACTIVITY_FILE?.trim() || join(sharedDataDir(), 'activity.json');
   const livePath = join(root, LIVE_FILE);
@@ -215,7 +229,8 @@ export function createAudit(options: AuditOptions = {}): Audit {
   let lastClean = 0;
   let closed = false;
   let activity: { at: number; value: Activity | undefined } = { at: 0, value: undefined };
-  let traceState: { day: string; seq: number; encoder: TraceEncoder; bytes: number } | null = null;
+  type TraceState = { day: string; seq: number; encoder: TraceEncoder; bytes: number; records: AuditRecord[] };
+  let traceState: TraceState | null = null;
 
   /** 审计目录得在；建不出来就说一句，这一次不写。 */
   function ensure(): boolean {
@@ -277,6 +292,43 @@ export function createAudit(options: AuditOptions = {}): Audit {
     return out.sort((left, right) => left.day === right.day ? left.seq - right.seq : (left.day < right.day ? -1 : 1));
   }
 
+  /** 从一段轨迹/日文件的原文里抓出所有 shots/… 引用（坏行也能抓，宁可不删）。 */
+  function shotRefsInText(text: string): Set<string> {
+    const refs = new Set<string>();
+    for (const match of text.matchAll(/shots\/[A-Za-z0-9._\/-]+/g)) refs.add(match[0]);
+    try {
+      for (const record of decodeTrace(text, { onBadLine: 'skip' })) if (record.shot) refs.add(record.shot);
+    } catch { /* 正则已兜底 */ }
+    return refs;
+  }
+
+  /** 读一个文件里的截图引用；读不出来/解压失败返回 null（调用方据此放弃这次回收）。 */
+  function shotRefsInFile(file: string): Set<string> | null {
+    try {
+      const data = readFileSync(file);
+      const text = (file.endsWith('.gz') ? gunzipSync(data) : data).toString('utf8');
+      return shotRefsInText(text);
+    } catch (error) { log(`审计引用读不出来：${errorText(error)}`); return null; }
+  }
+
+  /** 所有轨迹段和日 JSONL 里引用到的截图（相对审计目录）。有文件读不出来返回 null。 */
+  function referencedShots(): Set<string> | null {
+    const refs = new Set<string>();
+    const files = traceSegments().map(segment => segment.file);
+    for (const name of list(root)) if (DAY_NAME.test(name)) files.push(join(root, name));
+    for (const file of files) {
+      const found = shotRefsInFile(file);
+      if (found === null) return null;
+      for (const ref of found) refs.add(ref);
+    }
+    return refs;
+  }
+
+  /** 文件路径 → 审计记录里 shot 的写法：相对审计目录、正斜杠。 */
+  function shotRefOf(file: string): string {
+    return relative(root, file).replace(/\\/g, '/');
+  }
+
   function nextTraceSeq(day: string): number {
     let max = 0;
     for (const name of list(root)) {
@@ -286,16 +338,76 @@ export function createAudit(options: AuditOptions = {}): Audit {
     return max + 1;
   }
 
+  /**
+   * 独占创建当天的新段（O_EXCL）。多进程同一天各自拿号：扫目录的 max+1 只是起点，
+   * 撞上已存在的段号就往后挪，保证两个进程不会写进同一个文件。
+   */
+  function claimTraceSegment(day: string): number {
+    let seq = nextTraceSeq(day);
+    for (let tries = 0; tries < 10000; tries += 1, seq += 1) {
+      try {
+        closeSync(openSync(join(root, `trace-${day}.${seq}.trc`), 'wx'));
+        return seq;
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'EEXIST') throw error;
+      }
+    }
+    throw new Error('没有可用的轨迹段号：' + day);
+  }
+
+  /** 追加失败后按已落盘的记录重建 encoder，别让没写成功的那条推进上下文/时间基准。 */
+  function resetTraceEncoder(state: TraceState): void {
+    const file = join(root, `trace-${state.day}.${state.seq}.trc`);
+    if (state.bytes === 0) {
+      // 一条都还没写进去：这个段是 claimTraceSegment 刚建的空文件，删掉它，下次写重新拿号。
+      try { rmSync(file, { force: true }); } catch (error) { log(`空轨迹段没删掉：${errorText(error)}`); }
+      if (traceState === state) traceState = null;
+    } else {
+      // 截掉 appendFileSync 失败留下的半行/残字节，下一次有效帧不能拼在残行后面。
+      let regular: boolean | null = null;
+      try { regular = statSync(file).isFile(); }
+      catch (error) {
+        log(`轨迹段读不到：${errorText(error)}`);
+        // 段文件已经不在了：别再往一条没有段头的半截文件里追加，下次写新段。
+        if (traceState === state) traceState = null;
+      }
+      if (regular === true) {
+        try { truncateSync(file, state.bytes); }
+        catch (error) {
+          log(`轨迹残行没截掉：${errorText(error)}`);
+          // 残行截不掉就放弃这一段：下次写新段，残段原样留着（裁剪不会删读不出来的段）。
+          if (traceState === state) traceState = null;
+        }
+      }
+    }
+    state.encoder = createTraceEncoder({ redact: null });
+    for (const record of state.records) state.encoder.encode(record);
+  }
+
   /** 把一条记录写进当天最新热段；一段到了 512KB / 2048 步就冷归档成 .trc.gz。 */
   function writeTrace(record: AuditRecord, at: Date): void {
     const day = localDayKey(at);
     if (!traceState || traceState.day !== day) {
       if (traceState) closeTraceSegment();
-      traceState = { day, seq: nextTraceSeq(day), encoder: createTraceEncoder({ redact: null }), bytes: 0 };
+      const seq = claimTraceSegment(day);
+      try {
+        traceState = { day, seq, encoder: createTraceEncoder({ redact: null }), bytes: 0, records: [] };
+      } catch (error) {
+        // 新段还没写进任何东西：删掉刚建的空文件，别留空段。
+        try { rmSync(join(root, `trace-${day}.${seq}.trc`), { force: true }); } catch { /* 删不掉也不影响抛出原错误 */ }
+        throw error;
+      }
     }
-    const text = traceState.encoder.encode(record);
-    appendFileSync(join(root, `trace-${day}.${traceState.seq}.trc`), text, 'utf8');
+    let text: string;
+    try {
+      text = traceState.encoder.encode(record);
+      appendFileSync(join(root, `trace-${day}.${traceState.seq}.trc`), text, 'utf8');
+    } catch (error) {
+      resetTraceEncoder(traceState);
+      throw error;
+    }
     traceState.bytes += Buffer.byteLength(text, 'utf8');
+    traceState.records.push(record);
     if (traceState.bytes > ARCHIVE_BYTES_LIMIT || traceState.encoder.count >= ARCHIVE_STEPS_LIMIT) closeTraceSegment();
   }
 
@@ -382,14 +494,18 @@ export function createAudit(options: AuditOptions = {}): Audit {
     return out;
   }
 
-  /** maxScreenshotsMB：超了就从最旧的截图删。 */
+  /** maxScreenshotsMB：超了就从最旧的截图删，但还被轨迹/日文件引用的不删。 */
   function pruneShots(megabytes: number): void {
     if (!(megabytes > 0)) return;
     const files = shotFiles().sort((left, right) => left.at - right.at);
     let total = files.reduce((sum, file) => sum + file.size, 0);
     const limit = megabytes * 1024 * 1024;
+    if (total <= limit) return;
+    const refs = referencedShots();
+    if (refs === null) return; // 有轨迹读不出来：不知道谁还被引用，这次不删截图
     while (total > limit && files.length) {
       const oldest = files.shift()!;
+      if (refs.has(shotRefOf(oldest.file))) continue;
       drop(oldest.file);
       total -= oldest.size;
     }
@@ -439,40 +555,48 @@ export function createAudit(options: AuditOptions = {}): Audit {
   /** maxEntries：一天的行数超了就把最旧的丢掉，留最近的那些。旧 JSONL 走流式读；轨迹段按步数整段/尾段裁。 */
   function pruneEntries(kept: number): void {
     if (!(kept > 0)) return;
-    let changed = false;
     for (const name of list(root)) {
       if (!DAY_NAME.test(name)) continue;
       try { trimJsonlTail(join(root, name), kept); } catch (error) { log(`旧审计行没删掉：${errorText(error)}`); }
     }
+    const active = traceState ? `trace-${traceState.day}.${traceState.seq}.trc` : null;
     const segments = traceSegments();
     const days = [...new Set(segments.map(segment => segment.day))].sort();
     for (const day of days) {
       const inDay = segments.filter(segment => segment.day === day);
-      const counts = inDay.map(segment => { try { return readTraceFile(segment.file).length; } catch { return 0; } });
-      const total = counts.reduce((sum, count) => sum + count, 0);
+      // 只有整段严格解码成功的段才算得出步数、才可删可裁；读不出来、有坏行或另一进程正在写的半行段记 null，
+      // 永远不删不裁。当前热段算进步数（要保留的额度），但本身不参与删除/裁剪。
+      const counts: Array<number | null> = inDay.map(segment => { try { return readTraceFile(segment.file).length; } catch { return null; } });
+      const activeIndex = inDay.findIndex(segment => segment.name === active);
+      const total = counts.reduce<number>((sum, count) => sum + (count ?? 0), 0);
       let excess = total - kept;
       if (excess <= 0) continue;
       for (let index = 0; index < inDay.length && excess > 0; index += 1) {
+        if (index === activeIndex) continue;
         const steps = counts[index];
+        if (steps === null) continue;
         if (steps <= excess) {
           drop(inDay[index].file);
           excess -= steps;
-          changed = true;
           continue;
         }
         try {
           const records = readTraceFile(inDay[index].file);
-          const keepTail = records.slice(steps - excess);
+          const keepTail = records.slice(excess);
           const target = inDay[index].file.endsWith('.gz') ? inDay[index].file.slice(0, -3) : inDay[index].file;
-          writeFileSync(target, encodeTrace(keepTail, { redact: null }), 'utf8');
+          const temporary = `${target}.${process.pid}.tmp`;
+          try {
+            writeFileSync(temporary, encodeTrace(keepTail, { redact: null }), 'utf8');
+            renameSync(temporary, target);
+          } catch (error) {
+            try { rmSync(temporary, { force: true }); } catch { /* keep original error */ }
+            throw error;
+          }
           if (target !== inDay[index].file) drop(inDay[index].file);
-          changed = true;
         } catch (error) { log(`旧审计行没删掉：${errorText(error)}`); }
         excess = 0;
       }
     }
-    // A trimmed segment may be the one traceState is still encoding into; start a fresh segment on the next write.
-    if (changed) traceState = null;
   }
 
   /**
@@ -509,12 +633,10 @@ export function createAudit(options: AuditOptions = {}): Audit {
   /** 只留仍被存活轨迹段引用的 CAS 截图（shots/blobs/<sha>.png）。 */
   function sweepBlobs(): void {
     try {
-      const refs: string[] = [];
-      for (const segment of traceSegments()) {
-        try { for (const record of readTraceFile(segment.file)) if (record.shot) refs.push(record.shot); }
-        catch { /* 坏段不拖累清理 */ }
-      }
-      gcVisualBlobs(root, refs);
+      if (!existsSync(join(root, 'shots', 'blobs'))) return; // 没有 CAS 截图可回收，别去扫一堆日志
+      const refs = referencedShots();
+      if (refs === null) return; // 有段读不出来：不知道它引用了哪些 blob，这次不回收
+      gcVisualBlobs(root, [...refs]);
     } catch (error) { log(`旧截图没清掉：${errorText(error)}`); }
   }
 
@@ -562,6 +684,8 @@ export function createAudit(options: AuditOptions = {}): Audit {
         };
         if (typeof entry.mode === 'string' && entry.mode !== '') record.mode = entry.mode;
         if (entry.sessionId !== undefined) record.sessionId = entry.sessionId;
+        try { appendFileSync(join(root, dayFile(at)), auditRecordToLine(record) + '\n', 'utf8'); }
+        catch (error) { log(`审计没写进去：${errorText(error)}`); }
         try { writeTrace(record, at); }
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
         live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '' });

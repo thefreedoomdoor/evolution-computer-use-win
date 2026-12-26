@@ -72,7 +72,7 @@ function makeComputer(t: TestContext, order: string[], extra: Record<string, unk
     dataDir, browser: browser() as never, platform: 'win32', inbox: false,
     desktopDriver: () => ({ call: async () => ({}), running: () => true, stop: () => {} }),
     sessionHost: fakes.host as never,
-    sessionDeliver: async () => fakes.delivery as never,
+    sessionDeliver: async () => { order.push('deliver'); return fakes.delivery as never; },
     sessionTracker: fakes.tracker as never,
     ...extra,
   } as never);
@@ -102,6 +102,7 @@ test('starting a session enumerates once before connect and starts one child-ses
   assert.equal(order.filter((x) => x === 'enumerate').length, 1);
   assert.ok(order.indexOf('enumerate') < order.indexOf('connect'));
   assert.ok(order.indexOf('connect') < order.indexOf('guard-start'));
+  assert.ok(order.indexOf('guard-start') < order.indexOf('deliver'));
   assert.equal(order.filter((x) => x === 'guard-start').length, 1);
   assert.equal(guard.requests.length, 1);
   assert.equal(guard.requests[0].sessionId, 4242);
@@ -178,4 +179,53 @@ test('a second session can start another guard after the previous one stopped', 
   await computer.call('desktop_mode', { mode: 'session', confirm: true });
   assert.equal(guard.requests.length, 2);
   assert.equal(guard.stops(), 1);
+});
+
+test('a failed helper delivery logs off the child session and stops the guard', async (t) => {
+  const order: string[] = [];
+  const guard = makeGuard(order);
+  const logs: string[] = [];
+  const logoff: number[] = [];
+  const { computer, dataDir } = makeComputer(t, order, {
+    sessionAutostartDeps: guard.deps,
+    log: (line: string) => logs.push(line),
+    sessionDeliver: async () => {
+      order.push('deliver');
+      return { ok: false, tier: 'self', elevated: false, pid: 0, errorCode: 'E_DELIVER', message: '子会话 helper 投递失败：用户取消了 UAC 提权。', attempts: [], hello: false, pipeName: '', helloKey: '', stageDir: '', link: null } as never;
+    },
+    sessionLogoff: (id: number) => { order.push('logoff:' + id); logoff.push(id); return true; },
+  });
+  const started = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(computer.desktopMode(), 'off');
+  assert.ok(started.text.includes('UAC'), started.text);
+  assert.deepEqual(logoff, [4242]);
+  assert.equal(guard.stops(), 1);
+  assert.ok(order.indexOf('guard-start') < order.indexOf('deliver'));
+  assert.ok(order.indexOf('deliver') < order.indexOf('logoff:4242'));
+  assert.ok(logs.some((line) => line.includes('已注销未接管的子会话：4242')), logs.join('|'));
+  assert.equal(existsSync(join(dataDir, 'session-autostart')), false);
+});
+
+test('a start aborted while helper delivery is pending logs off the child session and stops the guard', async (t) => {
+  const order: string[] = [];
+  const guard = makeGuard(order);
+  const logoff: number[] = [];
+  let resolveDelivery: ((value: unknown) => void) | undefined;
+  const { computer, fakes } = makeComputer(t, order, {
+    sessionAutostartDeps: guard.deps,
+    sessionDeliver: () => { order.push('deliver'); return new Promise((resolve) => { resolveDelivery = resolve; }); },
+    sessionLogoff: (id: number) => { order.push('logoff:' + id); logoff.push(id); return true; },
+  });
+  const pending = computer.call('desktop_mode', { mode: 'session', confirm: true });
+  for (let i = 0; i < 200 && typeof resolveDelivery !== 'function'; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof resolveDelivery, 'function');
+  assert.equal(guard.stops(), 0);
+  computer.stop();
+  assert.equal(guard.stops(), 1);
+  resolveDelivery!(fakes.delivery);
+  const result = await pending;
+  assert.equal(computer.desktopMode(), 'off');
+  assert.ok(result.text.includes('中止'), result.text);
+  assert.deepEqual(logoff, [4242]);
+  assert.ok(order.indexOf('deliver') < order.indexOf('logoff:4242'));
 });

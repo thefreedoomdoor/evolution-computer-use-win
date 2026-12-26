@@ -1,6 +1,6 @@
 {
     "schemaVersion":  1,
-    "version":  "0.6.3",
+    "version":  "0.5.0",
     "runtime":  "netfx-clr4",
     "helpers":  {
                     "native":  {
@@ -20,18 +20,18 @@
                                   },
                     "takeover":  {
                                      "file":  "wcu-takeover-netfx.dll",
-                                     "sourceHash":  "8e319985deba5bcf",
-                                     "sha256":  "e3e882416265c32585c15d9836166ede1d7b5f427106e82fa04d73c7b200a9cd"
+                                     "sourceHash":  "bd1ae6ffcda6726e",
+                                     "sha256":  "936792735a812dd922051a9662bd8129a06e50902122e09caf13d6789d05b1ad"
                                  },
                     "win32":  {
                                   "file":  "wcu-win32-netfx.dll",
-                                  "sourceHash":  "bad77a3424f560d7",
-                                  "sha256":  "2d8b71477c42d420ba0947d4500e0ae361376e84fea124165c3affa415258f08"
+                                  "sourceHash":  "32dc9e87feaea205",
+                                  "sha256":  "259634381795900eb808657c2b4923be26ae5cf078589b349393ff448c430cb1"
                               },
                     "session":  {
                                     "file":  "wcu-session-netfx.dll",
-                                    "sourceHash":  "c719eba04317a8f3",
-                                    "sha256":  "5e15f1e5421c807f0c6bc6ee6096087a4f9f51025e02def35afa2ccdf982dd8f"
+                                    "sourceHash":  "ef69dd8dae5045be",
+                                    "sha256":  "7565d502981b18b16b06329416ee5cd2c58f8f002a7384f67829f2f105716928"
                                 }
                 }
 }

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -156,9 +156,9 @@ test('manifest sourceHash equals the live source block hash for both helpers', {
   assert.equal(manifest.helpers.win32.sourceHash, WIN32_SOURCE_HASH);
   assert.equal(manifest.helpers.session.sourceHash, SESSION_SOURCE_HASH);
   assert.equal(manifest.helpers.takeover.sourceHash, TAKEOVER_SOURCE_HASH);
-  assert.equal(WIN32_SOURCE_HASH, 'bad77a3424f560d7');
-  assert.equal(SESSION_SOURCE_HASH, 'c719eba04317a8f3');
-  assert.equal(TAKEOVER_SOURCE_HASH, '8e319985deba5bcf');
+  assert.equal(WIN32_SOURCE_HASH, '32dc9e87feaea205');
+  assert.equal(SESSION_SOURCE_HASH, 'ef69dd8dae5045be');
+  assert.equal(TAKEOVER_SOURCE_HASH, 'bd1ae6ffcda6726e');
 });
 
 test('manifest sha256 equals the bytes of both built DLLs', { skip: WINDOWS_ONLY }, () => {
@@ -208,7 +208,7 @@ test('cold start: precompiled load recorded against Add-Type source compile (no 
       "if ($Mode -eq 'precompiled') {",
       '  $sw = [Diagnostics.Stopwatch]::StartNew()',
       "  $a = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes(" + psQuote(WIN32_DLL_PATH) + "))",
-      '  $null = $a.GetType(\'Desk\')',
+      '  if ($null -eq $a.GetType(\'Desk\')) { throw \'Desk type missing\' }',
       '  $sw.Stop()',
       "} else {",
       "  $source = [IO.File]::ReadAllText(" + psQuote(sourcePath) + ", [Text.Encoding]::UTF8)",
@@ -216,14 +216,18 @@ test('cold start: precompiled load recorded against Add-Type source compile (no 
       "  $fx = [Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()",
       "  $refs = @((Join-Path $fx 'System.Drawing.dll'), (Join-Path $fx 'WPF\\UIAutomationClient.dll'), (Join-Path $fx 'WPF\\UIAutomationTypes.dll'), (Join-Path $fx 'WPF\\WindowsBase.dll'), (Join-Path $fx 'Accessibility.dll'))",
       "  Add-Type -TypeDefinition $source -ReferencedAssemblies $refs",
+      '  if ($null -eq (\'Desk\' -as [type])) { throw \'Desk type missing\' }',
       '  $sw.Stop()',
       '}',
       "Write-Output ('ELAPSED_MS=' + [Math]::Round($sw.Elapsed.TotalMilliseconds, 2))",
+      "Write-Output 'TYPE_OK=1'",
     ].join('\n'), 'utf8');
     const pre = runPowerShellFile(script, { MODE: 'precompiled' });
     const src = runPowerShellFile(script, { MODE: 'source' });
     assert.equal(pre.status, 0, pre.stderr);
     assert.equal(src.status, 0, src.stderr);
+    assert.equal(parseFields(pre.stdout).TYPE_OK, '1');
+    assert.equal(parseFields(src.stdout).TYPE_OK, '1');
     const preMs = Number(parseFields(pre.stdout).ELAPSED_MS);
     const srcMs = Number(parseFields(src.stdout).ELAPSED_MS);
     assert.ok(Number.isFinite(preMs) && preMs > 0);
@@ -303,8 +307,9 @@ test('missing DLL is rejected with the exact message and no type is loaded', { s
     assert.equal(run.status, 0, run.stderr);
     assert.equal(parseFields(run.stdout).RESULT, 'False');
     assert.equal(parseFields(run.stdout).TYPE_LOADED_BEFORE, 'False');
-    // PowerShell reports the path exactly as given; mkdtemp keeps the TEMP casing, so do not canonicalize it.
-    const canonicalDllPath = join(dir, 'loader-root', 'native', 'wcu-takeover-netfx.dll');
+    // PowerShell resolves the long path; TEMP may be an 8.3 short path (FREEZI~1), so canonicalize the root.
+    const canonicalDir = realpathSync.native(dir);
+    const canonicalDllPath = join(canonicalDir, 'loader-root', 'native', 'wcu-takeover-netfx.dll');
     const expected = 'Precompiled takeover unavailable: Exception calling "GetAttributes" with "1" argument(s): "Could not find file \'' + canonicalDllPath + '\'." Falling back to source.';
     assert.equal(run.stderr.trim(), expected);
   });
@@ -514,12 +519,15 @@ test('child-session-host.ps1 and child-session-launch.ps1 load precompiled wcu-s
   assert.equal(slow.hasAx, true);
 });
 
-test('staged copy of child-session-launch.ps1 resolves scriptsRoot from StagedJob JSON and hits precompiled DLL', { skip: WINDOWS_ONLY }, t => {
+test('staged copy of child-session-launch.ps1 resolves scriptsRoot from its own location and ignores the job scriptsRoot', { skip: WINDOWS_ONLY }, t => {
   const stageDir = mkdtempSync(join(tmpdir(), 'wcu-launch-staged-'));
   t.after(() => rmSync(stageDir, { recursive: true, force: true }));
   const stagedLaunch = join(stageDir, 'child-session-launch.ps1');
   const jobFile = join(stageDir, 'child-session-job.json');
   cpSync(LAUNCH_PS_PATH, stagedLaunch);
+  cpSync(NATIVE_LOADER_PATH, join(stageDir, 'native-loader.ps1'));
+  cpSync(HOST_PS_PATH, join(stageDir, 'child-session-host.ps1'));
+  cpSync(join(ROOT, 'scripts', 'native'), join(stageDir, 'native'), { recursive: true });
   writeFileSync(jobFile, JSON.stringify({ scriptsRoot: join(ROOT, 'scripts') }), 'utf8');
 
   const stagedProbe = [
@@ -530,7 +538,9 @@ test('staged copy of child-session-launch.ps1 resolves scriptsRoot from StagedJo
     '$StagedJob = ' + psQuote(jobFile),
     '$launchSlice = $launchText.Substring($paramEnd, $lCut - $paramEnd).Replace("`$PSScriptRoot", ' + psQuote(psQuote(stageDir)) + ')',
     'Invoke-Expression $launchSlice',
-    '[Console]::Out.WriteLine((@{ stagedPrecompiled = $precompiledSession; hasType = ($null -ne [EvolutionCuChildSession.SessionLaunchNative]); resolvedRoot = $resolvedScriptsRoot } | ConvertTo-Json -Compress))',
+    '$stagedManifest = [IO.File]::ReadAllText((Join-Path $resolvedScriptsRoot "native/manifest.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json',
+    '$sourceMatches = ($stagedManifest.helpers.session.sourceHash -ceq (Get-NativeSourceHash $sessionSource))',
+    '[Console]::Out.WriteLine((@{ stagedPrecompiled = $precompiledSession; sourceMatches = $sourceMatches; hasType = ($null -ne [EvolutionCuChildSession.SessionLaunchNative]); resolvedRoot = $resolvedScriptsRoot } | ConvertTo-Json -Compress))',
   ].join('\n');
 
   const run = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-Command', stagedProbe], {
@@ -539,8 +549,9 @@ test('staged copy of child-session-launch.ps1 resolves scriptsRoot from StagedJo
     env: { ...process.env, WCU_DISABLE_PRECOMPILED: '' },
   });
   assert.equal(run.status, 0, run.stderr + run.stdout);
-  const res = JSON.parse(run.stdout.trim()) as { stagedPrecompiled: boolean; hasType: boolean; resolvedRoot: string };
-  assert.equal(res.stagedPrecompiled, true);
+  const res = JSON.parse(run.stdout.trim()) as { stagedPrecompiled: boolean; sourceMatches: boolean; hasType: boolean; resolvedRoot: string };
+  assert.equal(res.resolvedRoot, stageDir);
   assert.equal(res.hasType, true);
-  assert.equal(res.resolvedRoot, join(ROOT, 'scripts'));
+  // The precompiled DLL is used only when the manifest matches the staged script's own source.
+  assert.equal(res.stagedPrecompiled, res.sourceMatches);
 });

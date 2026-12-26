@@ -5,6 +5,11 @@
 # foreground stay theirs. Stdin closing is the only way this process ends.
 # With -Pipe it is foreground mode's helper instead: started as administrator, it talks over that pipe (see below).
 param([string]$Pipe = '', [string]$Key = '')
+# Session helpers started through the elevated launcher receive the hello key in their environment, not on a command line.
+if ([string]::IsNullOrEmpty($Key)) { $Key = $env:EVOCU_SESSION_HELLO_KEY }
+if (-not [string]::IsNullOrEmpty($env:EVOCU_SESSION_HELLO_KEY)) {
+    Remove-Item Env:EVOCU_SESSION_HELLO_KEY -ErrorAction SilentlyContinue
+}
 $ErrorActionPreference = 'Stop'
 
 $win32Source = @'
@@ -78,6 +83,10 @@ public static class Desk {
   }
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint affinity);
+  [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int AssocQueryStringW(uint flags, uint str, string assoc, string extra, System.Text.StringBuilder output, ref uint length);
+  [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
@@ -107,6 +116,50 @@ public static class Desk {
   public static void Aware() { SetProcessDpiAwarenessContext(PER_MONITOR); SetThreadDpiAwarenessContext(PER_MONITOR); }
 
   public static long Foreground() { return GetForegroundWindow().ToInt64(); }
+  /** Keyboard focus of the foreground thread, without touching it. */
+  public static long Focus() {
+    var front = GetForegroundWindow();
+    if (front == IntPtr.Zero) return 0;
+    uint pid, thread = GetWindowThreadProcessId(front, out pid);
+    var info = new GUITHREADINFO(); info.cbSize = Marshal.SizeOf(info);
+    return GetGUIThreadInfo(thread, ref info) && info.hwndFocus != IntPtr.Zero ? info.hwndFocus.ToInt64() : 0;
+  }
+  public static bool CursorTo(int x, int y) { return SetCursorPos(x, y); }
+  /** AssocQueryString(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, extension, null): empty when Windows has no default program. */
+  public static string AssocExecutable(string file) {
+    string ext = System.IO.Path.GetExtension(file);
+    if (string.IsNullOrEmpty(ext)) return "";
+    uint len = 1024;
+    var buffer = new System.Text.StringBuilder((int)len);
+    int hr = AssocQueryStringW(0, 2, ext, null, buffer, ref len);
+    return hr == 0 ? buffer.ToString() : "";
+  }
+  /** IME conversion/open state of the foreground window's default IME, best effort; null when unavailable. */
+  public static int[] ImeState(long hwnd) {
+    if (hwnd == 0) return null;
+    try {
+      IntPtr ime = ImmGetDefaultIMEWnd(new IntPtr(hwnd));
+      if (ime == IntPtr.Zero) return null;
+      int conversion = SendClickToControl(ime, 0x283, (IntPtr)1, IntPtr.Zero).ToInt32();
+      int open = SendClickToControl(ime, 0x283, (IntPtr)5, IntPtr.Zero).ToInt32();
+      return new int[] { conversion, open };
+    } catch (Exception) { return null; }
+  }
+  public static bool SetImeState(long hwnd, int conversion, int open) {
+    if (hwnd == 0) return false;
+    try {
+      IntPtr ime = ImmGetDefaultIMEWnd(new IntPtr(hwnd));
+      if (ime == IntPtr.Zero) return false;
+      SendClickToControl(ime, 0x283, (IntPtr)2, new IntPtr(conversion));
+      SendClickToControl(ime, 0x283, (IntPtr)6, new IntPtr(open));
+      return true;
+    } catch (Exception) { return false; }
+  }
+  public static int[] DisplaySize() { return new int[] { GetSystemMetrics(0), GetSystemMetrics(1) }; }
+  public static uint DisplayAffinity(long hwnd) {
+    uint affinity;
+    return GetWindowDisplayAffinity(new IntPtr(hwnd), out affinity) ? affinity : 0;
+  }
 
   /**
    * Top-level windows a person could look at: visible, not a tool window, not cloaked, titled. Owned ones count: a
@@ -463,35 +516,19 @@ public static class Desk {
   }
 
   /**
-   * Posted key messages do not change the keyboard state a program reads for Ctrl, Shift and Alt, so for a
-   * combination that window's input state is shared for a moment and the modifiers set in it, then put back.
+   * Background-mode key press via pure PostMessage. Never attaches thread input or mutates global keyboard state,
+   * so the user's foreground keyboard is never disturbed. Modifier combinations require UIA, a child session, or L3.
    */
   public static void Key(long hwnd, int vk, int[] modifiers, int hold) {
+    if (modifiers != null && modifiers.Length > 0) {
+      throw new InvalidOperationException("MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND: background mode refuses modifier combinations to avoid attaching thread input or affecting the foreground user; use uia, session, or L3 foreground instead.");
+    }
     uint thread;
     var to = Focused(Live(hwnd), out thread);
-    uint me = GetCurrentThreadId();
-    bool shared = modifiers.Length > 0 && AttachThreadInput(me, thread, true);
-    var saved = new byte[256];
-    bool alt = Array.IndexOf(modifiers, 0x12) >= 0;
-    uint down = alt ? 0x104u : 0x100u, up = alt ? 0x105u : 0x101u;
-    try {
-      if (shared) {
-        GetKeyboardState(saved);
-        var state = (byte[])saved.Clone();
-        // Qt and others ask for the left key (VK_LCONTROL), not only the generic one.
-        foreach (var m in modifiers) { state[m] |= 0x80; state[Left(m)] |= 0x80; }
-        SetKeyboardState(state);
-      }
-      foreach (var m in modifiers) PostMessage(to, m == 0x12 ? 0x104u : 0x100u, new IntPtr(m), KeyBits(m, false));
-      PostMessage(to, down, new IntPtr(vk), KeyBits(vk, false));
-      if (hold > 0) Thread.Sleep(hold);
-      PostMessage(to, up, new IntPtr(vk), KeyBits(vk, true));
-      for (int i = modifiers.Length - 1; i >= 0; i--) PostMessage(to, modifiers[i] == 0x12 ? 0x105u : 0x101u, new IntPtr(modifiers[i]), KeyBits(modifiers[i], true));
-      // The program reads the state when it takes the messages, which is a moment later.
-      if (shared) Thread.Sleep(200);
-    } finally {
-      if (shared) { SetKeyboardState(saved); AttachThreadInput(me, thread, false); }
-    }
+    uint down = 0x100u, up = 0x101u;
+    PostMessage(to, down, new IntPtr(vk), KeyBits(vk, false));
+    if (hold > 0) Thread.Sleep(hold);
+    PostMessage(to, up, new IntPtr(vk), KeyBits(vk, true));
   }
 
   /** A minimized window back to its place, without activating it: the user keeps the focus. */
@@ -664,6 +701,7 @@ public static class Desk {
     int x = 0, y = 0, width = 0, height = 0;
     if (!box.IsEmpty) { x = (int)Math.Round(box.X); y = (int)Math.Round(box.Y); width = (int)Math.Round(box.Width); height = (int)Math.Round(box.Height); }
     row["x"] = x; row["y"] = y; row["width"] = width; row["height"] = height;
+    row["hasBounds"] = !box.IsEmpty;
     return row;
   }
 
@@ -1950,7 +1988,20 @@ function UseCursor([long]$hwnd) {
   [Desk]::CursorSink = [Action[int,int]]{ param($x, $y) [Sign]::Cursor([Desk]::CursorHwnd, [int]$x, [int]$y) }
 }
 
+function ConvertTo-SafeUrlArgument([string]$Url) {
+  # Browser executables receive the URL on their command line. Accept only http(s) URLs without whitespace or
+  # control characters, then quote and escape the URL as one Windows argument so it cannot split into extra
+  # browser switches (for example --disable-web-security).
+  if ([string]::IsNullOrEmpty($Url)) { throw 'url required' }
+  if ($Url -notmatch '^https?://') { throw 'url must start with http:// or https://' }
+  if ($Url -match '[\s\p{Cc}]') { throw 'url cannot contain whitespace or control characters' }
+  $escaped = [regex]::Replace($Url, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
+}
+
 function Open-IsolatedSessionUrl([string]$Url) {
+  $urlArg = ConvertTo-SafeUrlArgument $Url
   # Use the user's default browser with a child-session-only profile so Chromium cannot hand the URL off to
   # the user's existing main-desktop browser through its cross-session singleton pipe.
   try {
@@ -1981,9 +2032,9 @@ function Open-IsolatedSessionUrl([string]$Url) {
     New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
     $quotedProfile = '"' + $profileDir + '"'
     if ($kind -eq 'firefox') {
-      $start = @{ FilePath = [string]$exe; ArgumentList = @('-profile', $quotedProfile, '-no-remote', $Url) }
+      $start = @{ FilePath = [string]$exe; ArgumentList = @('-profile', $quotedProfile, '-no-remote', $urlArg) }
     } else {
-      $start = @{ FilePath = [string]$exe; ArgumentList = @(('--user-data-dir=' + $quotedProfile), '--no-first-run', '--no-default-browser-check', '--new-window', $Url) }
+      $start = @{ FilePath = [string]$exe; ArgumentList = @(('--user-data-dir=' + $quotedProfile), '--no-first-run', '--no-default-browser-check', '--new-window', $urlArg) }
     }
     Start-Process @start
     return @{ isolated = $true }
@@ -2005,11 +2056,13 @@ function Run($op, $a) {
     }
     # ShellExecute: the browser fetches the page itself; no synthetic keys into Chromium.
     'url' {
+      $url = [string]$a.url
+      $null = ConvertTo-SafeUrlArgument $url
       if ($a.isolated) {
-        $launched = Open-IsolatedSessionUrl ([string]$a.url)
+        $launched = Open-IsolatedSessionUrl $url
         if ($launched.isolated) { return $launched }
       }
-      Start-Process -FilePath ([string]$a.url); return @{}
+      Start-Process -FilePath $url; return @{}
     }
     'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
     'click' { UseCursor([long]$a.hwnd); [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
@@ -2026,6 +2079,53 @@ function Run($op, $a) {
       return [Desk]::Uia([long]$a.hwnd, [string]$a.op, [string]$a.ref, $value, [int]$a.max)
     }
     'openfile' { Start-Process -FilePath ([string]$a.file); return @{} }
+    # Read-only association lookup: a missing default program is a warning, not a reason to fail document opening.
+    'assoc' { return @{ executable = [Desk]::AssocExecutable([string]$a.file) } }
+    # Built-in document viewer fallback (plugin-managed WinForms window; no default program required).
+    'viewer' {
+      $script = [string]$a.script
+      $file = [string]$a.file
+      if (-not (Test-Path -LiteralPath $script)) { throw 'VIEWER_SCRIPT_MISSING' }
+      if (-not (Test-Path -LiteralPath $file)) { throw 'VIEWER_FILE_MISSING' }
+      $title = if ($a.title) { [string]$a.title } else { 'Evolution CU Viewer' }
+      $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+      $quote = {
+        param($v)
+        $s = [string]$v
+        $escaped = [regex]::Replace($s, '(\\*)"', '$1$1\"')
+        $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+        '"' + $escaped + '"'
+      }
+      $argList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (& $quote $script), '-File', (& $quote $file), '-Title', (& $quote $title))
+      Start-Process -FilePath $ps -ArgumentList $argList -WindowStyle Hidden
+      return @{}
+    }
+    # Snapshot the user's foreground environment for background-isolation and L3 restore checks.
+    'envstate' {
+      $front = [Desk]::Foreground()
+      $clip = $null
+      try { $clip = [Desk]::ClipGet() } catch { $clip = $null }
+      $ime = $null
+      try { $ime = [Desk]::ImeState($front) } catch { $ime = $null }
+      $devices = @()
+      try { $devices = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Status }) } catch { }
+      $audiodg = $false
+      try { $audiodg = [bool](Get-Process audiodg -ErrorAction SilentlyContinue) } catch { }
+      return @{ foreground = $front; focus = [Desk]::Focus(); cursor = @([Desk]::Cursor()); clipboard = @{ present = ($null -ne $clip); text = $clip }; ime = $ime; display = @([Desk]::DisplaySize()); audio = @{ devices = $devices; audiodg = $audiodg } }
+    }
+    'restorestate' {
+      $s = $a.state
+      if (-not $s) { throw 'RESTORE_STATE_MISSING' }
+      $frontOk = $true
+      if ($s.foreground) { $frontOk = [Desk]::Refocus([long]$s.foreground) }
+      $cursorOk = $false
+      if ($s.cursor -and $s.cursor.Count -ge 2) { $cursorOk = [Desk]::CursorTo([int]$s.cursor[0], [int]$s.cursor[1]) }
+      $clipOk = $true
+      if ($s.clipboard -and $s.clipboard.present) { $clipOk = [Desk]::ClipSet([string]$s.clipboard.text) }
+      $imeOk = $true
+      if ($s.ime -and $s.ime.Count -ge 2) { $imeOk = [Desk]::SetImeState([long]$s.foreground, [int]$s.ime[0], [int]$s.ime[1]) }
+      return @{ foreground = $frontOk; cursor = $cursorOk; clipboard = $clipOk; ime = $imeOk }
+    }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return @{} }
     # Clipboard: get reads the user's shared text, set replaces it, paste posts WM_PASTE to the window's focused control.
     'clipget' {
@@ -2066,8 +2166,11 @@ function Run($op, $a) {
 }
 
 while ($null -ne ($line = $reader.ReadLine())) {
-  $request = $line | ConvertFrom-Json
-  try { $reply = @{ id = $request.id; data = (Run $request.op $request.args) } }
+  $request = $null
+  try {
+    $request = $line | ConvertFrom-Json
+    $reply = @{ id = $request.id; data = (Run $request.op $request.args) }
+  }
   catch {
     # A failed C# static call arrives wrapped: PowerShell raises a MethodInvocationException whose message reads
     # "Exception calling "Uia" with "5" argument(s): "<the sentence the C# side threw>"". The model should see that
@@ -2078,7 +2181,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
       if ($null -eq $inner -or [string]::IsNullOrEmpty($inner.Message)) { break }
       $failure = $inner
     }
-    $reply = @{ id = $request.id; error = $failure.Message }
+    $reply = @{ id = if ($null -ne $request) { $request.id } else { $null }; error = $failure.Message }
   }
   # The sign's own thread writes its events to the same stream, so a line is written whole under one lock.
   $text = $reply | ConvertTo-Json -Compress -Depth 6

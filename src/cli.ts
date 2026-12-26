@@ -6,6 +6,7 @@ import { createGunzip } from 'node:zlib';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createComputerUse } from './computer.ts';
+import { cleanupRuntimeData } from './browser/runtime.ts';
 import { auditDir } from './appearance.ts';
 import type { DesktopMode } from './desktop/mode.ts';
 import { startupDesktopMode } from './desktop/modeFile.ts';
@@ -14,7 +15,7 @@ import { INSTRUCTIONS } from './instructions.ts';
 import { serveMcp } from './mcp/server.ts';
 import { SESSION_PREVIEW_CONTROL_FILE, startSessionControlServer } from './desktop/sessionControl.ts';
 import { startThoughtOverlay } from './desktop/overlay.ts';
-import { auditRecordsToJsonl, decodeTrace } from './trace/codec.ts';
+import { auditRecordToLine, auditRecordsToJsonl, createTraceDecoder } from './trace/codec.ts';
 import type { AuditRecord } from './trace/codec.ts';
 import { localDayKey } from './trace/archive.ts';
 import { distillProcedure } from './trace/distill.ts';
@@ -33,6 +34,7 @@ const HELP = `evolution-computer-use-win：会自己进化的电脑操作插件�
   evolution-computer-use-win routines [选项]  跑一遍例行操作（onAlarm），打印结果，给定时任务用
   evolution-computer-use-win status [选项]    列出学会的操作
   evolution-computer-use-win init [选项]      扫描软件位置、自测电脑操作，写一份报告
+  evolution-computer-use-win cleanup [选项]   关闭内置 Chromium 进程并清理隔离 profile/cache（卸载用）
   evolution-computer-use-win trace export [选项]  还原某天的轨迹：audit jsonl（默认）或可读回放 md
   evolution-computer-use-win trace distill [选项]  把某天的紧凑轨迹蒸馏成 procedure 草稿 JSON
   evolution-computer-use-win trace visual [选项]   用 RGBA 帧目录生成、校验并持久化视觉差分时间线
@@ -40,8 +42,8 @@ const HELP = `evolution-computer-use-win：会自己进化的电脑操作插件�
 选项：
   --data <目录>         数据目录，默认 ~/.evolution-computer-use
   --procedures <目录>   操作目录，默认 <数据目录>/procedures（几个 Agent 共用学会的操作就指向同一处）
-  --profile <目录>      浏览器配置目录，默认 <数据目录>/browser（含登录态）
-  --desktop <模式>      off（默认）｜background（后台：投递输入，不动鼠标）｜session（子会话：独立桌面，不占主桌面键鼠）｜foreground（前台：真鼠标键盘，启动时要确认管理员权限）
+  --profile <目录>      浏览器隔离 profile 目录，默认 <数据目录>/browser（含登录态）
+  --desktop <模式>      off（默认）｜background（后台：投递输入，不动鼠标）｜session（子会话：独立桌面，不占主桌面键鼠）｜foreground（前台 L3：真鼠标键盘，启动时确认管理员权限并经提示音+非抢焦点通知授权）
   --date <日期>         trace export / distill 的日期，YYYY-MM-DD（默认有轨迹的日期）
   --format <格式>       trace export 的输出：jsonl（默认，等价于 audit-YYYY-MM-DD.jsonl）或 md（可读回放）
   --where <模式>        trace distill 的草稿 where：desktop（默认）｜screen｜session
@@ -66,7 +68,7 @@ const HELP = `evolution-computer-use-win：会自己进化的电脑操作插件�
   -h, --help            显示这段说明`;
 
 const STOP_FILE = 'desktop-stopped';
-type Options = { data: string; procedures?: string; profile?: string; desktop: string; name?: string; inbox: boolean; ignore: string[]; messages: boolean; overlay: boolean; selftest: boolean; network: boolean; json: boolean; lazy: boolean; date?: string; format?: string; where?: string; session?: string; tool?: string; frames?: string; width?: string; height?: string; interval?: string; step?: string; out?: string; persist?: boolean };
+type Options = { data: string; dataGiven: boolean; procedures?: string; profile?: string; desktop: string; name?: string; inbox: boolean; ignore: string[]; messages: boolean; overlay: boolean; selftest: boolean; network: boolean; json: boolean; lazy: boolean; date?: string; format?: string; where?: string; session?: string; tool?: string; frames?: string; width?: string; height?: string; interval?: string; step?: string; out?: string; persist?: boolean };
 
 function parse(argv: string[]): { command: string; options: Options } {
   const { values, positionals } = parseArgs({
@@ -87,7 +89,7 @@ function parse(argv: string[]): { command: string; options: Options } {
   const trace = first === 'trace';
   if (trace) {
     if (positionals.length !== 2 || !['export', 'distill', 'visual'].includes(positionals[1] ?? '')) throw new Error(`不认识的命令：${positionals.join(' ')}`);
-  } else if (!['serve', 'resume', 'routines', 'status', 'init'].includes(first) || positionals.length > 1) {
+  } else if (!['serve', 'resume', 'routines', 'status', 'init', 'cleanup'].includes(first) || positionals.length > 1) {
     throw new Error(`不认识的命令：${positionals.join(' ')}`);
   }
   const command = trace ? `trace ${positionals[1]}` : first;
@@ -100,7 +102,7 @@ function parse(argv: string[]): { command: string; options: Options } {
   return {
     command,
     options: {
-      data: resolve(values.data ?? join(homedir(), '.evolution-computer-use')),
+      data: resolve(values.data ?? join(homedir(), '.evolution-computer-use')), dataGiven: values.data !== undefined,
       ...(values.procedures ? { procedures: resolve(values.procedures) } : {}), ...(values.profile ? { profile: resolve(values.profile) } : {}),
       desktop, ...(values.name ? { name: values.name } : {}), inbox: !values['no-inbox'], messages: !values['no-messages'],
       overlay: !values['no-overlay'],
@@ -129,23 +131,125 @@ function traceFiles(dir: string): TraceFile[] {
   return files.sort((a, b) => a.date === b.date ? a.seq - b.seq : (a.date < b.date ? -1 : 1));
 }
 
-async function readTraceText(path: string): Promise<string> {
-  const source = createReadStream(path);
-  const stream = path.endsWith('.gz') ? source.pipe(createGunzip()) : source;
-  const lines: string[] = [];
-  const reader = createInterface({ input: stream, crlfDelay: Infinity });
-  try { for await (const line of reader) lines.push(line); } finally { reader.close(); source.destroy(); }
-  return lines.join('\n');
+/** trace 命令读的审计目录：显式 --data 时用 <数据目录>/audit；没给时沿用 auditDir()（认 EVOCU_AUDIT_DIR）。 */
+function traceDir(options: Options): string {
+  return options.dataGiven ? join(options.data, 'audit') : auditDir();
 }
 
-function legacyTraceRecords(dir: string, date: string): AuditRecord[] {
-  const file = join(dir, `audit-${date}.jsonl`);
-  if (!existsSync(file)) return [];
-  const out: AuditRecord[] = [];
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    if (line.trim()) out.push(JSON.parse(line) as AuditRecord);
+/** 逐行读文本文件，不把整个文件读进内存；读盘错误直接从 for await 抛出，不会悄悄读成空。 */
+async function* streamLines(path: string): AsyncGenerator<string> {
+  const source = createReadStream(path, { encoding: 'utf8' });
+  let pending = '';
+  try {
+    for await (const chunk of source) {
+      pending += chunk as string;
+      let cut = pending.indexOf('\n');
+      while (cut >= 0) {
+        yield pending.slice(0, cut).replace(/\r$/, '');
+        pending = pending.slice(cut + 1);
+        cut = pending.indexOf('\n');
+      }
+    }
+    const last = pending.replace(/\r$/, '');
+    if (last) yield last;
+  } finally { source.destroy(); }
+}
+
+/** 流式解码一个 .trc/.trc.gz：逐行喂给解码器，坏行跳过，不因一条残行丢掉整天；解压/读盘错误明确报出。 */
+async function streamTraceFile(path: string, onRecord: (record: AuditRecord) => void): Promise<void> {
+  const source = createReadStream(path);
+  const gunzip = path.endsWith('.gz') ? createGunzip() : null;
+  const input = gunzip ? source.pipe(gunzip) : source;
+  const reader = createInterface({ input, crlfDelay: Infinity });
+  const decoder = createTraceDecoder({ onBadLine: 'skip' });
+  let fail: (error: unknown) => void = () => {};
+  const failed = new Promise<never>((_, reject) => { fail = reject; });
+  const onError = (error: unknown) => fail(error);
+  source.on('error', onError);
+  if (gunzip) gunzip.on('error', onError);
+  input.on('error', onError);
+  reader.on('error', onError);
+  const consume = (async () => {
+    for await (const line of reader) for (const record of decoder.push(line)) onRecord(record);
+  })();
+  try { await Promise.race([consume, failed]); }
+  catch (error) { throw new Error(`轨迹读不出来：${path}（${errorText(error)}）`); }
+  finally { reader.close(); source.destroy(); gunzip?.destroy(); await consume.catch(() => {}); }
+}
+
+/** 旧 JSONL 的一行 → 记录；坏行/不是对象就跳过（一条残行不拖累整天）。 */
+function parseLegacyRecord(line: string): AuditRecord | null {
+  const raw = line.trim();
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { at?: unknown }).at === 'string') return value as AuditRecord;
+  } catch { /* 坏行跳过 */ }
+  return null;
+}
+
+/**
+ * 双写去重键。旧轨迹会把 text/result 脱敏或截断，JSONL 与轨迹只有去掉这两项才可能对齐；
+ * 但同一毫秒同动作、文本不同的两条记录（如两次 type）不能只靠这个键抵消，
+ * 所以先按整条记录精确匹配（新轨迹 `redact: null` 与 JSONL 原文一致），未命中再退回宽松键。
+ */
+function overlapKey(record: AuditRecord): string {
+  return auditRecordToLine({ ...record, text: '', result: '' });
+}
+function exactOverlapKey(record: AuditRecord): string {
+  return auditRecordToLine(record);
+}
+const CONCEALED_TEXT = /^‹已隐去 \d+ 字›$/u;
+const CONCEALED_RESULT = /^‹内容已隐去 \d+ 字，不入审计›$/u;
+/** 旧轨迹会把内容换成字数标记；只有这种记录才允许退回不含 text/result 的宽松键。 */
+function isRedactedTrace(record: AuditRecord): boolean {
+  return CONCEALED_TEXT.test(record.text) || CONCEALED_RESULT.test(record.result);
+}
+function decrement(map: Map<string, number>, key: string): boolean {
+  const left = map.get(key) ?? 0;
+  if (left <= 0) return false;
+  if (left === 1) map.delete(key); else map.set(key, left - 1);
+  return true;
+}
+
+function traceDates(dir: string, files: TraceFile[]): string[] {
+  const dates = new Set(files.map(file => file.date));
+  try {
+    for (const name of readdirSync(dir)) { const match = /^audit-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name); if (match) dates.add(match[1]); }
+  } catch { /* 目录不存在时由调用方报错 */ }
+  return [...dates].sort();
+}
+
+/**
+ * 一天的全部记录：旧 JSONL（兼容只有 JSONL 的日子）+ 轨迹段（流式解码，坏行跳过）。
+ * 双写之后两边有同一批记录：JSONL 里已经有的逐条抵消，只补 JSONL 没写进去的轨迹行，不重复导出/蒸馏。
+ */
+async function dayRecords(dir: string, date: string, files: TraceFile[]): Promise<AuditRecord[]> {
+  const records: AuditRecord[] = [];
+  const writtenExact = new Map<string, number>();
+  const writtenLoose = new Map<string, number>();
+  const legacyFile = join(dir, `audit-${date}.jsonl`);
+  if (existsSync(legacyFile)) {
+    for await (const line of streamLines(legacyFile)) {
+      const record = parseLegacyRecord(line);
+      if (!record) continue;
+      records.push(record);
+      const exact = exactOverlapKey(record);
+      writtenExact.set(exact, (writtenExact.get(exact) ?? 0) + 1);
+      const loose = overlapKey(record);
+      writtenLoose.set(loose, (writtenLoose.get(loose) ?? 0) + 1);
+    }
   }
-  return out;
+  for (const file of files.filter(item => item.date === date)) {
+    await streamTraceFile(file.path, (record) => {
+      const exact = exactOverlapKey(record);
+      const loose = overlapKey(record);
+      if (decrement(writtenExact, exact)) { decrement(writtenLoose, loose); return; }
+      if (isRedactedTrace(record) && decrement(writtenLoose, loose)) return;
+      records.push(record);
+    });
+  }
+  return records;
 }
 
 function markdownTrace(date: string, records: AuditRecord[]): string {
@@ -172,16 +276,14 @@ function markdownTrace(date: string, records: AuditRecord[]): string {
 }
 
 async function exportTrace(options: Options): Promise<void> {
-  const dir = auditDir();
+  const dir = traceDir(options);
   const files = traceFiles(dir);
-  const dates = new Set(files.map(file => file.date));
-  try { for (const name of readdirSync(dir)) { const match = /^audit-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name); if (match) dates.add(match[1]); } } catch { /* 目录不存在时在下面报 */ }
-  const list = options.date ? [options.date] : [...dates].sort();
+  const dates = traceDates(dir, files);
+  const list = options.date ? [options.date] : dates;
   if (!list.length) throw new Error(`没有可导出的轨迹：${dir}（今天是 ${localDayKey(new Date())}）`);
   let emitted = 0;
   for (const date of list) {
-    const records: AuditRecord[] = [...legacyTraceRecords(dir, date)];
-    for (const file of files.filter(item => item.date === date)) records.push(...decodeTrace(await readTraceText(file.path)));
+    const records = await dayRecords(dir, date, files);
     if (!records.length) continue;
     emitted += records.length;
     process.stdout.write(options.format === 'md' ? markdownTrace(date, records) : auditRecordsToJsonl(records));
@@ -190,15 +292,13 @@ async function exportTrace(options: Options): Promise<void> {
 }
 
 async function traceDistill(options: Options): Promise<void> {
-  const dir = auditDir();
+  const dir = traceDir(options);
   const files = traceFiles(dir);
-  const dates = [...new Set(files.map(file => file.date))].sort();
+  const dates = traceDates(dir, files);
   const list = options.date ? [options.date] : dates;
   if (!list.length) throw new Error(`没有可蒸馏的轨迹：${dir}`);
   const records: AuditRecord[] = [];
-  for (const date of list) {
-    for (const file of files.filter(item => item.date === date)) records.push(...decodeTrace(await readTraceText(file.path)));
-  }
+  for (const date of list) records.push(...await dayRecords(dir, date, files));
   if (!records.length) throw new Error(`没找到 ${options.date ?? '任何日期'} 的轨迹：${dir}`);
   const distill: DistillOptions = {
     where: (options.where ?? 'desktop') as Computer,
@@ -231,11 +331,12 @@ async function traceVisual(options: Options): Promise<void> {
     if (data.length !== width * height * 4) throw new Error(`帧 ${name} 的字节数不对：应是 ${width * height * 4}，实际 ${data.length}`);
     return { width, height, data: new Uint8Array(data) };
   });
-  const record = recordVisualDiff(auditDir(), frames, { ...(interval === undefined ? {} : { keyframeInterval: interval }), persist: Boolean(options.persist) });
+  const record = recordVisualDiff(traceDir(options), frames, { ...(interval === undefined ? {} : { keyframeInterval: interval }), persist: Boolean(options.persist) });
   if (options.step !== undefined) {
     if (!options.out) throw new Error('trace visual --step 需要 --out <文件>');
+    if (!/^\d+$/.test(options.step)) throw new Error('--step 必须是非负整数');
     const step = Number(options.step);
-    if (!Number.isInteger(step) || step < 0) throw new Error('--step 必须是非负整数');
+    if (!Number.isSafeInteger(step)) throw new Error('--step 必须是非负整数');
     writeFileSync(options.out, reconstructVisualFrame(record.timeline, step).data);
   }
   process.stdout.write(`${JSON.stringify(record.manifest, null, 2)}\n`);
@@ -247,7 +348,7 @@ const version = () => (JSON.parse(readFileSync(new URL('../package.json', import
 function open(options: Options, hooks: { onToolsChanged?(): void; onHalt?(): void } = {}) {
   mkdirSync(options.data, { recursive: true });
   return createComputerUse({
-    dataDir: options.data, ...(options.procedures ? { proceduresDir: options.procedures } : {}), ...(options.profile ? { profileDir: options.profile } : {}),
+    dataDir: options.data, auditDir: traceDir(options), ...(options.procedures ? { proceduresDir: options.procedures } : {}), ...(options.profile ? { profileDir: options.profile } : {}),
     ...(options.name ? { name: options.name } : {}), ...(options.messages ? {} : { messages: false as const }),
     inbox: options.inbox ? { ignore: options.ignore } : false,
     faults: new Faults((key, text) => log(text === undefined ? `已恢复：${key}` : `故障（${key}）：${text}`)),
@@ -280,17 +381,27 @@ async function serve(options: Options): Promise<void> {
 
   // 设置页保存的选择优先于 --desktop 的默认值：插件每次启动都会把 Config 的 desktopMode 当 --desktop 传进来，
   // 若照用它就会把用户上次在设置页选好的模式文件覆写成默认的 background。
-  const mode = startupDesktopMode(options.data, options.desktop as DesktopMode);
-  if (mode !== 'off') {
-    if (mode === 'foreground') log('前台模式：正在请求管理员权限（Windows 会弹出确认）');
-    if (mode === 'session') log('session 模式：正在启动子会话（必要时会请求管理员授权）');
-    const stopped = existsSync(stopFile);
-    void computer.setDesktopMode(mode).then(why => {
+  const savedMode = startupDesktopMode(options.data, options.desktop as DesktopMode);
+  const stoppedAtStart = existsSync(stopFile);
+  if (stoppedAtStart) {
+    // 处于停机状态时绝不在启动阶段自动拉起子会话或前台 UAC 助手（避免无故创建子会话触发 Steam 等启动项）。
+    computer.halt();
+    if (savedMode !== 'off') log(`检测到停机标记（${STOP_FILE}），启动时跳过自动进入 ${savedMode} 模式。`);
+  } else if (savedMode === 'session' || savedMode === 'foreground') {
+    // 启动 DSH 绝不自动拉起 session 子会话或 foreground UAC 助手：
+    // 避免开机无故触发 HKCU\Run 启动项（如 Steam）或增加不必要的性能开销；
+    // 安全回落到 background（remember: false，不改用户的 desktop-mode.json），需要时再按需切入。
+    log(`检测到保存的桌面模式为 ${savedMode}；为避免启动时拉起子会话或触发前台授权，本次启动先以 background 模式就绪（未修改配置文件），需要时请按需切入 ${savedMode}。`);
+    void computer.setDesktopMode('background', { remember: false }).then(why => {
       if (why) { log(why); return; }
-      if (stopped) computer.halt();
-      else if (mode === 'foreground') log('前台模式已打开');
-      else if (mode === 'session') log('session 模式已打开');
-    });
+      if (existsSync(stopFile)) computer.halt();
+    }).catch(error => { log(`启动应用 background 模式失败：${errorText(error)}`); });
+  } else if (savedMode !== 'off') {
+    // 启动自动应用不写回模式文件：应用失败时实际模式会退回 background，写回就等于抹掉用户保存的选择。
+    void computer.setDesktopMode(savedMode, { remember: false }).then(why => {
+      if (why) { log(why); return; }
+      if (existsSync(stopFile)) computer.halt();
+    }).catch(error => { log(`启动应用桌面模式失败：${errorText(error)}`); });
   }
   // 设置页预览控制桥常驻在 CLI 进程里：没有活动子会话时点「打开预览」，由它按需拉起临时预览会话。
   let previewControl: Awaited<ReturnType<typeof startSessionControlServer>> | undefined;
@@ -347,6 +458,12 @@ async function main(): Promise<void> {
   if (command === 'trace export') return exportTrace(options);
   if (command === 'trace distill') return traceDistill(options);
   if (command === 'trace visual') return traceVisual(options);
+  if (command === 'cleanup') {
+    const profile = options.profile ?? join(options.data, 'browser');
+    cleanupRuntimeData(profile, join(options.data, 'browser-cache'));
+    process.stdout.write(`已清理内置浏览器运行时数据：${profile}\n`);
+    return;
+  }
   if (command === 'init') {
     const computer = open(options);
     let code = 0;

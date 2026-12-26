@@ -2,10 +2,12 @@
 // “需要前台操作”提示音的检测规则、设置读写、cue 队列、路由与插件接线。
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 // @ts-expect-error -- plugin/lib is plain ESM JavaScript without type declarations
 import { createSettingsApi } from '../plugin/lib/routes.js';
 import {
@@ -151,16 +153,16 @@ test('cue 队列：记录、全局与会话冷却、since 轮询', () => {
   const dir = temp();
   resetForegroundCuesForTest(dir);
   const first = recordForegroundCue(dir, { reason: 'assistant', matched: '需要前台', sessionId: 's1' }, 1_000_000);
-  assert.equal(first.id, 1);
+  assert.equal(first.id, 1_000_001, '序号缺失时以当前时间为基线，不能从 1 重新开始');
   assert.equal(first.reason, 'assistant');
   assert.equal(first.sessionId, 's1');
   assert.equal(recordForegroundCue(dir, { reason: 'assistant', matched: 'again', sessionId: 's2' }, 1_002_000), undefined);
   const second = recordForegroundCue(dir, { reason: 'tool', matched: '工具', sessionId: 's2' }, 1_005_000);
-  assert.equal(second.id, 2);
+  assert.equal(second.id, 1_000_002);
   assert.equal(recordForegroundCue(dir, { reason: 'assistant', matched: 'dup', sessionId: 's2' }, 1_010_000), undefined);
-  assert.equal(latestForegroundCue(dir, 0).id, 2);
-  assert.equal(latestForegroundCue(dir, 1).id, 2);
-  assert.equal(latestForegroundCue(dir, 2), undefined);
+  assert.equal(latestForegroundCue(dir, 0).id, second.id);
+  assert.equal(latestForegroundCue(dir, first.id).id, second.id);
+  assert.equal(latestForegroundCue(dir, second.id), undefined);
 });
 
 test('installForegroundSound：助手回复命中写 cue，关闭时静默，dispose 后不再写', () => {
@@ -294,15 +296,159 @@ test('路由：POST /foreground-sound/upload 保存自定义 WAV 并切换为 cu
   assert.equal(r2.status, 405);
 });
 
-test('router 在 cue 写入后能通过 since 取到新 cue', async () => {
+test('router 在 cue 写入后能通过 since 取到新 cue；lastId 超前时返回最新 cue 供页面重新对齐', async () => {
   const dir = temp();
   resetForegroundCuesForTest(dir);
   const api = createSettingsApi({ dataDir: dir });
   const h = route(api, '/foreground-sound');
-  recordForegroundCue(dir, { reason: 'assistant', matched: '需要前台', sessionId: 's1' }, 1_000_000);
+  const first = recordForegroundCue(dir, { reason: 'assistant', matched: '需要前台', sessionId: 's1' }, 1_000_000);
+  assert.ok(first);
   const r = await call(h, { method: 'GET', url: '/foreground-sound?since=0' });
-  assert.equal(r.json.value.cue.id, 1);
+  assert.equal(r.json.value.cue.id, first.id);
   assert.equal(r.json.value.cue.matched, '需要前台');
-  const r2 = await call(h, { method: 'GET', url: '/foreground-sound?since=1' });
+  const r2 = await call(h, { method: 'GET', url: '/foreground-sound?since=' + first.id });
   assert.equal(r2.json.value.cue, null);
+  const r3 = await call(h, { method: 'GET', url: '/foreground-sound?since=' + (first.id + 10) });
+  assert.equal(r3.json.value.cue.id, first.id, '序号回退后旧 lastId 更大的页面也应拿到最新 cue');
+});
+
+test('cue 序号落盘：进程内状态清空（模拟宿主重启）后继续递增，旧 lastId 不会吞掉新 cue', async () => {
+  const dir = temp();
+  resetForegroundCuesForTest(dir);
+  const first = recordForegroundCue(dir, { reason: 'assistant', matched: '第一次', sessionId: 's1' }, 1_000_000);
+  assert.ok(first);
+  assert.equal(first.id, 1_000_001);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'foreground-sound-cue-seq.json'), 'utf8')), { version: 1, seq: first.id });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'foreground-sound-cue-seq.bak.json'), 'utf8')), { version: 1, seq: first.id });
+
+  // 宿主重启：内存里的 store 没了，落盘的序号文件还在。
+  resetForegroundCuesForTest(dir);
+  const second = recordForegroundCue(dir, { reason: 'assistant', matched: '重启后', sessionId: 's1' }, 1_005_000);
+  assert.ok(second);
+  assert.equal(second.id, first.id + 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'foreground-sound-cue-seq.json'), 'utf8')), { version: 1, seq: second.id });
+  assert.equal(existsSync(join(dir, 'foreground-sound-cue-seq.json.lock')), false, '锁文件用完要清理');
+
+  const api = createSettingsApi({ dataDir: dir });
+  const h = route(api, '/foreground-sound');
+  const r = await call(h, { method: 'GET', url: '/foreground-sound?since=' + first.id });
+  assert.equal(r.json.value.cue.id, second.id, '页面保留旧 lastId 时仍应拿到重启后的新 cue');
+  const r2 = await call(h, { method: 'GET', url: '/foreground-sound?since=' + (second.id + 10) });
+  assert.equal(r2.json.value.cue.id, second.id, '序号回退时把最新 cue 交回页面重新对齐');
+});
+
+test('cue 序号文件损坏时从备份或时间基线恢复，不归零', () => {
+  const dir = temp();
+  const seqPath = join(dir, 'foreground-sound-cue-seq.json');
+  const backupPath = join(dir, 'foreground-sound-cue-seq.bak.json');
+  resetForegroundCuesForTest(dir);
+  const first = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's1' }, 1_000_000);
+  assert.ok(first);
+  assert.equal(first.id, 1_000_001);
+
+  // 主文件损坏、备份完好：从备份序号继续。
+  writeFileSync(seqPath, '{"version":1,"seq":', 'utf8');
+  resetForegroundCuesForTest(dir);
+  const second = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's2' }, 2_000_000);
+  assert.ok(second);
+  assert.equal(second.id, first.id + 1);
+
+  // 主文件与备份都损坏：以当前时间为基线，仍大于旧序号。
+  writeFileSync(seqPath, 'not json', 'utf8');
+  writeFileSync(backupPath, '{"seq":-1}', 'utf8');
+  resetForegroundCuesForTest(dir);
+  const third = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's3' }, 3_000_000);
+  assert.ok(third);
+  assert.equal(third.id, 3_000_001);
+  assert.ok(third.id > second.id);
+  assert.deepEqual(JSON.parse(readFileSync(seqPath, 'utf8')), { version: 1, seq: third.id });
+  assert.deepEqual(JSON.parse(readFileSync(backupPath, 'utf8')), { version: 1, seq: third.id });
+});
+
+test('cue 序号文件丢失后以时间基线继续，新 cue 不被旧 lastId 吞掉', () => {
+  const dir = temp();
+  const seqPath = join(dir, 'foreground-sound-cue-seq.json');
+  const backupPath = join(dir, 'foreground-sound-cue-seq.bak.json');
+  resetForegroundCuesForTest(dir);
+  const first = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's1' }, 1_000_000);
+  assert.ok(first);
+  rmSync(seqPath, { force: true });
+  rmSync(backupPath, { force: true });
+  resetForegroundCuesForTest(dir);
+  const second = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's2' }, 1_000_500);
+  assert.ok(second);
+  assert.equal(second.id, 1_000_501);
+  assert.ok(second.id > first.id, '文件丢失后序号必须大于旧序号');
+
+  // 只丢主文件：从备份继续递增。
+  rmSync(seqPath, { force: true });
+  resetForegroundCuesForTest(dir);
+  const third = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's3' }, 1_001_000);
+  assert.ok(third);
+  assert.equal(third.id, second.id + 1);
+});
+
+test('cue 序号写盘失败会记录错误，内存继续递增且恢复后不回退', () => {
+  const dir = temp();
+  const seqPath = join(dir, 'foreground-sound-cue-seq.json');
+  resetForegroundCuesForTest(dir);
+  mkdirSync(seqPath, { recursive: true }); // 让主文件无法被 rename 替换
+  const errors: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+  try {
+    const first = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's1' }, 1_000_000);
+    assert.ok(first);
+    assert.ok(first.id > 1_000_000, '写盘失败时仍按时间基线发号');
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0].includes('写提示音 cue 序号失败'));
+
+    rmSync(seqPath, { recursive: true, force: true });
+    const second = recordForegroundCue(dir, { reason: 'assistant', sessionId: 's2' }, 1_010_000);
+    assert.ok(second);
+    assert.ok(second.id > first.id, '恢复写盘后序号不回退');
+    assert.deepEqual(JSON.parse(readFileSync(seqPath, 'utf8')), { version: 1, seq: second.id });
+    assert.equal(errors.length, 1, '恢复写盘后不再报错');
+  } finally {
+    console.error = original;
+  }
+});
+
+test('多进程并发写同一序号文件不重号，锁文件清理干净', async () => {
+  const dir = temp();
+  const moduleUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'plugin', 'lib', 'foreground-sound.mjs')).href;
+  const script = [
+    'import { recordForegroundCue } from ' + JSON.stringify(moduleUrl) + ';',
+    'const dir = process.argv[1];',
+    'const base = Number(process.argv[2]);',
+    'const tag = process.argv[3];',
+    'const ids = [];',
+    'for (let i = 0; i < 3; i += 1) {',
+    "  const cue = recordForegroundCue(dir, { reason: 'assistant', sessionId: tag + '-' + i }, base + i * 5000);",
+    "  if (!cue) throw new Error('cue skipped');",
+    '  ids.push(cue.id);',
+    '}',
+    'process.stdout.write(JSON.stringify(ids));',
+  ].join('\n');
+  const runs = await Promise.all([0, 1, 2, 3].map((index) => new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir, '2000000', 'p' + index], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) reject(new Error('子进程退出 ' + code + '：' + err));
+      else if (err.trim()) reject(new Error('并发写盘不应记录错误：' + err.slice(0, 500)));
+      else resolve(out);
+    });
+  })));
+  const ids = runs.flatMap((out) => JSON.parse(out) as number[]);
+  assert.equal(ids.length, 12);
+  assert.equal(new Set(ids).size, 12, '并发写不能重号：' + ids.join(','));
+  assert.ok(ids.every((id) => id > 2_000_000));
+  const seq = JSON.parse(readFileSync(join(dir, 'foreground-sound-cue-seq.json'), 'utf8'));
+  assert.equal(seq.seq, Math.max(...ids));
+  assert.equal(existsSync(join(dir, 'foreground-sound-cue-seq.json.lock')), false);
+  assert.equal(existsSync(join(dir, 'foreground-sound-cue-seq.bak.json')), true);
 });

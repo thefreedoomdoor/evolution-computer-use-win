@@ -120,6 +120,9 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
     try { data = readFileSync(file); } finally { rmSync(file, { force: true }); }
     const width = Number(taken.width);
     const height = Number(taken.height);
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+      throw new Error(`截图尺寸无效：${String(taken.width)}×${String(taken.height)}`);
+    }
     const clientWidth = Number(taken.clientWidth ?? width);
     view = { scale: clientWidth / width, width, height, left: Number(taken.left ?? 0), top: Number(taken.top ?? 0) };
     if (deps.onFrame) {
@@ -160,7 +163,7 @@ export function createSessionDesktop(deps: SessionDesktopDeps) {
 
   function point(x: unknown, y: unknown): SessionPoint {
     if (!view) throw new Error('还没看过屏幕：先 shot 或 screen 截图');
-    if (typeof x !== 'number' || typeof y !== 'number') throw new Error('要给 x、y（截图上的像素）');
+    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('要给 x、y（截图上的像素）');
     if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
     const local = { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
     return { x: local.x + view.left, y: local.y + view.top, local };

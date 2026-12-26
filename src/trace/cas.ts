@@ -5,7 +5,7 @@
 // gcVisualBlobs 按“仍被存活轨迹引用”的集合回收：kept 的保留，没被引用的删除并统计释放字节。
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const VISUAL_BLOB_DIR = 'shots/blobs';
@@ -63,11 +63,17 @@ export function storeVisualBlob(auditRoot: string, image: Uint8Array, ext: strin
 
   let created = false;
   if (!existsSync(path)) {
+    const temp = `${path}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
     try {
-      writeFileSync(path, image, { flag: 'wx' });
-      created = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      writeFileSync(temp, image);
+      try {
+        linkSync(temp, path);
+        created = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    } finally {
+      try { rmSync(temp, { force: true }); } catch { /* best effort */ }
     }
   }
   const size = statSync(path).size;

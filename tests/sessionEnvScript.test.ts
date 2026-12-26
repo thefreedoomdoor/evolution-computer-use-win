@@ -146,7 +146,7 @@ test('probe structure: top-level contract and evidence block keys are present', 
     termServiceDll: ['raw', 'expanded', 'expected', 'exists', 'isNative', 'rdpWrapperDetected'],
     rdp: ['fDenyTSConnections', 'fDenyTSConnectionsPolicy', 'fDenyTSConnectionsEffective', 'portNumber', 'fEnableWinStation', 'portListening', 'listeningAddresses', 'localhostResolvesLoopback', 'localhostAddresses'],
     graphics: ['enumerateHwBeforeSw', 'avcHardwareEncodePreferred', 'imageQuality', 'dwmFrameInterval', 'sessionFrameRate'],
-    login: ['devicePasswordLessBuildVersion', 'limitBlankPasswordUse', 'limitBlankPasswordUseEffective', 'blankPasswordBlocked'],
+    login: ['devicePasswordLessBuildVersion', 'devicePasswordLessState', 'limitBlankPasswordUse', 'limitBlankPasswordUseEffective', 'blankPasswordBlocked', 'accountType', 'accountName', 'lastLoggedOnProvider', 'lastLogonProviderKind', 'helloPinConfigured', 'savedCredentialState', 'credentialSubkeyState'],
     mstscax: ['dllPath', 'dllExists', 'progId', 'clsid', 'available'],
     reboot: ['pending', 'pendingFileRename', 'cbsRebootPending', 'windowsUpdateRebootRequired'],
     summary: ['isWindows64Bit', 'isSystemVersionSupported', 'systemVersionDisplay', 'isAdministrator', 'isChildSessionsEnabled', 'isRdpHardwareGpuEnabled', 'sessionFrameRate', 'termServiceStatus', 'isTermServiceRunning', 'scheduleServiceStatus', 'isScheduleServiceRunning', 'activeChildSessionId', 'isAgentConnected', 'diagnosticMessages'],
@@ -313,9 +313,224 @@ test('rejection: invalid -FrameRate exits 2 with exact stderr and empty stdout',
 
 const probeIsAdmin = getProbe().isAdministrator === true;
 
-test('rejection: -Action repair without elevation exits 1 with exact stderr before any write', { skip: probeIsAdmin }, () => {
+test('rejection: -Action repair without elevation exits 1 with exact stderr before any write', () => {
+  if (probeIsAdmin) {
+    // 管理员主机无法降权运行脚本：退化为源码级断言，避免出现非 Windows 之外的第三种 skip 理由。
+    const guardAt = SCRIPT_SOURCE.indexOf("if ($Action -eq 'repair')");
+    const repairAt = SCRIPT_SOURCE.indexOf('$repair = Invoke-Repair');
+    assert.ok(guardAt > 0, 'repair elevation guard must exist');
+    assert.ok(repairAt > guardAt, 'elevation guard must appear before the repair action runs');
+    assert.ok(SCRIPT_SOURCE.includes('child-session-env: -Action repair requires an elevated administrator session.'));
+    assert.ok(SCRIPT_SOURCE.includes('if (-not (Test-IsAdministrator))'));
+    return;
+  }
   const run = runScript(['-Action', 'repair']);
   assert.equal(run.status, 1);
   assert.equal(run.stderr.replace(/\r?\n$/, ''), 'child-session-env: -Action repair requires an elevated administrator session.');
+  assert.equal(run.stdout, '');
+});
+
+interface TermsrvPathScenario { path: string | null; expected: string | null; result: boolean; }
+
+function runTermsrvPathScenarios(scenarios: TermsrvPathScenario[]): boolean[] {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-termsrv-path-'));
+  try {
+    const helperPath = join(dir, 'termsrv-path.ps1');
+    const scenariosPath = join(dir, 'termsrv-path.json');
+    const input = scenarios.map((scenario) => ({ path: scenario.path, expected: scenario.expected }));
+    writeFileSync(scenariosPath, JSON.stringify(input), 'utf8');
+    const helper = [
+      'param([string]$ScenarioPath)',
+      "$ErrorActionPreference = 'Stop'",
+      extractFunctionSource('ConvertTo-NormalizedTermsrvPath'),
+      extractFunctionSource('Test-IsNativeTermsrvPath'),
+      '$scenarios = Get-Content -LiteralPath $ScenarioPath -Raw | ConvertFrom-Json',
+      '$out = @()',
+      'foreach ($scenario in $scenarios) {',
+      '    $out += [bool](Test-IsNativeTermsrvPath $scenario.path $scenario.expected)',
+      '}',
+      'Write-Output (ConvertTo-Json -InputObject @($out) -Compress)',
+    ].join('\n');
+    writeFileSync(helperPath, helper, 'utf8');
+    const run = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', helperPath, '-ScenarioPath', scenariosPath], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout) as boolean | boolean[];
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('regression: native ServiceDll detection compares the full path, not the leaf filename', { skip: WINDOWS_ONLY }, () => {
+  const expected = 'C:\\Windows\\System32\\termsrv.dll';
+  const scenarios: TermsrvPathScenario[] = [
+    { path: expected, expected, result: true },
+    { path: 'c:/windows/system32/TERMSRV.DLL', expected, result: true },
+    { path: '"' + expected + '"', expected, result: true },
+    { path: "'" + expected + "'", expected, result: true },
+    { path: 'C:\\Windows\\\\System32\\\\termsrv.dll', expected, result: true },
+    { path: '  ' + expected + '  ', expected, result: true },
+    { path: 'C:\\evil\\system32\\termsrv.dll', expected, result: false },
+    { path: 'C:\\Windows\\System32\\sub\\termsrv.dll', expected, result: false },
+    { path: 'C:\\Windows\\System32\\termsrv.dll.bak', expected, result: false },
+    { path: 'C:\\Windows\\System32\\termsrv.dll\\', expected, result: false },
+    { path: 'C:\\Windows\\System32\\rdpwrap.dll', expected, result: false },
+    { path: 'D:\\Windows\\System32\\termsrv.dll', expected, result: false },
+    { path: 'C:\\Windows\\System32\\termsrv.dll', expected: 'C:\\Other\\System32\\termsrv.dll', result: false },
+    { path: '', expected, result: false },
+    { path: null, expected, result: false },
+    { path: expected, expected: '', result: false },
+    { path: expected, expected: null, result: false },
+  ];
+  assert.deepEqual(runTermsrvPathScenarios(scenarios), scenarios.map((scenario) => scenario.result));
+});
+
+test('guard: probe uses full-path comparison and repair restores ServiceDll with readback verification', () => {
+  const { readOnly, repair } = splitRegions();
+  assert.ok(readOnly.includes('$serviceDllIsNative = Test-IsNativeTermsrvPath $serviceDllExpanded $expectedDll'));
+  assert.equal(readOnly.includes('GetFileName($serviceDllExpanded)'), false);
+  assert.equal(readOnly.includes("Add-Change 'termService.serviceDll'"), false);
+  assert.equal(readOnly.includes("Set-LocalMachineString $script:TermServiceParamsKey 'ServiceDll'"), false);
+  assert.ok(repair.includes('function Set-LocalMachineString {'));
+  assert.ok(repair.includes("Set-LocalMachineString $script:TermServiceParamsKey 'ServiceDll' '%SystemRoot%\\System32\\termsrv.dll' $true"));
+  assert.ok(repair.includes("Add-Change 'termService.serviceDll' $true"));
+  assert.ok(repair.includes("Add-Change 'termService.serviceDll' $false"));
+  assert.ok(repair.includes('if (-not (Test-IsNativeTermsrvPath $verifyExpanded $expectedDll)) {'));
+  const verifyIndex = repair.indexOf('Set-LocalMachineString $script:TermServiceParamsKey');
+  const readbackIndex = repair.indexOf("Get-RegistryString $script:TermServiceParamsKey 'ServiceDll'", verifyIndex);
+  const checkIndex = repair.indexOf('Test-IsNativeTermsrvPath $verifyExpanded $expectedDll', verifyIndex);
+  const successIndex = repair.indexOf("Add-Change 'termService.serviceDll' $true 'Restored", verifyIndex);
+  assert.ok(verifyIndex >= 0 && readbackIndex > verifyIndex && checkIndex > readbackIndex && successIndex > checkIndex);
+});
+
+test('guard: repair stops TermService, restores ServiceDll, and only then starts it again', () => {
+  const { repair } = splitRegions();
+  const stopIndex = repair.indexOf("Stop-Service -Name 'TermService' -Force -ErrorAction Stop");
+  const restoreIndex = repair.indexOf("Set-LocalMachineString $script:TermServiceParamsKey 'ServiceDll'");
+  const startIndex = repair.indexOf("Set-ServiceForRepair 'TermService' 'Manual' 'service.termService'");
+  const scheduleIndex = repair.indexOf("Set-ServiceForRepair 'Schedule' 'Automatic' 'service.schedule'");
+  assert.ok(stopIndex >= 0, 'stop');
+  assert.ok(restoreIndex >= 0, 'restore');
+  assert.ok(startIndex >= 0, 'start');
+  assert.ok(scheduleIndex >= 0, 'schedule');
+  assert.ok(stopIndex < restoreIndex, 'stop before restore');
+  assert.ok(restoreIndex < startIndex, 'restore before start');
+  assert.ok(startIndex < scheduleIndex, 'term before schedule');
+  assert.equal(repair.split("Set-ServiceForRepair 'TermService'").length - 1, 1);
+  assert.ok(repair.includes('$termServiceStartable = $true'));
+  assert.ok(repair.includes('$termServiceStartable = $false'));
+  assert.ok(repair.includes('if ($termServiceStartable) {'));
+  const gateIndex = repair.indexOf('if ($termServiceStartable) {');
+  assert.ok(gateIndex !== -1 && gateIndex < startIndex);
+  assert.ok(repair.includes("TermService could not be stopped before restoring ServiceDll: "));
+});
+
+test('probe: isNative matches the full-path comparison against expected', () => {
+  const report = getProbe();
+  const { expanded, expected, isNative } = report.termServiceDll;
+  assert.equal(typeof isNative, 'boolean');
+  if (typeof expanded === 'string' && typeof expected === 'string') {
+    const normalize = (value: string): string => value.trim().replace(/^["']+|["']+$/g, '').trim().replace(/\//g, '\\').replace(/\\+/g, '\\').replace(/\\+$/, '').toLowerCase();
+    assert.equal(isNative, normalize(expanded) === normalize(expected));
+  } else {
+    assert.equal(isNative, false);
+  }
+});
+
+test('probe: login block grades passwordless state, account type, logon provider and tool-owned credentials', () => {
+  const report = getProbe();
+  const login = report.login;
+  assert.equal(['missing', 'disabled', 'enabled', 'passwordless', 'other'].includes(login.devicePasswordLessState), true);
+  if (login.devicePasswordLessBuildVersion === null) {
+    assert.equal(login.devicePasswordLessState, 'missing');
+  } else if (login.devicePasswordLessBuildVersion === 0) {
+    assert.equal(login.devicePasswordLessState, 'disabled');
+  } else if (login.devicePasswordLessBuildVersion === 1) {
+    assert.equal(login.devicePasswordLessState, 'enabled');
+  } else if (login.devicePasswordLessBuildVersion === 2) {
+    assert.equal(login.devicePasswordLessState, 'passwordless');
+  }
+  assert.equal(['local', 'microsoft', 'domain', 'entra', 'unknown'].includes(login.accountType), true);
+  assert.equal(['password', 'hello-ngc', 'hello-pin', 'picture', 'face', 'biometric', 'other', 'missing'].includes(login.lastLogonProviderKind), true);
+  assert.equal(login.helloPinConfigured === null || typeof login.helloPinConfigured === 'boolean', true);
+  if (login.lastLogonProviderKind === 'hello-ngc' || login.lastLogonProviderKind === 'hello-pin') {
+    assert.equal(login.helloPinConfigured, true);
+  }
+  assert.equal(['none', 'present', 'stale', 'unknown'].includes(login.savedCredentialState), true);
+  assert.equal(['missing', 'empty', 'present', 'unknown'].includes(login.credentialSubkeyState), true);
+});
+
+function runLogonProviderScenarios(providers: Array<string | null>): string[] {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-provider-'));
+  try {
+    const helperPath = join(dir, 'logon-provider.ps1');
+    const scenariosPath = join(dir, 'logon-provider.json');
+    writeFileSync(scenariosPath, JSON.stringify(providers), 'utf8');
+    const helper = [
+      'param([string]$ScenarioPath)',
+      "$ErrorActionPreference = 'Stop'",
+      extractFunctionSource('ConvertTo-LogonProviderKind'),
+      '$scenarios = Get-Content -LiteralPath $ScenarioPath -Raw | ConvertFrom-Json',
+      'if ($null -eq $scenarios) { $scenarios = @() }',
+      '$out = @()',
+      'foreach ($scenario in $scenarios) { $out += [string](ConvertTo-LogonProviderKind ([string]$scenario)) }',
+      'ConvertTo-Json -InputObject @($out) -Compress',
+    ].join('\n');
+    writeFileSync(helperPath, helper, 'utf8');
+    const run = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', helperPath, '-ScenarioPath', scenariosPath], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout) as string[];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('positive/edge: ConvertTo-LogonProviderKind maps known providers and falls back safely', () => {
+  const providers: Array<string | null> = [
+    '{60b78e88-ead8-445c-9cfd-0b87f74ea6cd}',
+    '{D6886603-9D2F-4EB2-B667-1971041FA96B}',
+    '{cb82ea12-9f71-446d-89e1-8d0924e1256e}',
+    '{2135f72a-90b5-4ed3-a7f1-8bb705ac276a}',
+    '{8AF662BF-65A0-4D0A-A540-A338A999D36F}',
+    '{BEC09223-B018-416D-A0AC-523971B639F5}',
+    '{00000000-0000-0000-0000-000000000000}',
+    '',
+    null,
+  ];
+  const out = runLogonProviderScenarios(providers);
+  assert.deepEqual(out, ['password', 'hello-ngc', 'hello-pin', 'picture', 'face', 'biometric', 'other', 'missing', 'missing']);
+});
+
+test('guard: repair requires -ConfirmChanges and writes the passwordless switch only when confirmed', () => {
+  const { readOnly, repair } = splitRegions();
+  assert.equal(SCRIPT_SOURCE.includes('child-session-env: -Action repair requires -ConfirmChanges.'), true);
+  assert.equal(SCRIPT_SOURCE.includes('if (-not $ConfirmChanges) {'), true);
+  const confirmAt = SCRIPT_SOURCE.indexOf('if (-not $ConfirmChanges) {');
+  const repairCallAt = SCRIPT_SOURCE.indexOf('$repair = Invoke-Repair');
+  assert.ok(confirmAt > 0 && repairCallAt > confirmAt);
+  assert.equal(readOnly.includes('Set-LocalMachineDword $script:PasswordLessKey'), false);
+  assert.ok(repair.includes("Set-LocalMachineDword $script:PasswordLessKey 'DevicePasswordLessBuildVersion' 0"));
+  assert.ok(repair.includes("Get-RegistryDword $script:PasswordLessKey 'DevicePasswordLessBuildVersion'"));
+  assert.ok(repair.includes('DevicePasswordLessBuildVersion readback did not match 0.'));
+  assert.ok(repair.includes('rollback = @($rollback)'));
+  assert.ok(repair.includes('restoreCommand = '));
+  assert.ok(repair.includes('reaskRequired = $reaskRequired'));
+  assert.ok(repair.includes('Remove-ManagedCredential'));
+  assert.ok(repair.includes("$parent.DeleteSubKey($leaf, $false)"));
+  assert.ok(repair.includes('$reaskRequired = $true'));
+});
+
+test('rejection: -Action repair without -ConfirmChanges refuses before any write when elevated', () => {
+  const probeIsAdmin = getProbe().isAdministrator === true;
+  if (!probeIsAdmin) {
+    const run = runScript(['-Action', 'repair']);
+    assert.equal(run.status, 1);
+    assert.equal(run.stderr.replace(/\r?\n$/, ''), 'child-session-env: -Action repair requires an elevated administrator session.');
+    assert.equal(run.stdout, '');
+    return;
+  }
+  const run = runScript(['-Action', 'repair']);
+  assert.equal(run.status, 2);
+  assert.equal(run.stderr.replace(/\r?\n$/, ''), 'child-session-env: -Action repair requires -ConfirmChanges.');
   assert.equal(run.stdout, '');
 });

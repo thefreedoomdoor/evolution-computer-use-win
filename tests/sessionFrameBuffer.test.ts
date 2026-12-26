@@ -9,6 +9,7 @@ import * as sp from '../src/desktop/sessionPreview.ts';
 
 const BRIDGE_SCRIPT_PATH = fileURLToPath(new URL('../scripts/child-session-frame-bridge.ps1', import.meta.url));
 const BRIDGE_SOURCE = readFileSync(BRIDGE_SCRIPT_PATH, 'utf8');
+const LINE_READER_FIXTURE_PATH = fileURLToPath(new URL('./fixtures/child-session-frame-bridge-line-reader.ps1', import.meta.url));
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows only';
 const POWERSHELL_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
 
@@ -805,4 +806,145 @@ test('sessionPreview: frame bridge script parses with zero PowerShell AST errors
   assert.equal(result.status, 0);
   assert.equal(result.stdout.trim(), 'AST_ERRORS=0');
   assert.equal(result.stderr.trim(), '');
+});
+
+test('sessionPreview: frame bridge script rejects pre-existing named objects and caps PNG bytes', () => {
+  assert.equal(BRIDGE_SOURCE.includes('private const int ErrorAlreadyExists = 183;'), true);
+  assert.equal(BRIDGE_SOURCE.includes('int mappingError = Marshal.GetLastWin32Error();'), true);
+  assert.equal(BRIDGE_SOURCE.includes('if (mappingError == ErrorAlreadyExists)'), true);
+  assert.equal(BRIDGE_SOURCE.includes('if (eventError == ErrorAlreadyExists)'), true);
+  assert.equal(BRIDGE_SOURCE.includes('FRAME_BUFFER_NAME_CONFLICT: shared frame buffer already exists.'), true);
+  assert.equal(BRIDGE_SOURCE.includes('FRAME_BUFFER_NAME_CONFLICT: shared frame buffer event already exists.'), true);
+  assert.equal(BRIDGE_SOURCE.includes('public const int MaxPngBytes = 16 * 1024 * 1024;'), true);
+  assert.equal(BRIDGE_SOURCE.includes('if (pngBytes.Length > MaxPngBytes)'), true);
+  assert.equal(BRIDGE_SOURCE.includes('$pngText.Length -gt $maxPngChars'), true);
+  assert.equal(BRIDGE_SOURCE.includes('FRAME_BUFFER_PNG_TOO_LARGE'), true);
+});
+test('sessionPreview: frame rate limiter separates peek from consume', () => {
+  const limiter = sp.createFrameRateLimiter(30);
+  assert.equal(limiter.peek(0), true);
+  assert.equal(limiter.peek(0), true);
+  limiter.consume(0);
+  assert.equal(limiter.peek(0), false);
+  assert.equal(limiter.peek(1000 / 30), true);
+  assert.equal(limiter.allow(1000 / 30), true);
+  assert.equal(limiter.peek(1000 / 30 + 1), false);
+  const zero = sp.createFrameRateLimiter(0);
+  assert.equal(zero.peek(0), false);
+  zero.consume(0);
+  assert.equal(zero.peek(1_000_000), false);
+  assertPreviewError(() => limiter.peek(Number.NaN), 'INVALID_ARGUMENT', '限帧时间必须是有限数字。');
+  assertPreviewError(() => limiter.consume(Number.POSITIVE_INFINITY), 'INVALID_ARGUMENT', '限帧时间必须是有限数字。');
+});
+
+test('sessionPreview: publishPng validates before consuming quota and only reports success after the backend accepts', () => {
+  let allowPublish = true;
+  const written: { png: Uint8Array; timestampUs?: number }[] = [];
+  const backend: sp.SessionPreviewBackend = {
+    map(request) { return { buffer: new ArrayBuffer(0), byteLength: request.totalSize }; },
+    unmap() {},
+    writePng(_mapping, png, timestampUs) {
+      if (!allowPublish) return false;
+      written.push({ png, timestampUs });
+      return true;
+    },
+  };
+  const controller = sp.createSessionPreviewController({
+    id: 'preview_publish', width: 64, height: 16, fps: 30, userSid: 'S-1-5-21-1', backend,
+  });
+  controller.enable(30);
+  assert.equal(controller.publishPng?.(new Uint8Array([1]), 1000), true);
+  assert.deepEqual(written, [{ png: new Uint8Array([1]), timestampUs: 1_000_000 }]);
+  assert.equal(controller.publishPng?.(new Uint8Array([2]), 1001), false);
+  assert.equal(written.length, 1);
+  assertPreviewError(() => controller.publishPng?.(null as unknown as Uint8Array, 2000), 'INVALID_ARGUMENT', 'PNG 帧必须是 Uint8Array。');
+  assertPreviewError(() => controller.publishPng?.(new Uint8Array([3]), Number.NaN), 'INVALID_ARGUMENT', '限帧时间必须是有限数字。');
+  assertPreviewError(() => controller.publishPng?.(new Uint8Array([3]), Number.MAX_VALUE), 'INVALID_ARGUMENT', '帧时间戳必须是非负安全整数（微秒）。');
+  assert.equal(written.length, 1);
+  allowPublish = false;
+  assert.equal(controller.publishPng?.(new Uint8Array([4]), 2000), false);
+  allowPublish = true;
+  assert.equal(controller.publishPng?.(new Uint8Array([5]), 2000), true);
+  assert.deepEqual(written, [
+    { png: new Uint8Array([1]), timestampUs: 1_000_000 },
+    { png: new Uint8Array([5]), timestampUs: 2_000_000 },
+  ]);
+  controller.disable();
+});
+
+test('sessionPreview: publishPng returns false without consuming quota when the backend has no writePng', () => {
+  const seen: { png: Uint8Array; timestampUs?: number }[] = [];
+  const backend: sp.SessionPreviewBackend = {
+    map(request) { return { buffer: new ArrayBuffer(0), byteLength: request.totalSize }; },
+    unmap() {},
+  };
+  const controller = sp.createSessionPreviewController({
+    id: 'preview_no_writer', width: 64, height: 16, fps: 30, userSid: 'S-1-5-21-1', backend,
+  });
+  controller.enable(30);
+  assert.equal(controller.publishPng?.(new Uint8Array([1]), 1000), false);
+  backend.writePng = (_mapping, png, timestampUs) => {
+    seen.push({ png, timestampUs });
+    return true;
+  };
+  assert.equal(controller.publishPng?.(new Uint8Array([1]), 1000), true);
+  assert.deepEqual(seen, [{ png: new Uint8Array([1]), timestampUs: 1_000_000 }]);
+  controller.disable();
+});
+
+test('sessionPreview: frame bridge bounds stdin lines before buffering or JSON parsing', () => {
+  assert.equal(BRIDGE_SOURCE.includes('public const int MaxLineOverheadBytes = 4096;'), true);
+  assert.equal(BRIDGE_SOURCE.includes('long rawChars = (((long)width * height * 4 + 2) / 3) * 4;'), true);
+  assert.equal(BRIDGE_SOURCE.includes('long pngChars = (((long)MaxPngBytes + 2) / 3) * 4;'), true);
+  assert.equal(BRIDGE_SOURCE.includes('return checked((int)(payload + MaxLineOverheadBytes));'), true);
+  assert.equal(BRIDGE_SOURCE.includes('public sealed class EvocuBoundedLineReader'), true);
+  assert.equal(BRIDGE_SOURCE.includes('if (length + take > maxBytes) { tooLarge = true; return null; }'), true);
+  assert.equal(BRIDGE_SOURCE.includes("$script:LineTooLargeMessage = 'FRAME_BUFFER_LINE_TOO_LARGE: stdin line exceeds {0} bytes.'"), true);
+  assert.equal(BRIDGE_SOURCE.includes('$maxLineBytes = [EvocuFrameBridge]::MaxLineBytes($w, $h)'), true);
+  assert.equal(BRIDGE_SOURCE.includes('$lineReader = [EvocuBoundedLineReader]::new([Console]::OpenStandardInput())'), true);
+  assert.equal(BRIDGE_SOURCE.includes('$line = $lineReader.ReadLine($maxLineBytes, [ref]$lineTooLarge)'), true);
+  assert.equal(BRIDGE_SOURCE.includes('$script:LineTooLargeMessage -f $maxLineBytes'), true);
+  assert.equal(BRIDGE_SOURCE.includes('[Console]::In.ReadLine()'), false);
+  const rejectedAt = BRIDGE_SOURCE.indexOf('if ($lineTooLarge) {');
+  const parsedAt = BRIDGE_SOURCE.indexOf('$cmd = $line | ConvertFrom-Json');
+  assert.equal(rejectedAt > 0, true);
+  assert.equal(parsedAt > rejectedAt, true);
+});
+
+test('sessionPreview: frame bridge bounded line reader accepts capped lines and stops at the first oversized line', { skip: WINDOWS_ONLY }, () => {
+  const result = spawnSync('powershell.exe', [...POWERSHELL_ARGS, '-File', LINE_READER_FIXTURE_PATH], {
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr.trim(), '');
+  const lines = result.stdout.trim().split(/\r?\n/);
+  assert.equal(lines.length, 1);
+  const pngCapChars = Math.ceil((16 * 1024 * 1024) / 3) * 4;
+  const rawCap8kChars = Math.ceil((7680 * 4320 * 4) / 3) * 4;
+  assert.deepEqual(JSON.parse(lines[0]), {
+    maxLine1080: pngCapChars + 4096,
+    maxLine8k: rawCap8kChars + 4096,
+    overhead: 4096,
+    line1: 'first',
+    line1TooLarge: false,
+    line2: 'second',
+    line3: 'third',
+    line4IsNull: true,
+    line4TooLarge: false,
+    emptyIsNull: true,
+    blankIsEmpty: true,
+    blankTooLarge: false,
+    exactLength: 32,
+    exactTooLarge: false,
+    overIsNull: true,
+    overTooLarge: true,
+    overBytesConsumed: 65536,
+    overTotalBytes: 200001,
+    longLength: 100000,
+    longTooLarge: false,
+    utf8Match: true,
+    invalidUtf8Throws: true,
+  });
 });

@@ -95,7 +95,9 @@ export async function inspectWindow(input: { app?: string; elevated?: boolean; m
   let uiaElevated = false;
   try {
     const raw = await io.call('uia', { hwnd: entry.hwnd, op: 'list', max: 12 });
-    if (Array.isArray(raw.elements)) elements = raw.elements as Record<string, unknown>[];
+    const nested = raw.uia && typeof raw.uia === 'object' ? (raw.uia as Record<string, unknown>).elements : undefined;
+    const found = Array.isArray(nested) ? nested : Array.isArray(raw.elements) ? raw.elements : undefined;
+    if (found) elements = found as Record<string, unknown>[];
   } catch (error) {
     uiaFailed = true;
     if (error instanceof Error && /ELEVATED|管理员权限/.test(error.message)) uiaElevated = true;

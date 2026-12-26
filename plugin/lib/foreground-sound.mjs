@@ -5,7 +5,7 @@
  * <dataDir>/foreground-sound/custom.wav（仅 .wav，≤ 2MB）。内置音频在
  * plugin/assets/foreground-sound/ 下，由 scripts/generate-foreground-sounds.mjs 合成。
  */
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -61,12 +61,30 @@ function atomicWriteText(file, text) {
   const tmp = file + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
   try {
     writeFileSync(tmp, text, 'utf8');
-    renameSync(tmp, file);
+    renameWithRetry(tmp, file);
     return true;
   } catch (error) {
     try { rmSync(tmp, { force: true }); } catch { /* 清不掉临时文件就算了 */ }
     throw error;
   }
+}
+
+// Windows 上另一个进程正好在读目标文件时，rename 覆盖会短暂报 EPERM/EACCES/EBUSY；
+// 这属于瞬时共享冲突，有限次重试后再把错误交给调用方。
+function renameWithRetry(from, to) {
+  let lastError;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = error && error.code;
+      if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') throw error;
+      sleepSync(5 + attempt * 2);
+    }
+  }
+  throw lastError;
 }
 
 export function writeForegroundSoundSettings(dataDir, next) {
@@ -179,7 +197,7 @@ export function decodeCustomSoundUpload(payload) {
   return { ok: true, buffer, name: typeof payload.name === 'string' ? payload.name.slice(0, 120) : '' };
 }
 
-const NEGATIVE_REQUEST = /(?:不需要|无需|不用|不必|没法|无法|不能|不要|别)[^。！？!?\n]{0,10}前台/
+const NEGATIVE_REQUEST = /(?:不需要|无需|不用|不必|没法|无法|不能|不要|别)[^。！？!?,，；;\n]{0,10}前台/;
 const POSITIVE_REQUEST_PATTERNS = [
   /(?:需要|请|是否|要不要|能否|可以|建议|必须|只能|得)[^。！？!?\n]{0,16}前台(?:模式|操作|接管)?/,
   /前台(?:模式|操作)[^。！？!?\n]{0,12}(?:需要|要|得|必须)[^。！？!?\n]{0,10}(?:你|用户)?(?:同意|确认|授权)/,
@@ -197,7 +215,9 @@ export function detectForegroundRequest(text) {
   for (let raw of sentences) {
     const sentence = raw.trim();
     if (!sentence || !sentence.includes('前台')) continue;
-    if (NEGATIVE_REQUEST.test(sentence)) continue;
+    const clauses = sentence.split(/[,，；;]+/);
+    const allNegative = clauses.filter(c => c.includes('前台')).every(c => NEGATIVE_REQUEST.test(c));
+    if (allNegative) continue;
     for (const pattern of POSITIVE_REQUEST_PATTERNS) {
       const match = sentence.match(pattern);
       if (match) return match[0].slice(0, 120);
@@ -227,12 +247,112 @@ export function toolResultText(result) {
 const CUE_COOLDOWN_MS = 15000;
 const CUE_GLOBAL_COOLDOWN_MS = 4000;
 const CUE_KEEP = 20;
+const FOREGROUND_CUE_SEQ_FILE = 'foreground-sound-cue-seq.json';
+const FOREGROUND_CUE_SEQ_BACKUP_FILE = 'foreground-sound-cue-seq.bak.json';
+const CUE_SEQ_LOCK_RETRY_MS = 10;
+const CUE_SEQ_LOCK_TIMEOUT_MS = 3000;
+const CUE_SEQ_LOCK_STALE_MS = 5000;
 const cueStores = new Map();
+
+function cueSeqPath(dataDir) {
+  return join(dataDir, FOREGROUND_CUE_SEQ_FILE);
+}
+
+function cueSeqBackupPath(dataDir) {
+  return join(dataDir, FOREGROUND_CUE_SEQ_BACKUP_FILE);
+}
+
+function cueSeqLockPath(dataDir) {
+  return cueSeqPath(dataDir) + '.lock';
+}
+
+// 读一个序号文件；不存在、损坏或内容不合法时返回 null，让调用方区分“没读到”和“序号 0”。
+function readCueSeqFile(file) {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const seq = Number(raw && raw.seq);
+    return Number.isFinite(seq) && seq > 0 ? Math.floor(seq) : null;
+  } catch {
+    return null;
+  }
+}
+
+// cue 序号落盘：主文件 + 备份文件取较大值。宿主重启、文件损坏或丢失时不会归零。
+function readCueSeq(dataDir) {
+  const primary = readCueSeqFile(cueSeqPath(dataDir));
+  const backup = readCueSeqFile(cueSeqBackupPath(dataDir));
+  if (primary === null && backup === null) return null;
+  return Math.max(primary === null ? 0 : primary, backup === null ? 0 : backup);
+}
+
+// 两个文件都写成功才算落盘成功；写失败直接抛给调用方记录并保留内存序号。
+function writeCueSeq(dataDir, seq) {
+  const text = JSON.stringify({ version: 1, seq }) + '\n';
+  atomicWriteText(cueSeqBackupPath(dataDir), text);
+  atomicWriteText(cueSeqPath(dataDir), text);
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* 极端环境没有 Atomics.wait 时短暂自旋 */ }
+  }
+}
+
+// 跨宿主/跨进程互斥：O_EXCL 创建锁文件；陈旧锁（持有者崩溃）先改名再清理，避免误删新锁。
+function acquireCueSeqLock(dataDir) {
+  const lock = cueSeqLockPath(dataDir);
+  mkdirSync(dirname(lock), { recursive: true });
+  const deadline = Date.now() + CUE_SEQ_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx');
+      closeSync(fd);
+      return lock;
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') throw error;
+    }
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > CUE_SEQ_LOCK_STALE_MS) {
+        const stale = lock + '.stale.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
+        try {
+          renameSync(lock, stale);
+          rmSync(stale, { force: true });
+          continue;
+        } catch { /* 别的进程先清掉了，继续重试 */ }
+      }
+    } catch { /* 锁刚被释放，继续重试 */ }
+    if (Date.now() >= deadline) throw new Error('等待提示音序号锁超时：' + lock);
+    sleepSync(CUE_SEQ_LOCK_RETRY_MS);
+  }
+}
+
+function releaseCueSeqLock(lock) {
+  try { rmSync(lock, { force: true }); } catch { /* 释放失败留给陈旧锁清理 */ }
+}
+
+function nextCueSeq(dataDir, store, now) {
+  const lock = acquireCueSeqLock(dataDir);
+  try {
+    const persisted = readCueSeq(dataDir);
+    const memory = Number.isFinite(store.seq) ? store.seq : 0;
+    // 序号文件缺失/损坏时以当前时间为基线，新序号必然大于此前任何旧 lastId。
+    const floor = persisted === null ? Math.max(0, Math.floor(Number.isFinite(now) ? now : Date.now())) : 0;
+    const next = Math.max(memory, persisted === null ? 0 : persisted, floor) + 1;
+    store.seq = next;
+    writeCueSeq(dataDir, next);
+    return next;
+  } finally {
+    releaseCueSeqLock(lock);
+  }
+}
 
 function cueStore(dataDir) {
   let store = cueStores.get(dataDir);
   if (!store) {
-    store = { seq: 0, cues: [], lastAt: 0, sessions: new Map(), listeners: new Set() };
+    store = { seq: readCueSeq(dataDir) || 0, cues: [], lastAt: 0, sessions: new Map(), listeners: new Set() };
     cueStores.set(dataDir, store);
   }
   return store;
@@ -244,16 +364,28 @@ export function recordForegroundCue(dataDir, info = {}, now = Date.now()) {
   if (now - store.lastAt < CUE_GLOBAL_COOLDOWN_MS) return undefined;
   const lastForSession = Number(store.sessions.get(sessionId) || 0);
   if (sessionId && now - lastForSession < CUE_COOLDOWN_MS) return undefined;
-  store.seq += 1;
+  let id;
+  try {
+    id = nextCueSeq(dataDir, store, now);
+  } catch (error) {
+    // 写盘失败必须留痕：序号只在内存里继续递增、不回退；下次写盘会从内存与落盘两者的较大值继续。
+    const persisted = readCueSeq(dataDir) || 0;
+    store.seq = Math.max(Number.isFinite(store.seq) ? store.seq : 0, persisted) + 1;
+    id = store.seq;
+    console.error('[evolution-computer-use] 写提示音 cue 序号失败，本次仅在内存递增（seq=' + id + '）：', error);
+  }
   const cue = {
-    id: store.seq,
+    id,
     at: new Date(now).toISOString(),
     reason: typeof info.reason === 'string' ? info.reason : 'assistant',
     matched: typeof info.matched === 'string' ? info.matched.slice(0, 120) : '',
     sessionId: sessionId || null,
   };
   store.lastAt = now;
-  if (sessionId) store.sessions.set(sessionId, now);
+  if (sessionId) {
+    store.sessions.set(sessionId, now);
+    while (store.sessions.size > 256) store.sessions.delete(store.sessions.keys().next().value);
+  }
   store.cues.push(cue);
   if (store.cues.length > CUE_KEEP) store.cues.splice(0, store.cues.length - CUE_KEEP);
   for (const listener of store.listeners) {
@@ -268,10 +400,12 @@ export function latestForegroundCue(dataDir, sinceId) {
   for (let i = store.cues.length - 1; i >= 0; i -= 1) {
     if (store.cues[i].id > since) return store.cues[i];
   }
+  // 客户端 lastId 比本宿主当前序号还大：序号文件曾丢失/回退，把最新 cue 交回去让页面重新对齐。
+  if (store.cues.length > 0 && since > store.seq) return store.cues[store.cues.length - 1];
   return undefined;
 }
 
-/** 测试用：清空某个数据目录的 cue 状态。 */
+/** 测试用：清空某个数据目录的进程内 cue 状态（模拟宿主重启；落盘的递增序号保留）。 */
 export function resetForegroundCuesForTest(dataDir) {
   cueStores.delete(dataDir);
 }
@@ -296,8 +430,8 @@ export function installForegroundSound(ctx, options) {
     const frame = payload && payload.frame;
     const sessionId = payload && payload.agent && payload.agent.session && payload.agent.session.id;
     if (!frame) return;
+    const key = frame.attemptId !== undefined ? frame.attemptId : sessionId;
     if (frame.type === 'start') {
-      const key = frame.attemptId || sessionId;
       if (key !== undefined) {
         attemptTexts.set(key, '');
         while (attemptTexts.size > 32) attemptTexts.delete(attemptTexts.keys().next().value);
@@ -305,13 +439,12 @@ export function installForegroundSound(ctx, options) {
       return;
     }
     if (frame.type === 'end') {
-      if (frame.attemptId !== undefined) attemptTexts.delete(frame.attemptId);
+      if (key !== undefined) attemptTexts.delete(key);
       return;
     }
     if (frame.type !== 'chunk') return;
     const chunk = frame.chunk;
     if (!chunk || chunk.type !== 'text-delta' || typeof chunk.text !== 'string') return;
-    const key = frame.attemptId !== undefined ? frame.attemptId : sessionId;
     const prev = attemptTexts.get(key) || '';
     const next = (prev + chunk.text).slice(-1200);
     attemptTexts.set(key, next);

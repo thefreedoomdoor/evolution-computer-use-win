@@ -26,6 +26,7 @@ export function connectCdp(url: string, options: { timeoutMs?: number } = {}): P
   });
   socket.addEventListener('close', () => {
     closed = true;
+    listeners.clear();
     for (const entry of pending.values()) { clearTimeout(entry.timer); entry.reject(new Error('浏览器连接已断开')); }
     pending.clear();
   });
@@ -45,10 +46,12 @@ export function connectCdp(url: string, options: { timeoutMs?: number } = {}): P
     get closed() { return closed; },
   };
   return new Promise((resolve, reject) => {
-    const fail = () => { clearTimeout(timer); cdp.close(); reject(new Error('连不上浏览器的调试端口')); };
+    let settled = false;
+    const fail = () => { if (settled) return; settled = true; clearTimeout(timer); cdp.close(); reject(new Error('连不上浏览器的调试端口')); };
     const timer = setTimeout(fail, timeoutMs);
-    socket.addEventListener('open', () => { clearTimeout(timer); resolve(cdp); }, { once: true });
+    socket.addEventListener('open', () => { if (settled) return; settled = true; clearTimeout(timer); resolve(cdp); }, { once: true });
     socket.addEventListener('error', fail, { once: true });
+    socket.addEventListener('close', fail, { once: true });
   });
 }
 

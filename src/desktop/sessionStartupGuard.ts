@@ -4,16 +4,19 @@
  * Windows has one per-user startup switch shared by the main and child session.
  * Writing it (v20) disabled the real machine's startup apps too, so this module
  * NEVER writes the registry or startup folders. It only enumerates the enabled
- * candidates and, for a short window after the child session logs in, stops the
- * matching processes that live inside that child session only.
+ * candidates and, for the logon settling window after the child session logs in,
+ * stops the matching processes that live inside that child session only.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const STARTUP_GUARD_SCRIPT_PATH = fileURLToPath(new URL('../../scripts/session-startup-guard.ps1', import.meta.url));
 export const STARTUP_GUARD_SCRIPT_TIMEOUT_MS = 30_000;
-export const STARTUP_GUARD_WINDOW_MS = 20_000;
+// Startup entries launch from explorer over the first minute or more after logon
+// (2026-12-22 repro: explorer 20:14:27, Steam 20:14:53, GameViewer 20:15:26). The
+// old 20s window stopped before those launches; keep the guard up for 3 minutes.
+export const STARTUP_GUARD_WINDOW_MS = 180_000;
 export const STARTUP_GUARD_POLL_MS = 200;
 
 export const HKCU_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
@@ -253,6 +256,8 @@ export interface SessionStartupGuardTarget {
   executablePath: string;
   shortcutPath: string;
   names: string[];
+  /** Exact script path an interpreter startup entry runs ('' for direct executable targets). */
+  scriptPath?: string;
 }
 
 export interface SessionStartupGuardPlan {
@@ -305,6 +310,94 @@ export function startupGuardNamesFromExecutable(executablePath: string): string[
   return [...names];
 }
 
+function splitStartupCommandTokens(command: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let hasToken = false;
+  for (const ch of command) {
+    if (ch === '"') { inQuotes = !inQuotes; hasToken = true; continue; }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) { tokens.push(current); current = ''; hasToken = false; }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+/** Script or program argument an interpreter startup command runs; '' when it is inline code or absent. */
+export function parseStartupCommandScript(command: string): string {
+  const text = (command ?? '').trim();
+  if (text === '') return '';
+  const tokens = splitStartupCommandTokens(text);
+  if (tokens.length < 2) return '';
+  const exeLeaf = win32.basename(tokens[0].trim()).toLowerCase();
+  const exe = exeLeaf.endsWith('.exe') ? exeLeaf : exeLeaf + '.exe';
+  const rest = tokens.slice(1).map((token) => token.trim());
+  const isSwitch = (token: string): boolean => token.startsWith('/') || token.startsWith('-');
+  if (exe === 'powershell.exe' || exe === 'pwsh.exe') {
+    for (let i = 0; i < rest.length; i += 1) {
+      const token = rest[i].toLowerCase();
+      if (token === '-file' || token === '-f') return rest[i + 1] ?? '';
+      if (token === '-command' || token === '-c' || token === '-encodedcommand' || token === '-ec' || token === '-e') return '';
+    }
+    return '';
+  }
+  if (exe === 'cmd.exe') {
+    for (let i = 0; i < rest.length; i += 1) {
+      const token = rest[i].toLowerCase();
+      if (token === '/c' || token === '/k') {
+        const payload = (rest[i + 1] ?? '').trim();
+        const inner = splitStartupCommandTokens(payload);
+        if (inner.length > 1) {
+          const leaf = (payload.split(/[\\/]/).pop() ?? '').trim().toLowerCase();
+          if (/\.(exe|com|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|msi)$/.test(leaf)) return payload;
+        }
+        return inner.length > 0 ? inner[0] : payload;
+      }
+    }
+    return '';
+  }
+  if (exe === 'wscript.exe' || exe === 'cscript.exe' || exe === 'rundll32.exe' || exe === 'regsvr32.exe' || exe === 'mshta.exe') {
+    for (const token of rest) {
+      if (token === '' || isSwitch(token)) continue;
+      const comma = token.indexOf(',');
+      return comma > 0 ? token.slice(0, comma).trim() : token;
+    }
+    return '';
+  }
+  return '';
+}
+
+/** Host executables that are shared with the desktop helper, the child-session host and this guard itself. */
+export const STARTUP_GUARD_INTERPRETER_EXECUTABLES: readonly string[] = [
+  'powershell.exe', 'pwsh.exe', 'cmd.exe', 'wscript.exe', 'cscript.exe',
+  'rundll32.exe', 'regsvr32.exe', 'mshta.exe', 'conhost.exe', 'explorer.exe',
+  'msiexec.exe',
+];
+
+/** True when the executable is an interpreter/host that shares its image with helper or system processes. */
+export function isStartupGuardInterpreterExecutable(executablePath: string): boolean {
+  const cleaned = (executablePath ?? '').trim().replace(/^"|"$/g, '');
+  if (cleaned === '') return false;
+  const leaf = win32.basename(cleaned).toLowerCase();
+  if (leaf === '') return false;
+  const withExe = leaf.endsWith('.exe') ? leaf : leaf + '.exe';
+  return STARTUP_GUARD_INTERPRETER_EXECUTABLES.includes(withExe);
+}
+
+/** True for a drive/UNC/environment-rooted path. A bare leaf like QQ.exe is never enough to stop a process. */
+export function isStartupGuardFullPath(executablePath: string): boolean {
+  const cleaned = (executablePath ?? '').trim().replace(/^"|"$/g, '');
+  if (cleaned === '') return false;
+  return /^[A-Za-z]:[\\/]/.test(cleaned)
+    || /^\\\\[^\\]+\\[^\\]+/.test(cleaned)
+    || /^%[^%]+%[\\/]/.test(cleaned);
+}
+
 export function planSessionStartupGuard(scan: AutostartScanReport | null | undefined): SessionStartupGuardPlan {
   const warnings = scan && Array.isArray(scan.warnings) ? [...scan.warnings] : [];
   const targets: SessionStartupGuardTarget[] = [];
@@ -314,14 +407,22 @@ export function planSessionStartupGuard(scan: AutostartScanReport | null | undef
       const executablePath = parseStartupCommandExecutable(candidate.command);
       const names = startupGuardNamesFromExecutable(executablePath);
       if (names.length === 0) { warnings.push('启动项没有可识别的可执行文件，跳过看护：' + candidate.displayName); continue; }
-      targets.push({ id: candidate.id, displayName: candidate.displayName, executablePath, shortcutPath: '', names });
+      if (isStartupGuardInterpreterExecutable(executablePath)) {
+        const scriptPath = parseStartupCommandScript(candidate.command);
+        if (scriptPath === '' || !isStartupGuardFullPath(scriptPath)) { warnings.push('解释器启动项的脚本路径无法确定，跳过看护：' + candidate.displayName); continue; }
+        targets.push({ id: candidate.id, displayName: candidate.displayName, executablePath, shortcutPath: '', names, scriptPath });
+        continue;
+      }
+      if (!isStartupGuardFullPath(executablePath)) { warnings.push('启动项没有完整可执行路径，跳过看护：' + candidate.displayName); continue; }
+      targets.push({ id: candidate.id, displayName: candidate.displayName, executablePath, shortcutPath: '', names, scriptPath: '' });
       continue;
     }
     if (candidate.kind === 'startup-folder') {
       const shortName = candidate.displayName.replace(/\.lnk$/i, '').trim().toLowerCase();
       const names = shortName === '' ? [] : [...new Set([shortName, shortName + '.exe'])];
       if (names.length === 0) continue;
-      targets.push({ id: candidate.id, displayName: candidate.displayName, executablePath: '', shortcutPath: candidate.path, names });
+      if (isStartupGuardInterpreterExecutable(shortName)) { warnings.push('启动项由解释器宿主启动，默认跳过看护：' + candidate.displayName); continue; }
+      targets.push({ id: candidate.id, displayName: candidate.displayName, executablePath: '', shortcutPath: candidate.path, names, scriptPath: '' });
     }
   }
   return { targets, warnings };
@@ -365,9 +466,13 @@ function defaultStartSessionStartupGuard(request: SessionStartupGuardStartReques
       const trimmed = out.trim();
       if (trimmed === '') return;
       try {
-        const result = JSON.parse(trimmed) as { killed?: Array<{ name?: string; pid?: number }> };
+        const result = JSON.parse(trimmed) as { killed?: Array<{ name?: string; pid?: number }>; skipped?: Array<{ id?: string; reason?: string }> };
         if (Array.isArray(result.killed) && result.killed.length > 0) {
           onLog?.('子会话启动项看护已清理：' + result.killed.map((item) => String(item.name ?? '') + '(' + String(item.pid ?? '') + ')').join('、'));
+        }
+        if (Array.isArray(result.skipped) && result.skipped.length > 0) {
+          const skipped = result.skipped.map((item) => String(item.id ?? '') + '(' + String(item.reason ?? '') + ')').join('、');
+          onLog?.('子会话启动项看护已跳过：' + skipped);
         }
       } catch { onLog?.(trimmed.slice(0, 2000)); }
     });

@@ -72,9 +72,8 @@ export const launchArgs = (profileDir: string, options: { headless?: boolean } =
  */
 export function killBrowser(profileDir: string): void {
   if (process.platform !== 'win32') return;
-  const quoted = profileDir.replace(/'/g, "''");
-  const script = `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' or Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=${quoted}*' -or $_.CommandLine -like '*--user-data-dir="${quoted}"*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }`;
-  try { execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true, timeout: 15_000 }); } catch { /* 尽力而为，杀不掉也不影响报告 */ }
+  const script = `$dir = [string]$env:EVOCU_CHECK_DIR; $needle = "--user-data-dir=$dir"; $qneedle = '--user-data-dir="' + $dir + '"'; Get-CimInstance Win32_Process -Filter "Name='msedge.exe' or Name='chrome.exe' or Name='chrome-headless-shell.exe' or Name='chromium.exe'" | Where-Object { $cmd = [string]$_.CommandLine; if (-not $cmd) { return $false }; if ($cmd.IndexOf($qneedle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }; $idx = $cmd.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase); if ($idx -lt 0) { return $false }; $end = $idx + $needle.Length; return ($end -ge $cmd.Length -or $cmd[$end] -eq ' ' -or $cmd[$end] -eq '"') } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }`;
+  try { execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true, timeout: 15_000, env: { ...process.env, EVOCU_CHECK_DIR: profileDir } }); } catch { /* 尽力而为，杀不掉也不影响报告 */ }
 }
 
 /** Starts the browser detached (it outlives a plugin reload and is adopted again) and waits for its debugging port; callers adopt a running one via `runningPort` first. */
@@ -95,5 +94,6 @@ export async function launchBrowser(binary: string, profileDir: string, timeoutM
     if (exitedAt && Date.now() - exitedAt > 2000) throw new Error('浏览器进程启动后就退出了（同一个配置目录可能已有窗口在运行，或这个浏览器拒绝了启动参数）');
     await new Promise(resolve => setTimeout(resolve, 100));
   }
+  killBrowser(profileDir);
   throw new Error('浏览器启动了，但十五秒内没有打开调试端口');
 }

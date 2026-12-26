@@ -236,7 +236,8 @@ test('createWindowsSessionCleanup + createSessionTracker：只注销合格孤儿
   assert.equal(logoffScripts[0].timeoutMs, 9999);
   assert.equal(calls.filter((call) => call.script === buildWindowsSessionEnumerateScript()).length, 2);
   const remaining1 = (JSON.parse(readFileSync(file1, 'utf8')) as { sessionId: number }[]).map((entry) => entry.sessionId);
-  assert.deepEqual(remaining1, [8]);
+  // 枚举里没出现的会话不能证明它已退出：保留记录，等下一次枚举/进程消失再清理。
+  assert.deepEqual(remaining1, [1, 2, 3, 8]);
   calls.length = 0;
   const file2 = join(dir, 'owned-child-sessions-2.json');
   const tracker2 = createSessionTracker(file2, { now: () => NOW, uptime: () => 100 });

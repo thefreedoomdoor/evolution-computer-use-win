@@ -35,6 +35,7 @@ function loadRuns(dir: string): Map<string, RunNote> {
 /** Writes the run notes back, capped to the most recent MAX_RUN_NOTES; a write failure never breaks a run. */
 function saveRuns(dir: string, runs: Map<string, RunNote>): void {
   try {
+    mkdirSync(dir, { recursive: true });
     const entries = [...runs.entries()].sort((a, b) => b[1].at.localeCompare(a[1].at)).slice(0, MAX_RUN_NOTES);
     durableWrite(join(dir, RUNS_FILE), JSON.stringify(Object.fromEntries(entries), null, 2) + '\n');
   } catch { /* best effort: the in-memory note still stands for this session */ }

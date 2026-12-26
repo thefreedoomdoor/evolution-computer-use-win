@@ -4,6 +4,7 @@ import {
   SESSION_ENV_CONFIRM_REQUIRED_MESSAGE,
   SESSION_ENV_UAC_CANCELLED_MESSAGE,
   diagnoseSessionEnv,
+  isNativeTermServiceDll,
   normalizeSessionEnvSnapshot,
   probeSessionEnv,
   repairSessionEnv,
@@ -81,9 +82,17 @@ function readyProbe() {
     },
     login: {
       devicePasswordLessBuildVersion: 0,
+      devicePasswordLessState: 'disabled',
       limitBlankPasswordUse: 0,
       limitBlankPasswordUseEffective: false,
       blankPasswordBlocked: false,
+      accountType: null as string | null,
+      accountName: null as string | null,
+      lastLoggedOnProvider: null as string | null,
+      lastLogonProviderKind: null as string | null,
+      helloPinConfigured: null as boolean | null,
+      savedCredentialState: null as string | null,
+      credentialSubkeyState: null as string | null,
     },
     mstscax: {
       dllPath: 'C:\\Windows\\System32\\mstscax.dll',
@@ -214,15 +223,87 @@ test('第三方 ServiceDll（RDP Wrapper）：判 needs-repair 且标 repairable
   assert.equal(dll.message, 'TermService 的 ServiceDll 被第三方程序接管（疑似 RDP Wrapper）：C:\\Program Files\\RDP Wrapper\\rdpwrap.dll，应恢复为系统原生的 termsrv.dll。');
 });
 
-test('微软无密码账户：DevicePasswordLessBuildVersion=2 给出中文指引并阻塞', () => {
+test('微软无密码账户：DevicePasswordLessBuildVersion=2 给出中文指引，显式确认后可修复', () => {
   const probe = readyProbe();
   probe.login.devicePasswordLessBuildVersion = 2;
   const diagnosis = diagnoseSessionEnv(probe);
-  assert.equal(diagnosis.status, 'blocked');
+  assert.equal(diagnosis.status, 'needs-repair');
   const findingItem = finding(diagnosis, 'passwordless.microsoftAccount');
   assert.equal(findingItem.level, 'block');
-  assert.equal(findingItem.message, '检测到微软无密码账户（Windows Hello）配置：DevicePasswordLessBuildVersion=2。请先给账户添加密码，把该值改为 0 并用密码登录一次（本工具不会静默修改这个开关）。');
-  assert.equal(findingItem.repairable, UNDEFINED);
+  assert.equal(findingItem.message, '检测到微软无密码（Windows Hello）配置：DevicePasswordLessBuildVersion=2。可在显式确认后把该值改为 0（记录原值 2，可回滚）并重启后用密码登录；或先给账户添加密码并用密码登录一次。本工具不会静默修改这个开关。');
+  assert.equal(findingItem.repairable, true);
+  assert.deepEqual(diagnosis.fallbackModes, ['background', 'l3']);
+});
+
+test('边界：DevicePasswordLessBuildVersion 为 1 或缺失时只分级不阻塞', () => {
+  const one = readyProbe();
+  one.login.devicePasswordLessBuildVersion = 1;
+  one.login.devicePasswordLessState = 'enabled';
+  const oneDiagnosis = diagnoseSessionEnv(one);
+  assert.equal(oneDiagnosis.status, 'ready');
+  assert.equal(finding(oneDiagnosis, 'passwordless.microsoftAccount').level, 'warn');
+  const oneSnapshot = normalizeSessionEnvSnapshot(one);
+  assert.equal(oneSnapshot?.devicePasswordLessState, 'enabled');
+
+  const missing = readyProbe();
+  missing.login.devicePasswordLessBuildVersion = null as unknown as number;
+  missing.login.devicePasswordLessState = 'missing';
+  const missingDiagnosis = diagnoseSessionEnv(missing);
+  assert.equal(missingDiagnosis.status, 'ready');
+  assert.equal(missingDiagnosis.findings.some((item) => item.code === 'passwordless.microsoftAccount'), false);
+});
+
+test('分级探测：账户类型、LastLoggedOnProvider 与 Hello/PIN 给出对应诊断', () => {
+  const probe = readyProbe();
+  probe.login.accountType = 'microsoft';
+  probe.login.lastLoggedOnProvider = '{D6886603-9D2F-4EB2-B667-1971041FA96B}';
+  probe.login.helloPinConfigured = true;
+  const diagnosis = diagnoseSessionEnv(probe);
+  assert.equal(diagnosis.status, 'ready');
+  assert.equal(finding(diagnosis, 'account.type').message, '账户类型：微软账户（Microsoft Account）。');
+  assert.equal(finding(diagnosis, 'login.helloPin').level, 'info');
+  assert.equal(finding(diagnosis, 'login.helloPin').message, '最近一次交互登录使用 Windows Hello（PIN/NGC）；子会话仍需要账户密码。');
+  const snapshot = normalizeSessionEnvSnapshot(probe);
+  assert.equal(snapshot?.lastLogonProviderKind, 'hello-ngc');
+  assert.equal(snapshot?.helloPinConfigured, true);
+
+  const domain = readyProbe();
+  domain.login.accountType = 'domain';
+  domain.login.lastLoggedOnProvider = '{60b78e88-ead8-445c-9cfd-0b87f74ea6cd}';
+  const domainDiagnosis = diagnoseSessionEnv(domain);
+  assert.equal(finding(domainDiagnosis, 'account.type').message, '账户类型：域账户。');
+  assert.equal(finding(domainDiagnosis, 'login.provider').message, '最近一次交互登录使用密码提供者（PasswordProvider）。');
+  assert.equal(normalizeSessionEnvSnapshot(domain)?.helloPinConfigured, false);
+});
+
+test('凭据：失效的工具自管凭据阻塞并可修复，空子键给出警告', () => {
+  const stale = readyProbe();
+  stale.login.savedCredentialState = 'stale';
+  const staleDiagnosis = diagnoseSessionEnv(stale);
+  assert.equal(staleDiagnosis.status, 'needs-repair');
+  const managed = finding(staleDiagnosis, 'credential.managed');
+  assert.equal(managed.level, 'block');
+  assert.equal(managed.repairable, true);
+  assert.equal(managed.message, '本工具保存的凭据与当前账户不一致（已失效），需要清理后重新输入。');
+
+  const empty = readyProbe();
+  empty.login.credentialSubkeyState = 'empty';
+  const emptyDiagnosis = diagnoseSessionEnv(empty);
+  assert.equal(emptyDiagnosis.status, 'needs-repair');
+  const subkey = finding(emptyDiagnosis, 'credential.subkey');
+  assert.equal(subkey.level, 'warn');
+  assert.equal(subkey.repairable, true);
+  assert.equal(subkey.message, '发现空的 evolution-cu/child-session/localhost 注册表子键，修复时会清理。');
+});
+
+test('降级：阻塞时提供 background 与 L3 备选模式', () => {
+  const probe = readyProbe();
+  probe.wtsapi32.exports.WTSQueryUserToken = false;
+  probe.wtsapi32.allPresent = false;
+  const diagnosis = diagnoseSessionEnv(probe);
+  assert.equal(diagnosis.status, 'blocked');
+  assert.deepEqual(diagnosis.fallbackModes, ['background', 'l3']);
+  assert.equal(diagnosis.guidance.includes('子会话当前不可用：可降级为 background 模式（后台输入，不抢焦点），或经用户同意后使用 L3 前台模式。'), true);
 });
 
 test('空密码策略阻塞：blankPasswordBlocked 给出 block', () => {
@@ -433,16 +514,165 @@ test('修复正向：confirm: true 成功执行并解析 needsRestart / changes'
   assert.deepEqual(result.notes, ['已启用 Windows 子会话。']);
 });
 
-test('修复边界：needsRestart=false 且无 message 时给默认成功文案', async () => {
+test('修复：rollback 字段从脚本透出，失败时清理凭据并要求重新确认', async () => {
+  const rollback = [{
+    id: 'login.devicePasswordLessBuildVersion',
+    key: 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device',
+    name: 'DevicePasswordLessBuildVersion',
+    existed: true,
+    previousValue: 2,
+    newValue: 0,
+    restoreCommand: 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device" /v DevicePasswordLessBuildVersion /t REG_DWORD /d 2 /f',
+  }];
+  const repaired = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, needsRestart: true, message: '已修复。', changes: [{ id: 'login.devicePasswordLessBuildVersion', ok: true, message: '已写入。' }], rollback }),
+      stderr: '',
+    }),
+  });
+  assert.equal(repaired.status, 'repaired');
+  assert.equal(repaired.rollback.length, 1);
+  assert.equal(repaired.rollback[0].previousValue, 2);
+  assert.equal(repaired.rollback[0].newValue, 0);
+  assert.equal(repaired.rollback[0].restoreCommand?.includes('/d 2 /f'), true);
+  assert.equal(repaired.reaskRequired, false);
+
+  const failed = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({ ok: false, message: 'Restore failed.', changes: [{ id: 'x', ok: false, message: 'Restore failed.' }], rollback, reaskRequired: true }),
+      stderr: '',
+    }),
+  });
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.reaskRequired, true);
+  assert.equal(failed.rollback.length, 1);
+  assert.equal(failed.message, '环境修复失败：Restore failed. 已清理失效凭据，请重新确认后再试。');
+});
+
+test('修复边界：rollback 结构非法时失败且不透出', async () => {
   const result = await repairSessionEnv({
     confirm: true,
-    runRepair: async () => ({ exitCode: 0, stdout: '{}', stderr: '' }),
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, changes: [], rollback: 'nope' }), stderr: '' }),
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, '环境修复失败：修复脚本返回了无法识别的回滚项。');
+  assert.deepEqual(result.rollback, []);
+});
+
+test('修复边界：needsRestart=false 且无 message 时给默认成功文案（必须明确 ok:true）', async () => {
+  const result = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, changes: [] }), stderr: '' }),
   });
   assert.equal(result.status, 'repaired');
   assert.equal(result.ok, true);
   assert.equal(result.needsRestart, false);
   assert.equal(result.message, '环境修复已执行。');
   assert.deepEqual(result.notes, []);
+});
+
+test('修复边界：stdout 为 {} 或缺少明确 ok:true 时不得报 repaired', async () => {
+  const empty = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: '{}', stderr: '' }),
+  });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.status, 'failed');
+  assert.equal(empty.message, '环境修复失败：修复脚本没有明确报告成功（缺少 ok: true）。');
+
+  const stringTrue = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: 'true', changes: [{ id: 'x', ok: true }] }), stderr: '' }),
+  });
+  assert.equal(stringTrue.status, 'failed');
+  assert.equal(stringTrue.message, '环境修复失败：修复脚本没有明确报告成功（缺少 ok: true）。');
+
+  const successAliasOnly = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ success: true, changes: [{ id: 'x', ok: true }] }), stderr: '' }),
+  });
+  assert.equal(successAliasOnly.status, 'failed');
+  assert.equal(successAliasOnly.message, '环境修复失败：修复脚本没有明确报告成功（缺少 ok: true）。');
+});
+
+test('修复边界：非 JSON / 非对象输出返回 failed 而不是 repaired', async () => {
+  const notJson = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: 'not json', stderr: '' }),
+  });
+  assert.equal(notJson.status, 'failed');
+  assert.equal(notJson.message, '环境修复失败：修复脚本的输出不是合法 JSON 对象。');
+
+  const arrayJson = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: '[]', stderr: '' }),
+  });
+  assert.equal(arrayJson.status, 'failed');
+  assert.equal(arrayJson.message, '环境修复失败：修复脚本的输出不是合法 JSON 对象。');
+});
+
+test('修复失败：ok:false 带 message 返回 failed 并保留 notes', async () => {
+  const result = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: false,
+        message: 'Restore ServiceDll failed: access denied.',
+        changes: [{ id: 'termService.serviceDll', ok: false, message: 'Restore ServiceDll failed: access denied.' }],
+      }),
+      stderr: '',
+    }),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.message, '环境修复失败：Restore ServiceDll failed: access denied.');
+  assert.deepEqual(result.notes, ['Restore ServiceDll failed: access denied.']);
+});
+
+test('修复边界：ok:true 但 changes 任一项没有明确 ok:true 也不报 repaired', async () => {
+  const missingItem = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, changes: [{ id: 'termService.serviceDll', message: 'done' }] }),
+      stderr: '',
+    }),
+  });
+  assert.equal(missingItem.status, 'failed');
+  assert.equal(missingItem.message, '环境修复失败：改动项 termService.serviceDll 没有明确报告成功。');
+
+  const itemFalse = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        changes: [{ id: 'termService.serviceDll', ok: false, message: 'Restore ServiceDll failed: denied' }],
+      }),
+      stderr: '',
+    }),
+  });
+  assert.equal(itemFalse.status, 'failed');
+  assert.equal(itemFalse.message, '环境修复失败：Restore ServiceDll failed: denied');
+
+  const badItem = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, changes: ['termService.serviceDll'] }), stderr: '' }),
+  });
+  assert.equal(badItem.status, 'failed');
+  assert.equal(badItem.message, '环境修复失败：修复脚本返回了无法识别的改动项。');
+
+  const badChanges = await repairSessionEnv({
+    confirm: true,
+    runRepair: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, changes: 'nope' }), stderr: '' }),
+  });
+  assert.equal(badChanges.status, 'failed');
+  assert.equal(badChanges.message, '环境修复失败：修复脚本返回了无法识别的改动项。');
 });
 
 test('修复失败：非零退出返回 failed 文案', async () => {
@@ -486,6 +716,10 @@ test('probeSessionEnv：非法 JSON 与抛异常都 ok:false', async () => {
   assert.equal(badJson.ok, false);
   assert.equal(badJson.error, '环境探测脚本的输出不是合法 JSON。');
 
+  const arrayJson = await probeSessionEnv({ runProbe: async () => ({ exitCode: 0, stdout: '[]', stderr: '' }) });
+  assert.equal(arrayJson.ok, false);
+  assert.equal(arrayJson.error, '环境探测脚本的输出不是合法 JSON 对象。');
+
   const thrown = await probeSessionEnv({
     runProbe: async () => {
       throw new Error('spawn boom');
@@ -493,4 +727,59 @@ test('probeSessionEnv：非法 JSON 与抛异常都 ok:false', async () => {
   });
   assert.equal(thrown.ok, false);
   assert.equal(thrown.error, '环境探测脚本运行失败：spawn boom');
+});
+
+test('probeSessionEnv：缺少明确 ok:true 或 ok:false 时不得报成功', async () => {
+  const rawWithoutOk = readyProbe() as Record<string, unknown>;
+  delete rawWithoutOk.ok;
+  const missing = await probeSessionEnv({ runProbe: async () => ({ exitCode: 0, stdout: JSON.stringify(rawWithoutOk), stderr: '' }) });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.snapshot, null);
+  assert.equal(missing.diagnosis.status, 'blocked');
+  assert.equal(missing.error, '环境探测脚本没有明确报告成功（缺少 ok: true）。');
+
+  const stringTrue = readyProbe() as Record<string, unknown>;
+  stringTrue.ok = 'true';
+  const invalid = await probeSessionEnv({ runProbe: async () => ({ exitCode: 0, stdout: JSON.stringify(stringTrue), stderr: '' }) });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error, '环境探测脚本没有明确报告成功（缺少 ok: true）。');
+
+  const reportedFailure = await probeSessionEnv({
+    runProbe: async () => ({ exitCode: 0, stdout: JSON.stringify({ okay: false, ok: false, message: 'WTS query failed.' }), stderr: '' }),
+  });
+  assert.equal(reportedFailure.ok, false);
+  assert.equal(reportedFailure.error, '环境探测失败：WTS query failed.');
+});
+
+test('isNativeTermServiceDll：只接受 %SystemRoot%\\System32\\termsrv.dll 的全路径', () => {
+  assert.equal(isNativeTermServiceDll('C:\\Windows\\System32\\termsrv.dll', 'C:\\Windows'), true);
+  assert.equal(isNativeTermServiceDll('c:/windows/system32/TERMSRV.DLL', 'C:\\Windows'), true);
+  assert.equal(isNativeTermServiceDll('"C:\\Windows\\System32\\termsrv.dll"', 'C:\\Windows'), true);
+  assert.equal(isNativeTermServiceDll('%SystemRoot%\\System32\\termsrv.dll', 'C:\\Windows'), true);
+  assert.equal(isNativeTermServiceDll('%windir%/System32/termsrv.dll', 'C:\\Windows'), true);
+  assert.equal(isNativeTermServiceDll('C:\\evil\\system32\\termsrv.dll', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('C:\\Windows\\System32\\sub\\termsrv.dll', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('C:\\Windows\\System32\\termsrv.dll.bak', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('D:\\Windows\\System32\\termsrv.dll', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('C:\\Windows\\System32\\rdpwrap.dll', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('', 'C:\\Windows'), false);
+  assert.equal(isNativeTermServiceDll('C:\\Windows\\System32\\termsrv.dll', 'C:\\Other'), false);
+});
+
+test('伪造 isNative=true 的越权路径仍判非原生并标可修复', () => {
+  const probe = readyProbe();
+  probe.termServiceDll.raw = 'C:\\evil\\system32\\termsrv.dll';
+  probe.termServiceDll.expanded = 'C:\\evil\\system32\\termsrv.dll';
+  probe.termServiceDll.isNative = true;
+  probe.termServiceDll.rdpWrapperDetected = false;
+  const snapshot = normalizeSessionEnvSnapshot(probe);
+  assert.equal(snapshot.serviceDll, 'C:\\evil\\system32\\termsrv.dll');
+  assert.equal(snapshot.serviceDllIsNative, false);
+  assert.equal(snapshot.rdpWrapperDetected, false);
+  const diagnosis = diagnoseSessionEnv(probe);
+  assert.equal(diagnosis.status, 'needs-repair');
+  const dll = finding(diagnosis, 'termService.serviceDll');
+  assert.equal(dll.level, 'block');
+  assert.equal(dll.repairable, true);
+  assert.equal(dll.message, 'TermService 的 ServiceDll 被第三方程序接管（疑似 RDP Wrapper）：C:\\evil\\system32\\termsrv.dll，应恢复为系统原生的 termsrv.dll。');
 });

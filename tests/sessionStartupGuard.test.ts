@@ -13,7 +13,10 @@ import {
   beginSessionStartupGuard,
   enumerateAutostartEntries,
   isWhitelistedAutostartEntry,
+  isStartupGuardFullPath,
+  isStartupGuardInterpreterExecutable,
   parseStartupCommandExecutable,
+  parseStartupCommandScript,
   planSessionStartupGuard,
   scanAutostart,
   startupApprovedStatus,
@@ -152,23 +155,113 @@ test('startupGuardNamesFromExecutable returns the leaf with and without .exe', (
   assert.deepEqual(startupGuardNamesFromExecutable(''), []);
 });
 
+test('interpreter hosts are never startup-guard targets', () => {
+  assert.equal(isStartupGuardInterpreterExecutable('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), true);
+  assert.equal(isStartupGuardInterpreterExecutable('C:\\Windows\\System32\\cmd.EXE'), true);
+  assert.equal(isStartupGuardInterpreterExecutable('C:\\Windows\\System32\\rundll32.exe'), true);
+  assert.equal(isStartupGuardInterpreterExecutable('C:\\Apps\\QQ.exe'), false);
+  assert.equal(isStartupGuardInterpreterExecutable(''), false);
+});
+
+test('parseStartupCommandScript returns the script an interpreter startup command runs', () => {
+  assert.equal(parseStartupCommandScript('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -File C:\\Apps\\start.ps1'), 'C:\\Apps\\start.ps1');
+  assert.equal(parseStartupCommandScript('powershell.exe -NoProfile -File "C:\\Apps\\My App\\start.ps1" -Quiet'), 'C:\\Apps\\My App\\start.ps1');
+  assert.equal(parseStartupCommandScript('pwsh.exe -f C:\\Apps\\start.ps1'), 'C:\\Apps\\start.ps1');
+  assert.equal(parseStartupCommandScript('cmd.exe /c C:\\Apps\\start.bat'), 'C:\\Apps\\start.bat');
+  assert.equal(parseStartupCommandScript('cmd /c "C:\\Apps\\My App\\start.bat"'), 'C:\\Apps\\My App\\start.bat');
+  assert.equal(parseStartupCommandScript('wscript.exe //Nologo C:\\Apps\\start.vbs'), 'C:\\Apps\\start.vbs');
+  assert.equal(parseStartupCommandScript('rundll32.exe C:\\Apps\\tool.dll,Entry'), 'C:\\Apps\\tool.dll');
+  assert.equal(parseStartupCommandScript('powershell.exe -Command "Start-Process notepad"'), '');
+  assert.equal(parseStartupCommandScript('powershell.exe -EncodedCommand AAAA'), '');
+  assert.equal(parseStartupCommandScript('C:\\Apps\\QQ.exe --x'), '');
+  assert.equal(parseStartupCommandScript(''), '');
+});
+
+test('startup guard requires a drive, UNC or environment-rooted executable path', () => {
+  assert.equal(isStartupGuardFullPath('C:\\Apps\\QQ.exe'), true);
+  assert.equal(isStartupGuardFullPath('\\\\server\\share\\QQ.exe'), true);
+  assert.equal(isStartupGuardFullPath('%ProgramFiles%\\Apps\\QQ.exe'), true);
+  assert.equal(isStartupGuardFullPath('QQ.exe'), false);
+  assert.equal(isStartupGuardFullPath('.\\QQ.exe'), false);
+  assert.equal(isStartupGuardFullPath('\\Apps\\QQ.exe'), false);
+  assert.equal(isStartupGuardFullPath(''), false);
+});
+
 test('planSessionStartupGuard turns hkcu-run candidates into executable targets', () => {
   const report = scanAutostart(candidateRaw(['QQ', 'WeChat']));
   const plan = planSessionStartupGuard(report);
-  assert.deepEqual(plan.targets.map((t) => ({ id: t.id, executablePath: t.executablePath, shortcutPath: t.shortcutPath, names: t.names })), [
-    { id: 'hkcu-run:QQ', executablePath: 'C:\\Apps\\QQ.exe', shortcutPath: '', names: ['qq.exe', 'qq'] },
-    { id: 'hkcu-run:WeChat', executablePath: 'C:\\Apps\\WeChat.exe', shortcutPath: '', names: ['wechat.exe', 'wechat'] },
+  assert.deepEqual(plan.targets.map((t) => ({ id: t.id, executablePath: t.executablePath, shortcutPath: t.shortcutPath, names: t.names, scriptPath: t.scriptPath })), [
+    { id: 'hkcu-run:QQ', executablePath: 'C:\\Apps\\QQ.exe', shortcutPath: '', names: ['qq.exe', 'qq'], scriptPath: '' },
+    { id: 'hkcu-run:WeChat', executablePath: 'C:\\Apps\\WeChat.exe', shortcutPath: '', names: ['wechat.exe', 'wechat'], scriptPath: '' },
   ]);
   assert.deepEqual(plan.warnings, []);
 });
 
-test('planSessionStartupGuard turns a Startup-folder .lnk into a name-based target', () => {
+test('planSessionStartupGuard keeps a Startup-folder .lnk as a shortcut target resolved at watch time', () => {
   const report = scanAutostart(emptyRaw({ userStartupFolder: [{ name: 'StartTool.lnk', path: 'C:\\Users\\me\\Startup\\StartTool.lnk' }] }));
   const plan = planSessionStartupGuard(report);
   assert.equal(plan.targets.length, 1);
   assert.equal(plan.targets[0].id, 'startup-folder:StartTool.lnk');
+  assert.equal(plan.targets[0].executablePath, '');
   assert.equal(plan.targets[0].shortcutPath, 'C:\\Users\\me\\Startup\\StartTool.lnk');
   assert.deepEqual(plan.targets[0].names, ['starttool', 'starttool.exe']);
+  assert.equal(plan.targets[0].scriptPath, '');
+});
+
+test('planSessionStartupGuard keeps interpreter startup entries with their exact script path', () => {
+  const report = scanAutostart(emptyRaw({
+    userRun: [
+      { name: 'PowerShellStartup', command: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -File C:\\Apps\\start.ps1' },
+      { name: 'CmdStartup', command: 'cmd.exe /c C:\\Apps\\start.bat' },
+      { name: 'BareQQ', command: 'QQ.exe' },
+      { name: 'GoodApp', command: '"C:\\Program Files\\Good App\\good.exe" --minimized' },
+    ],
+  }));
+  const plan = planSessionStartupGuard(report);
+  assert.deepEqual(plan.targets, [
+    {
+      id: 'hkcu-run:PowerShellStartup',
+      displayName: 'PowerShellStartup',
+      executablePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      shortcutPath: '',
+      names: ['powershell.exe', 'powershell'],
+      scriptPath: 'C:\\Apps\\start.ps1',
+    },
+    {
+      id: 'hkcu-run:CmdStartup',
+      displayName: 'CmdStartup',
+      executablePath: 'cmd.exe',
+      shortcutPath: '',
+      names: ['cmd.exe', 'cmd'],
+      scriptPath: 'C:\\Apps\\start.bat',
+    },
+    {
+      id: 'hkcu-run:GoodApp',
+      displayName: 'GoodApp',
+      executablePath: 'C:\\Program Files\\Good App\\good.exe',
+      shortcutPath: '',
+      names: ['good.exe', 'good'],
+      scriptPath: '',
+    },
+  ]);
+  assert.deepEqual(plan.warnings, [
+    '启动项没有完整可执行路径，跳过看护：BareQQ',
+  ]);
+});
+
+test('planSessionStartupGuard skips interpreter entries whose script path cannot be pinned down', () => {
+  const report = scanAutostart(emptyRaw({
+    userRun: [
+      { name: 'InlinePowerShell', command: 'powershell.exe -Command "Start-Process notepad"' },
+      { name: 'RelativeScript', command: 'powershell.exe -File start.ps1' },
+    ],
+  }));
+  const plan = planSessionStartupGuard(report);
+  assert.deepEqual(plan.targets, []);
+  assert.deepEqual(plan.warnings, [
+    '解释器启动项的脚本路径无法确定，跳过看护：InlinePowerShell',
+    '解释器启动项的脚本路径无法确定，跳过看护：RelativeScript',
+  ]);
 });
 
 test('planSessionStartupGuard warns when a candidate has no executable name', () => {
@@ -210,6 +303,7 @@ test('beginSessionStartupGuard is a no-op for an empty plan and defaults the wat
   let seen: SessionStartupGuardStartRequest | undefined;
   beginSessionStartupGuard(1, plan, { start: (request) => { seen = request; return { stop() {} }; } });
   assert.equal(seen?.windowMs, STARTUP_GUARD_WINDOW_MS);
+  assert.equal(STARTUP_GUARD_WINDOW_MS, 180_000);
   assert.equal(seen?.pollMs, STARTUP_GUARD_POLL_MS);
 });
 
@@ -219,5 +313,6 @@ test('the startup guard script is read-only and never writes startup registry da
     assert.equal(text.includes(forbidden), false, 'session-startup-guard.ps1 不该出现 ' + forbidden);
   }
   assert.equal(existsSync(new URL('../src/desktop/sessionAutostart.ts', import.meta.url)), false);
+  assert.ok(text.includes('$WindowMs = 180000'), 'session-startup-guard.ps1 默认看护窗口应为 180 秒');
   assert.equal(existsSync(new URL('../scripts/session-autostart.ps1', import.meta.url)), false);
 });

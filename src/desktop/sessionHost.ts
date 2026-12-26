@@ -10,7 +10,7 @@
  * GetTermServiceProcessId 快照，用 isTermServiceRestart 判断 TermService 是否重启过；
  * 还负责超时、空闲休眠释放与宿主崩溃清理。
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { errorText } from '../shared/faults.ts';
@@ -103,6 +103,10 @@ export interface SessionHostChild {
   writeLine(line: string): void;
   onLine(listener: (line: string) => void): () => void;
   onExit(listener: (code: number | null) => void): () => void;
+  /** 可选：宿主进程出错（spawn 失败、stdin 写入 EPIPE 等）时上报；返回退订函数。 */
+  onError?(listener: (error: Error) => void): () => void;
+  /** 可选：先关闭 stdin 让宿主有机会执行 finally（恢复证书信任、卸载钩子），超时后再强杀。 */
+  shutdown?(): void;
   kill(): void;
 }
 
@@ -139,6 +143,10 @@ export class SessionHostError extends Error {
 
 export function sessionHostCrashedMessage(exitCode: number | null): string {
   return '子会话宿主进程意外退出（exitCode=' + String(exitCode) + '），连接已断开。';
+}
+
+export function sessionHostFailedMessage(error: unknown): string {
+  return '子会话宿主进程出错：' + errorText(error) + '，连接已断开。';
 }
 
 /** 与 ok-manager 的 ChildSessionEnvironmentService.IsTermServiceRestart 同义。 */
@@ -178,30 +186,50 @@ function assertDimension(value: number, label: string): void {
   }
 }
 
-function spawnPowerShellHost(scriptPath: string, log: (line: string) => void): SessionHostChild {
-  const child = spawn(
+/** 宿主子进程的 spawn 实现；测试可注入假实现来覆盖 stdin/子进程错误路径。 */
+export type SessionHostSpawnProcess = (
+  command: string,
+  args: readonly string[],
+  options: { stdio: ['pipe', 'pipe', 'pipe']; windowsHide: boolean },
+) => ChildProcessWithoutNullStreams;
+
+export function spawnPowerShellHost(
+  scriptPath: string,
+  log: (line: string) => void,
+  spawnProcess: SessionHostSpawnProcess = spawn as unknown as SessionHostSpawnProcess,
+): SessionHostChild {
+  const child = spawnProcess(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath],
     { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
   );
   const lineListeners = new Set<(line: string) => void>();
   const exitListeners = new Set<(code: number | null) => void>();
-  const reader = createInterface({ input: child.stdout! });
+  const errorListeners = new Set<(error: Error) => void>();
+  function notifyError(error: Error): void {
+    for (const listener of [...errorListeners]) listener(error);
+  }
+  const reader = createInterface({ input: child.stdout });
   reader.on('line', (line: string) => {
     for (const listener of lineListeners) listener(line);
   });
-  child.stderr!.on('data', (chunk: Buffer | string) => {
+  child.stderr.on('data', (chunk: Buffer | string) => {
     log('[child-session-host stderr] ' + String(chunk).trim());
+  });
+  child.stdin.on('error', (err: Error) => {
+    log('[child-session-host stdin] ' + errorText(err));
+    notifyError(err);
   });
   child.on('exit', (code: number | null) => {
     for (const listener of exitListeners) listener(code);
   });
   child.on('error', (err: Error) => {
     log('[child-session-host] ' + errorText(err));
+    notifyError(err);
   });
   return {
     writeLine(line: string): void {
-      child.stdin!.write(line + '\n');
+      child.stdin.write(line + '\n');
     },
     onLine(listener: (line: string) => void): () => void {
       lineListeners.add(listener);
@@ -210,6 +238,17 @@ function spawnPowerShellHost(scriptPath: string, log: (line: string) => void): S
     onExit(listener: (code: number | null) => void): () => void {
       exitListeners.add(listener);
       return () => { exitListeners.delete(listener); };
+    },
+    onError(listener: (error: Error) => void): () => void {
+      errorListeners.add(listener);
+      return () => { errorListeners.delete(listener); };
+    },
+    shutdown(): void {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const killer = setTimeout(() => { try { child.kill(); } catch { /* already gone */ } }, 800);
+      killer.unref?.();
+      child.once('exit', () => { clearTimeout(killer); });
     },
     kill(): void {
       try { child.kill(); } catch { /* already gone */ }
@@ -222,24 +261,38 @@ interface ScriptStatePayload {
   termServiceProcessId: number | null;
 }
 
-function readScriptState(scriptPath: string): ScriptStatePayload | null {
-  try {
-    const stdout = execFileSync(
+function readScriptState(scriptPath: string): Promise<ScriptStatePayload | null> {
+  return new Promise((resolve) => {
+    execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Action', 'describe'],
       { encoding: 'utf8', timeout: 20_000, windowsHide: true },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        try {
+          const lines = String(stdout).trim().split(/\r?\n/).filter((line) => line.length > 0);
+          if (lines.length === 0) {
+            resolve(null);
+            return;
+          }
+          const parsed: unknown = JSON.parse(lines[lines.length - 1] ?? '');
+          if (!isRecord(parsed)) {
+            resolve(null);
+            return;
+          }
+          resolve({
+            text: typeof parsed.text === 'string' ? parsed.text : '',
+            termServiceProcessId: typeof parsed.termServiceProcessId === 'number' ? parsed.termServiceProcessId : null,
+          });
+        } catch {
+          resolve(null);
+        }
+      },
     );
-    const lines = String(stdout).trim().split(/\r?\n/).filter((line) => line.length > 0);
-    if (lines.length === 0) return null;
-    const parsed: unknown = JSON.parse(lines[lines.length - 1] ?? '');
-    if (!isRecord(parsed)) return null;
-    return {
-      text: typeof parsed.text === 'string' ? parsed.text : '',
-      termServiceProcessId: typeof parsed.termServiceProcessId === 'number' ? parsed.termServiceProcessId : null,
-    };
-  } catch {
-    return null;
-  }
+  });
 }
 
 interface PendingRequest {
@@ -274,6 +327,7 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
   let host: SessionHostChild | null = null;
   let unbindLine: (() => void) | null = null;
   let unbindExit: (() => void) | null = null;
+  let unbindError: (() => void) | null = null;
   let disposed = false;
   let requestCounter = 0;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -317,13 +371,20 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     }, idleTimeoutMs);
   }
 
+  function stopHostProcess(child: SessionHostChild | null): void {
+    if (child === null) return;
+    try {
+      if (typeof child.shutdown === 'function') child.shutdown();
+      else child.kill();
+    } catch { /* ignore */ }
+  }
+
   function sleepIdle(): void {
     log('[sessionHost] 空闲超时，释放宿主进程。');
     const child = host;
     host = null;
-    if (unbindLine !== null) { unbindLine(); unbindLine = null; }
-    if (unbindExit !== null) { unbindExit(); unbindExit = null; }
-    if (child !== null) { try { child.kill(); } catch { /* ignore */ } }
+    clearHostBindings();
+    stopHostProcess(child);
     snapshot.childSessionId = null;
     snapshot.previewVisible = false;
     snapshot.credentialLevel = 'none';
@@ -339,11 +400,16 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     }
   }
 
+  function clearHostBindings(): void {
+    if (unbindLine !== null) { unbindLine(); unbindLine = null; }
+    if (unbindExit !== null) { unbindExit(); unbindExit = null; }
+    if (unbindError !== null) { unbindError(); unbindError = null; }
+  }
+
   function handleExit(exitCode: number | null, child: SessionHostChild): void {
     if (disposed || host !== child) return;
     host = null;
-    if (unbindLine !== null) { unbindLine(); unbindLine = null; }
-    if (unbindExit !== null) { unbindExit(); unbindExit = null; }
+    clearHostBindings();
     clearIdleTimer();
     const message = sessionHostCrashedMessage(exitCode);
     snapshot.childSessionId = null;
@@ -353,6 +419,22 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     snapshot.lastError = message;
     rejectAllPending('SESSION_HOST_CRASHED', message);
     publishState('failed');
+  }
+
+  function handleError(error: Error, child: SessionHostChild): void {
+    if (disposed || host !== child) return;
+    host = null;
+    clearHostBindings();
+    clearIdleTimer();
+    const message = sessionHostFailedMessage(error);
+    snapshot.childSessionId = null;
+    snapshot.previewVisible = false;
+    snapshot.credentialLevel = 'none';
+    snapshot.termServiceProcessId = null;
+    snapshot.lastError = message;
+    rejectAllPending('SESSION_HOST_FAILED', message);
+    publishState('failed');
+    try { child.kill(); } catch { /* ignore */ }
   }
 
   function handleLine(raw: string): void {
@@ -428,13 +510,13 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     }
   }
 
-  function defaultDescribeRdpServiceState(): string {
-    const state = readScriptState(scriptPath);
+  async function defaultDescribeRdpServiceState(): Promise<string> {
+    const state = await readScriptState(scriptPath);
     return state === null ? SESSION_HOST_DIAGNOSIS_UNAVAILABLE : state.text;
   }
 
-  function defaultGetTermServiceProcessId(): number | null {
-    const state = readScriptState(scriptPath);
+  async function defaultGetTermServiceProcessId(): Promise<number | null> {
+    const state = await readScriptState(scriptPath);
     return state === null ? null : state.termServiceProcessId;
   }
 
@@ -490,6 +572,7 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     host = child;
     unbindLine = child.onLine(handleLine);
     unbindExit = child.onExit((code: number | null) => handleExit(code, child));
+    unbindError = child.onError === undefined ? null : child.onError((error: Error) => handleError(error, child));
     return child;
   }
 
@@ -535,12 +618,17 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
       touchIdle();
       return { childSessionId, credentialLevel, termServiceProcessId, reused: response.reused === true };
     } catch (error) {
+      if (disposed) throw error;
       const message = errorText(error);
       snapshot.lastError = message;
       snapshot.updatedAt = now();
       if (error instanceof SessionHostError && error.code === 'SESSION_HOST_TIMEOUT') {
+        const stuck = host;
+        host = null;
+        clearHostBindings();
+        stopHostProcess(stuck);
         publishState('failed');
-      } else {
+      } else if (snapshot.state !== 'failed') {
         publishState('idle');
       }
       throw error;
@@ -610,11 +698,10 @@ export function createSessionHost(deps: SessionHostDeps = {}): SessionHost {
     disposed = true;
     clearIdleTimer();
     rejectAllPending('SESSION_HOST_DISPOSED', SESSION_HOST_DISPOSED_MESSAGE);
-    if (unbindLine !== null) { unbindLine(); unbindLine = null; }
-    if (unbindExit !== null) { unbindExit(); unbindExit = null; }
+    clearHostBindings();
     const child = host;
     host = null;
-    if (child !== null) { try { child.kill(); } catch { /* ignore */ } }
+    stopHostProcess(child);
     snapshot.childSessionId = null;
     snapshot.previewVisible = false;
     snapshot.credentialLevel = 'none';

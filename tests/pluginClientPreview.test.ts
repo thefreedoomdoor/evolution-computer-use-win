@@ -24,6 +24,9 @@ const STATUS_IDLE_PAYLOAD = {
 type Json = any;
 type Responder = (url: string, init: Json) => Promise<Json>;
 type FetchCall = { url: string; init: Json };
+type FakeAudioRecord = { src: string; volume: number; paused: boolean; playCount: number; pauseCount: number };
+type FakeTimer = { fn: () => void; cleared: boolean };
+type FakeStorage = { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void };
 type Component = (props: Json) => Json;
 type HookSlot =
   | { kind: 'state'; value: Json }
@@ -258,9 +261,10 @@ function findAll(node: Json, predicate: (element: Json) => boolean, out: Json[] 
   return out;
 }
 
-function createClientHarness() {
+function createClientHarness(options: { audios?: FakeAudioRecord[]; timers?: FakeTimer[]; storage?: FakeStorage; navigator?: Json; playFailures?: number } = {}) {
   const runtime = createReactRuntime();
   const calls: FetchCall[] = [];
+  let playFailures = options.playFailures ?? 0;
   let respond: Responder = () => jsonResponse({ ok: false, message: 'unexpected fetch' });
   const loaded: Array<{ factory: (require: (name: string) => Json) => Json }> = [];
   const sandbox: Record<string, Json> = {
@@ -282,6 +286,46 @@ function createClientHarness() {
     setInterval,
     clearInterval,
   };
+  if (options.storage) sandbox.localStorage = options.storage;
+  if (options.navigator) sandbox.navigator = options.navigator;
+  if (options.timers) {
+    const timers = options.timers;
+    sandbox.setInterval = (fn: () => void) => {
+      const timer: FakeTimer = { fn, cleared: false };
+      timers.push(timer);
+      return timer;
+    };
+    sandbox.clearInterval = (timer: FakeTimer) => {
+      if (timer) timer.cleared = true;
+    };
+  }
+  if (options.audios) {
+    const audios = options.audios;
+    sandbox.Audio = class {
+      src: string;
+      volume = 1;
+      paused = true;
+      playCount = 0;
+      pauseCount = 0;
+      constructor(src: string) {
+        this.src = src;
+        audios.push(this);
+      }
+      play(): Promise<void> {
+        this.playCount += 1;
+        if (playFailures > 0) {
+          playFailures -= 1;
+          return Promise.reject(new Error('play blocked'));
+        }
+        this.paused = false;
+        return Promise.resolve();
+      }
+      pause(): void {
+        this.pauseCount += 1;
+        this.paused = true;
+      }
+    };
+  }
   runInNewContext(CLIENT_SOURCE, sandbox, { filename: CLIENT_PATH });
   assert.equal(loaded.length, 1, 'client.js 应只向 __ModuleLoader__ 注册一个模块');
   const exports = loaded[0].factory((name: string) => {
@@ -301,7 +345,43 @@ function createClientHarness() {
   };
 }
 
+// 模拟浏览器 Web Locks：同名锁的 callback 按调用顺序串行执行。
+function createFakeLocks(): { request: (name: string, callback: () => Promise<Json>) => Promise<Json>; calls: number } {
+  const chains = new Map<string, Promise<unknown>>();
+  const locks = {
+    calls: 0,
+    request(name: string, callback: () => Promise<Json>) {
+      locks.calls += 1;
+      const previous = chains.get(name) || Promise.resolve();
+      const run = previous.then(() => callback());
+      chains.set(name, run.then(() => undefined, () => undefined));
+      return run;
+    },
+  };
+  return locks;
+}
+
 type Harness = ReturnType<typeof createClientHarness>;
+
+function startSoundWatcher(harness: Harness): () => void {
+  const cleanups: Array<() => void> = [];
+  harness.exports.apply({
+    effect(fn: () => (() => void) | void) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    },
+    slots: {
+      inject() {},
+      register() { return () => {}; },
+    },
+  });
+  assert.equal(cleanups.length, 1, 'apply 应通过 ctx.effect 启动一个提示音监听');
+  return () => { for (const cleanup of cleanups) cleanup(); };
+}
+
+async function flushImmediate(rounds = 4): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
 
 function buttonByText(harness: Harness, root: Json, label: string): Json {
   const matches = findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === label);
@@ -666,4 +746,409 @@ test('确认框弹出后才查清有运行中的子会话：自动收起确认�
   assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
   assert.equal(previewCalls(harness.calls).length, 1);
   assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('提示音监听：首次拉取只建立基线，不重放已有 cue，之后只播新 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = { id: 7 };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true, volume: 0.5 }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(timers.length, 1);
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/foreground-sound']);
+  assert.equal(audios.length, 0, '首次拉取只取基线，不能重放当前宿主进程里的旧 cue');
+
+  // 首次基线记下 cue.id；同一 cue 再被返回（或页面保留旧 lastId）不能重播。
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=7');
+  assert.equal(audios.length, 0);
+
+  cue = { id: 8 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=7');
+  assert.equal(audios.length, 1);
+  assert.ok(audios[0].src.startsWith(API + '/foreground-sound/audio?t='), audios[0].src);
+  assert.equal(audios[0].volume, 0.5);
+  assert.equal(audios[0].playCount, 1);
+
+  // 同一个新 cue 被再次返回时不重复播放。
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[3].url, API + '/foreground-sound?since=8');
+  assert.equal(audios.length, 1);
+
+  stop();
+  assert.equal(timers[0].cleared, true);
+  assert.equal(audios[0].paused, true);
+  const callsBefore = harness.calls.length;
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls.length, callsBefore, '停止后定时器回调不应再拉取');
+});
+
+test('提示音监听：首次没有 cue 时基线为 0，之后出现的新 cue 正常播放', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = null;
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(audios.length, 0);
+
+  cue = { id: 1 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=0');
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].volume, 0.8);
+  assert.equal(audios[0].playCount, 1);
+  stop();
+});
+
+test('提示音监听：多标签页共享 localStorage 时同一个 cue 只播放一次，同 id 的新 cue 不被旧 ack 吞掉', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const timersC: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  let cue: Json = { id: 1, at: '2026-12-20T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  const tabA = createClientHarness({ audios, timers: timersA, storage });
+  const tabB = createClientHarness({ audios, timers: timersB, storage });
+  const tabC = createClientHarness({ audios, timers: timersC, storage });
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  tabC.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  const stopC = startSoundWatcher(tabC);
+  await flushImmediate();
+  assert.equal(audios.length, 0, '基线不播旧 cue');
+
+  cue = { id: 2, at: '2026-12-20T00:00:02.000Z' };
+  timersA[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 1, '第一个看到 cue 的标签页播放');
+
+  timersB[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 1, '另一个标签页看到同一个 cue 不应重复播放');
+  assert.equal(audios[0].playCount, 1);
+
+  // 服务端序号文件丢失、id 从 1 重新开始时，新 cue 的 at 不同，不能被上一个同 id cue 的 ack 吞掉。
+  cue = { id: 2, at: '2026-12-20T00:00:03.000Z' };
+  timersC[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 2, '同 id 但 at 不同的新 cue 应正常播放');
+  stopA();
+  stopB();
+  stopC();
+});
+
+test('提示音监听：play 失败不消耗 ack，下一次轮询重试并最终播放，成功后写入 done', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const harness = createClientHarness({ audios, timers, storage, playFailures: 1 });
+  let cue: Json = null;
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate(8);
+  cue = { id: 5, at: '2026-12-21T00:00:05.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].playCount, 1);
+  const afterFailure = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.notEqual(afterFailure.state, 'done', '播放失败不能写 done ack');
+  assert.notEqual(afterFailure.cue, '5|2026-12-21T00:00:05.000Z');
+
+  // 服务端因为 since 没推进，仍会返回同一个 cue；下一次轮询重试。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=0', '失败后不推进 since');
+  assert.equal(audios.length, 2);
+  assert.equal(audios[1].playCount, 1);
+  const afterSuccess = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(afterSuccess.state, 'done');
+  assert.equal(afterSuccess.cue, '5|2026-12-21T00:00:05.000Z');
+
+  // 成功后同一个 cue 再次返回不重播，since 推进到 5。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[3].url, API + '/foreground-sound?since=5');
+  assert.equal(audios.length, 2);
+  stop();
+});
+
+test('提示音监听：已打开页面 lastId 较大时仍接受服务端回退序号的新 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = { id: 10, at: '2026-12-21T00:00:01.000Z' };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate(8);
+  assert.equal(audios.length, 0, '首次只建立 lastId=10 的基线');
+
+  // 服务端序号文件丢失后重新发号：新 cue 的 id=2 小于页面保留的 lastId=10。
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=10');
+  assert.equal(audios.length, 1, 'id 小于 lastId 的回退 cue 也必须播放');
+  assert.equal(audios[0].playCount, 1);
+
+  // 同一个回退 cue 再次返回不重播；基线对齐到 2。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=2');
+  assert.equal(audios.length, 1);
+
+  cue = { id: 3, at: '2026-12-21T00:00:03.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(audios.length, 2);
+  stop();
+});
+
+test('提示音监听：多标签页用 navigator.locks 串行化 ack，同时看到同一个 cue 只播放一次', async () => {
+  const audiosA: FakeAudioRecord[] = [];
+  const audiosB: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const locks = createFakeLocks();
+  const navigator = { locks };
+  const tabA = createClientHarness({ audios: audiosA, timers: timersA, storage, navigator });
+  const tabB = createClientHarness({ audios: audiosB, timers: timersB, storage, navigator });
+  let cue: Json = { id: 1, at: '2026-12-21T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  await flushImmediate(8);
+
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timersA[0].fn();
+  timersB[0].fn();
+  await flushImmediate(12);
+  assert.equal(audiosA.length + audiosB.length, 1, 'Web Locks 下两个标签同时只播一次');
+  assert.ok(locks.calls >= 2, '应通过 navigator.locks 串行化 get+set');
+  const ack = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(ack.state, 'done');
+  assert.equal(ack.cue, '2|2026-12-21T00:00:02.000Z');
+  stopA();
+  stopB();
+});
+
+test('提示音监听：一个标签页 play 失败释放占位，另一个标签页下一次轮询能补播', async () => {
+  const audiosA: FakeAudioRecord[] = [];
+  const audiosB: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const locks = createFakeLocks();
+  const navigator = { locks };
+  const tabA = createClientHarness({ audios: audiosA, timers: timersA, storage, navigator, playFailures: 1 });
+  const tabB = createClientHarness({ audios: audiosB, timers: timersB, storage, navigator });
+  let cue: Json = { id: 1, at: '2026-12-21T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  await flushImmediate(8);
+
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timersA[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosA.length, 1);
+  assert.equal(audiosA[0].playCount, 1);
+
+  timersB[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosB.length, 1, 'A 播放失败后 B 应能补播同一个 cue');
+  assert.equal(audiosB[0].playCount, 1);
+  const ack = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(ack.state, 'done');
+
+  // A 下一次轮询看到 done，只对齐基线，不再播放。
+  timersA[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosA.length, 1);
+  timersA[0].fn();
+  await flushImmediate(8);
+  assert.equal(tabA.calls[tabA.calls.length - 1].url, API + '/foreground-sound?since=2');
+  assert.equal(audiosA.length, 1);
+  stopA();
+  stopB();
+});
+
+test('提示音监听：静音时只推进基线不播放，重新开启后只播更新的 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let enabled = true;
+  let volume = 0.25;
+  let cue: Json = { id: 3 };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled, volume }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(audios.length, 0);
+
+  enabled = false;
+  cue = { id: 4 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=3');
+  assert.equal(audios.length, 0, 'enabled=false 时不能播放');
+
+  enabled = true;
+  cue = { id: 5 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=4');
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].volume, 0.25);
+  stop();
+});
+
+test('电脑操作模式：/read 的 runtimeMode 与保存值不同时提示「已保存，下次启动生效」', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'foreground' } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  const statuses = textsByRole(harness, root, 'status');
+  assert.ok(statuses.includes('已保存，下次启动生效'), 'status=' + JSON.stringify(statuses));
+  const hints = findAll(harness.view(root), (el) => el.type === 'div' && textOf(el).startsWith('关闭＝'));
+  assert.equal(hints.length, 1);
+  const hintText = textOf(hints[0]);
+  assert.ok(hintText.includes('没有可用的运行中服务器或切换超时时会先保存，下次启动生效'), hintText);
+  assert.ok(!hintText.includes('无需重启'), hintText);
+});
+
+test('电脑操作模式：/set 返回 transport=saved-only 时提示已保存与超时原因，同模式可再次点击重试', async () => {
+  const harness = createClientHarness();
+  const setBodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'background' } });
+    if (url === API + '/set') {
+      setBodies.push(JSON.parse(init.body));
+      return jsonResponse({ ok: true, value: { desktopMode: 'session', transport: 'saved-only', message: '切换桌面模式超时，请求已中止，真实结果未知；请稍后在设置页查看实际模式。' } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  assert.ok(!textsByRole(harness, root, 'status').some((text) => text.includes('已保存')), 'runtimeMode 一致时不应提示待生效');
+
+  clickButton(harness, root, '子会话');
+  await root.settle();
+  assert.deepEqual(setBodies, [{ desktopMode: 'session' }]);
+  const statuses = textsByRole(harness, root, 'status');
+  assert.ok(statuses.includes('已保存，下次启动生效：切换桌面模式超时，请求已中止，真实结果未知；请稍后在设置页查看实际模式。'), 'status=' + JSON.stringify(statuses));
+  assert.equal(buttonByText(harness, root, '子会话').props['aria-checked'], 'true');
+
+  // 保存的选择还没生效：再点同一个模式应重新尝试切换，而不是被当成无变化忽略。
+  clickButton(harness, root, '子会话');
+  await root.settle();
+  assert.equal(setBodies.length, 2);
+  assert.deepEqual(setBodies[1], { desktopMode: 'session' });
+});
+
+test('电脑操作模式：transport=control 切换成功后清除待生效提示并选中新模式', async () => {
+  const harness = createClientHarness();
+  const setCalls: FetchCall[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'background' } });
+    if (url === API + '/set') {
+      setCalls.push({ url, init });
+      return jsonResponse({ ok: true, value: { desktopMode: 'foreground', transport: 'control' } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  clickButton(harness, root, '前台');
+  await root.settle();
+  assert.equal(setCalls.length, 1);
+  assert.deepEqual(JSON.parse(setCalls[0].init.body), { desktopMode: 'foreground' });
+  assert.equal(buttonByText(harness, root, '前台').props['aria-checked'], 'true');
+  assert.ok(!textsByRole(harness, root, 'status').some((text) => text.includes('已保存')), '立即生效后不应再显示待生效提示');
+});
+
+test('设置页选中态文字取页面底色，浅色主题下不会黑底黑字', () => {
+  const match = /const onBrandText = '([^']+)';/.exec(CLIENT_SOURCE);
+  assert.ok(match, 'client.js 应有 onBrandText 常量');
+  assert.equal(match[1], 'var(--dsw-alias-bg-base, #ffffff)');
+  assert.ok(!CLIENT_SOURCE.includes('var(--dsw-alias-brand-foreground'), '选中态文字不能再用浅色主题下同为深色的 brand-foreground');
+  const uses = CLIENT_SOURCE.split('\n').filter((line) => line.includes('onBrandText') && !line.includes('const onBrandText'));
+  assert.equal(uses.length, 6, '应有 6 处选中态/主按钮使用 onBrandText');
+  for (const line of uses) assert.ok(/color\s*:/.test(line), 'onBrandText 只能用于文字颜色：' + line.trim());
 });

@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tryClaimOverlayLock, refreshOverlayLock, releaseOverlayLock } from '../src/desktop/overlay.ts';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import type { ChildProcess } from 'node:child_process';
+import { tryClaimOverlayLock, refreshOverlayLock, releaseOverlayLock, startThoughtOverlay } from '../src/desktop/overlay.ts';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'evocu-lock-'));
 
@@ -130,4 +133,170 @@ test('release on a missing lock is quiet', () => {
     releaseOverlayLock(file, 7777);
     assert.equal(tryClaimOverlayLock(file, 7777), 'claimed');
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+const delay = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+const waitFor = async (check: () => boolean, timeoutMs = 3000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error('waitFor timed out');
+    await delay(10);
+  }
+};
+
+type FakeMessage = { id?: number; command?: string; enabled?: boolean; [key: string]: unknown };
+
+/** 假助手：不收 input 流之外的任何环境，收到命令就回带 id 的应答；不启动真实 PowerShell。 */
+const makeFakeHelper = () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const events = new EventEmitter();
+  const messages: FakeMessage[] = [];
+  let killed = false;
+  let buffer = '';
+  const proc = Object.assign(events, {
+    stdin, stdout, stderr,
+    kill: () => { killed = true; events.emit('exit', 0, null); return true; },
+  }) as unknown as ChildProcess;
+  stdin.on('data', (chunk: Buffer | string) => {
+    buffer += chunk.toString();
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let message: FakeMessage;
+      try { message = JSON.parse(line) as FakeMessage; } catch { continue; }
+      messages.push(message);
+      if (message.id !== undefined) stdout.write(JSON.stringify({ id: message.id }) + '\n');
+    }
+  });
+  return { proc, stdin, stdout, stderr, messages, isKilled: () => killed };
+};
+
+test('overlay spawns one helper on the first tick, forwards progress, and stop closes it', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const fake = makeFakeHelper();
+  let spawns = 0;
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile: join(d, 'activity.json'),
+      lockFile: lock,
+      spawn: () => { spawns++; return fake.proc; },
+    });
+    await waitFor(() => spawns === 1);
+    assert.equal(overlay.child, fake.proc);
+    assert.equal(overlay.owning, true);
+    assert.equal(readFileSync(lock, 'utf8'), String(process.pid));
+    await waitFor(() => fake.messages.some((m) => m.command === 'progress'));
+    const progress = fake.messages.find((m) => m.command === 'progress');
+    assert.equal(progress?.enabled, false);
+    assert.equal(progress?.command, 'progress');
+    overlay.stop();
+    await waitFor(() => fake.isKilled());
+    assert.equal(overlay.child, undefined);
+    assert.equal(overlay.owning, false);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('stop before the 500ms initial tick clears the timer: no spawn and no zombie lock', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const fake = makeFakeHelper();
+  let spawns = 0;
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile: join(d, 'activity.json'),
+      lockFile: lock,
+      spawn: () => { spawns++; return fake.proc; },
+    });
+    assert.equal(spawns, 0);
+    assert.equal(overlay.owning, false);
+    overlay.stop();
+    await delay(750);
+    assert.equal(spawns, 0, 'stop 之后初始 500ms tick 不应再认领并启动助手');
+    assert.equal(overlay.owning, false);
+    assert.equal(overlay.child, undefined);
+    assert.equal(existsSync(lock), false, 'stop 之后不应重新出现锁文件');
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('stop after the first tick is idempotent and no later tick re-spawns the helper', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const fake = makeFakeHelper();
+  let spawns = 0;
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile: join(d, 'activity.json'),
+      lockFile: lock,
+      spawn: () => { spawns++; return fake.proc; },
+    });
+    await waitFor(() => spawns === 1);
+    overlay.stop();
+    overlay.stop();
+    await waitFor(() => fake.isKilled());
+    assert.equal(existsSync(lock), false);
+    await delay(1200);
+    assert.equal(spawns, 1, '停止后后续 tick 不应再启动助手');
+    assert.equal(overlay.owning, false);
+    assert.equal(overlay.child, undefined);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('stdin write errors are listened for, settle pending commands, and stop still releases the lock', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const logs: string[] = [];
+  const attempts: string[] = [];
+  const stdin = new Writable({
+    write(chunk, _encoding, callback) {
+      attempts.push(chunk.toString());
+      callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    },
+  });
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const events = new EventEmitter();
+  let killed = false;
+  const proc = Object.assign(events, {
+    stdin, stdout, stderr,
+    kill: () => { killed = true; events.emit('exit', 0, null); return true; },
+  }) as unknown as ChildProcess;
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile: join(d, 'activity.json'),
+      lockFile: lock,
+      log: (text) => logs.push(text),
+      spawn: () => proc,
+    });
+    await waitFor(() => attempts.length > 0);
+    await delay(50);
+    assert.ok(attempts.join('').includes('"command":"progress"'), '首次 tick 应尝试发送 progress');
+    assert.ok(logs.some((line) => line.includes('stdin 写入失败')), 'stdin 错误应被监听并记录，实际 ' + JSON.stringify(logs));
+    overlay.stop();
+    await waitFor(() => killed);
+    assert.equal(overlay.owning, false);
+    assert.equal(overlay.child, undefined);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
 });

@@ -76,6 +76,7 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
     started.on('exit', (code, signal) => lost(made, stderr.trim().split('\n').at(-1)?.trim() || `退出码 ${code ?? signal}`));
     return made;
   }
+  let cancelElevated: (() => void) | undefined;
   /** Opens a pipe only this run knows, starts the helper through UAC, and takes the first connection that says the key. */
   function startElevated(): Promise<Link> {
     answered = false;
@@ -83,6 +84,7 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
     const elevateMs = deps.elevateMs ?? ELEVATE_MS;
     return new Promise<Link>((resolve, reject) => {
       let settled = false;
+      let launcherChild: ReturnType<typeof spawn> | undefined;
       const server: Server = createServer((socket: Socket) => {
         if (settled) { socket.destroy(); return; }
         let proven = false;
@@ -92,21 +94,30 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
           try { hello = (JSON.parse(line) as { hello?: unknown }).hello; } catch { /* not the helper */ }
           // Anything else that found the pipe is not the helper this run started.
           if (hello !== key || settled) { socket.destroy(); return; }
-          proven = true; settled = true; clearTimeout(timer); server.close();
+          proven = true; settled = true; clearTimeout(timer); cancelElevated = undefined; server.close();
           const made: Link = { write: text => socket.write(text), end: () => socket.destroy() };
           socket.on('close', () => lost(made, '和插件的连接断了'));
           socket.on('error', () => { /* close follows */ });
           resolve(made);
         });
       });
-      const fail = (why: string) => { if (settled) return; settled = true; clearTimeout(timer); server.close(); reject(new Error(why)); };
+      const fail = (why: string) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); cancelElevated = undefined;
+        try { server.close(); } catch { /* ignore */ }
+        try { launcherChild?.kill(); } catch { /* ignore */ }
+        reject(new Error(why));
+      };
+      cancelElevated = () => fail(stopped);
       const timer = setTimeout(() => fail(`${Math.round(elevateMs / 1000)} 秒内没有确认管理员权限`), elevateMs);
       server.on('error', error => fail(errorText(error)));
       server.listen(`\\\\.\\pipe\\${pipe}`, () => {
+        if (settled) return;
         // The launcher only asks Windows to start the helper as administrator; the helper itself dials the pipe.
         const quoted = (text: string) => `'${text.replace(/'/g, "''")}'`;
         const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', `"${HELPER_SCRIPT}"`, '-Pipe', pipe, '-Key', key];
         const launcher = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList ${args.map(quoted).join(',')}`], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        launcherChild = launcher;
         let said = '';
         launcher.stderr!.on('data', (chunk: Buffer) => { said += chunk.toString('utf8'); });
         launcher.on('error', error => fail(errorText(error)));
@@ -130,11 +141,16 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
     if (halted) return Promise.reject(new Error(halted));
     if (link) return Promise.resolve(link);
     if (!deps.elevated) return Promise.resolve(link = startChild());
-    return starting ??= startElevated().then(made => { link = made; deps.faults.clear(FAULT); return made; }, (error: unknown) => {
+    const mine = startElevated();
+    return starting ??= mine.then(made => {
+      if (starting !== mine) { made.end(); throw new Error(stopped); }
+      link = made; deps.faults.clear(FAULT); return made;
+    }, (error: unknown) => {
+      if (starting !== mine) throw error;
       halted = `前台模式没有打开：${errorText(error)}`;
       deps.faults.set(FAULT, halted);
       throw new Error(halted);
-    }).finally(() => { starting = undefined; });
+    }).finally(() => { if (starting === mine) starting = undefined; });
   }
 
   return {
@@ -150,7 +166,8 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
     /** Ends the helper and forgets a halted start, so turning the switch on again tries afresh. */
     stop(): void {
       const ending = link;
-      link = undefined; halted = undefined; failedStarts = 0;
+      link = undefined; halted = undefined; failedStarts = 0; starting = undefined;
+      cancelElevated?.();
       failAll(stopped);
       ending?.end();
       deps.faults.clear(FAULT);

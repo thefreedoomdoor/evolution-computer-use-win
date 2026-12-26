@@ -57,6 +57,7 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { win32 as pathWin32 } from 'node:path';
 
 export type SessionPreviewErrorCode =
   | 'INVALID_ID'
@@ -684,6 +685,10 @@ export function sessionPreviewFrameIntervalMs(fps: FrameBufferFps): number {
 export interface FrameRateLimiter {
   readonly fps: SessionPreviewFps;
   readonly intervalMs: number;
+  /** 校验并判断此刻能否发帧；不消耗配额。 */
+  peek(nowMs: number): boolean;
+  /** 在 peek 为 true 后消耗本次配额并推进下一次允许时间。 */
+  consume(nowMs: number): void;
   allow(nowMs: number): boolean;
   reset(): void;
 }
@@ -691,23 +696,36 @@ export interface FrameRateLimiter {
 /** 应用层限帧：第一次允许后，下一次允许的时间 = 当次 now + 1000 / fps。0 表示无预览，永远 false。 */
 export function createFrameRateLimiter(fps: SessionPreviewFps): FrameRateLimiter {
   validateSessionPreviewFps(fps);
+  const intervalMs = fps === 0 ? Number.POSITIVE_INFINITY : 1000 / fps;
   let nextAllowedAt = Number.NEGATIVE_INFINITY;
-  return {
+  function assertFiniteNow(nowMs: number): void {
+    if (!Number.isFinite(nowMs)) {
+      throw new SessionPreviewError('INVALID_ARGUMENT', '限帧时间必须是有限数字。');
+    }
+  }
+  const limiter: FrameRateLimiter = {
     fps,
-    intervalMs: fps === 0 ? Number.POSITIVE_INFINITY : 1000 / fps,
-    allow(nowMs: number): boolean {
+    intervalMs,
+    peek(nowMs: number): boolean {
       if (fps === 0) return false;
-      if (!Number.isFinite(nowMs)) {
-        throw new SessionPreviewError('INVALID_ARGUMENT', '限帧时间必须是有限数字。');
-      }
-      if (nowMs < nextAllowedAt) return false;
-      nextAllowedAt = nowMs + 1000 / fps;
+      assertFiniteNow(nowMs);
+      return nowMs >= nextAllowedAt;
+    },
+    consume(nowMs: number): void {
+      if (fps === 0) return;
+      assertFiniteNow(nowMs);
+      nextAllowedAt = nowMs + intervalMs;
+    },
+    allow(nowMs: number): boolean {
+      if (!limiter.peek(nowMs)) return false;
+      limiter.consume(nowMs);
       return true;
     },
     reset(): void {
       nextAllowedAt = Number.NEGATIVE_INFINITY;
     },
   };
+  return limiter;
 }
 
 export interface SessionPreviewControllerOptions {
@@ -750,7 +768,8 @@ export interface SessionPreviewMapping {
 export interface SessionPreviewBackend {
   map(request: SessionPreviewMapRequest): SessionPreviewMapping;
   unmap(mapping: SessionPreviewMapping): void;
-  writePng?(mapping: SessionPreviewMapping, png: Uint8Array, timestampUs?: number): void;
+  /** 返回 true 表示帧已写入桥或已排队（只保留最新帧）；false 表示当前无法发布。 */
+  writePng?(mapping: SessionPreviewMapping, png: Uint8Array, timestampUs?: number): boolean;
   updateFps?(mapping: SessionPreviewMapping, fps: FrameBufferFps): void;
 }
 
@@ -917,8 +936,17 @@ export function createSessionPreviewController(
       return limiter.allow(nowMs);
     },
     publishPng(png: Uint8Array, nowMs = Date.now()): boolean {
-      if (mapping === null || !limiter.allow(nowMs)) return false;
-      options.backend.writePng?.(mapping, png, Math.max(0, Math.round(nowMs * 1000)));
+      if (mapping === null) return false;
+      // 先校验帧与时间戳，再决定是否消耗限帧配额；失败的发布不能吃掉配额。
+      assertPngBytes(png);
+      if (!limiter.peek(nowMs)) return false;
+      const timestampUs = Math.max(0, Math.round(nowMs * 1000));
+      assertPngTimestamp(timestampUs);
+      const writePng = options.backend.writePng;
+      if (writePng === undefined) return false;
+      const written = writePng.call(options.backend, mapping, png, timestampUs);
+      if (written !== true) return false;
+      limiter.consume(nowMs);
       return true;
     },
     whenReady(): Promise<void> {
@@ -980,6 +1008,19 @@ export interface FrameBufferBridgeBackendOptions {
 
 let cachedUserSidPromise: Promise<string> | null = null;
 
+/** 返回系统自带 whoami.exe 的绝对路径，不依赖 PATH（避免 Git Bash 的 GNU whoami 不认 /user 参数）。 */
+export function resolveSystemWhoamiPath(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  let root = '';
+  for (const candidate of [env.SystemRoot, env.windir]) {
+    const trimmed = (candidate ?? '').trim();
+    if (trimmed !== '') {
+      root = trimmed;
+      break;
+    }
+  }
+  return pathWin32.join(root === '' ? 'C:\\Windows' : root, 'System32', 'whoami.exe');
+}
+
 /** 解析当前 Windows 登录用户的 SID（进程内缓存一次）。非 Windows 或查询失败时抛错，绝不伪造 SID。 */
 export function resolveCurrentUserSid(
   execWhoami?: () => Promise<string>,
@@ -990,7 +1031,7 @@ export function resolveCurrentUserSid(
       reject(new SessionPreviewError('INVALID_SID', '非 Windows 环境无法解析当前用户 SID。'));
       return;
     }
-    execFile('whoami', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }, (error, stdout, stderr) => {
+    execFile(resolveSystemWhoamiPath(), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }, (error, stdout, stderr) => {
       if (error) {
         reject(new SessionPreviewError('INVALID_SID', '无法解析当前用户 SID：' + (stderr?.trim() || error.message)));
         return;
@@ -1055,6 +1096,8 @@ export function createFrameBufferBridgeBackend(
     killTimer: ReturnType<typeof setTimeout> | null;
     closedListeners: Set<() => void>;
     closedNotified: boolean;
+    backpressured: boolean;
+    drainAttached: boolean;
   }
   const active = new Map<SessionPreviewMapping, BridgeEntry>();
   const spawnBridge = options.spawnProcess ?? ((args: string[]) => spawn('powershell.exe', args, {
@@ -1063,9 +1106,46 @@ export function createFrameBufferBridgeBackend(
   }));
   const killDelayMs = options.killDelayMs ?? 1500;
 
-  function writeLine(entry: BridgeEntry, line: string): void {
-    if (entry.closed || !entry.ready || !entry.child.stdin || entry.child.stdin.destroyed) return;
-    try { entry.child.stdin.write(line + '\n'); } catch { /* bridge exited */ }
+  type WriteLineOutcome = 'written' | 'busy' | 'closed';
+
+  function flushPending(entry: BridgeEntry): void {
+    if (entry.closed || !entry.ready || entry.backpressured) return;
+    if (entry.pendingFps !== null) {
+      const fps = entry.pendingFps;
+      const outcome = writeLine(entry, JSON.stringify({ fps }));
+      if (outcome !== 'written') return;
+      if (entry.pendingFps === fps) entry.pendingFps = null;
+    }
+    while (entry.latestPng !== null && !entry.backpressured) {
+      const frame = entry.latestPng;
+      if (writeLine(entry, serializePngCommand(frame.data, frame.timestampUs)) !== 'written') return;
+      if (entry.latestPng === frame) entry.latestPng = null;
+    }
+  }
+
+  /** 写一行给桥进程：遵守背压（返回 false 时等 drain 再 flushPending），桥关闭或流不可写时返回 'closed'。 */
+  function writeLine(entry: BridgeEntry, line: string): WriteLineOutcome {
+    if (entry.closed || !entry.ready) return 'closed';
+    const stdin = entry.child.stdin;
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return 'closed';
+    if (entry.backpressured) return 'busy';
+    try {
+      const ok = stdin.write(line + '\n');
+      if (!ok) {
+        entry.backpressured = true;
+        if (!entry.drainAttached) {
+          entry.drainAttached = true;
+          stdin.once('drain', () => {
+            entry.drainAttached = false;
+            entry.backpressured = false;
+            flushPending(entry);
+          });
+        }
+      }
+      return 'written';
+    } catch {
+      return 'closed';
+    }
   }
 
   function notifyClosed(entry: BridgeEntry): void {
@@ -1078,19 +1158,6 @@ export function createFrameBufferBridgeBackend(
     }
   }
 
-  function flushPending(entry: BridgeEntry): void {
-    if (entry.closed || !entry.ready) return;
-    if (entry.pendingFps !== null) {
-      const fps = entry.pendingFps;
-      entry.pendingFps = null;
-      writeLine(entry, JSON.stringify({ fps }));
-    }
-    if (entry.latestPng !== null) {
-      const frame = entry.latestPng;
-      entry.latestPng = null;
-      writeLine(entry, serializePngCommand(frame.data, frame.timestampUs));
-    }
-  }
 
   return {
     map(request: SessionPreviewMapRequest): SessionPreviewMapping {
@@ -1123,6 +1190,8 @@ export function createFrameBufferBridgeBackend(
         killTimer: null,
         closedListeners: new Set<() => void>(),
         closedNotified: false,
+        backpressured: false,
+        drainAttached: false,
       };
       const mapping: SessionPreviewMapping = {
         buffer: new ArrayBuffer(0),
@@ -1175,6 +1244,8 @@ export function createFrameBufferBridgeBackend(
         entry.closed = true;
         entry.latestPng = null;
         entry.pendingFps = null;
+        entry.backpressured = false;
+        entry.drainAttached = false;
         if (!settledReady) {
           if (error !== undefined) {
             rejectReady(error);
@@ -1196,25 +1267,32 @@ export function createFrameBufferBridgeBackend(
       });
       return mapping;
     },
-    writePng(mapping: SessionPreviewMapping, png: Uint8Array, timestampUs = 0): void {
+    writePng(mapping: SessionPreviewMapping, png: Uint8Array, timestampUs = 0): boolean {
       const entry = active.get(mapping);
-      if (!entry || entry.closed) return;
+      if (!entry || entry.closed) return false;
       assertPngBytes(png);
       assertPngTimestamp(timestampUs);
-      if (!entry.ready) {
+      // 未就绪或桥写缓冲已满时只保留最新帧，旧帧直接丢弃（帧合并）。
+      if (!entry.ready || entry.backpressured) {
         entry.latestPng = { data: png, timestampUs };
-        return;
+        return true;
       }
-      writeLine(entry, serializePngCommand(png, timestampUs));
+      const outcome = writeLine(entry, serializePngCommand(png, timestampUs));
+      if (outcome === 'written') return true;
+      if (outcome === 'busy') {
+        entry.latestPng = { data: png, timestampUs };
+        return true;
+      }
+      return false;
     },
     updateFps(mapping: SessionPreviewMapping, fps: FrameBufferFps): void {
       const entry = active.get(mapping);
       if (!entry || entry.closed) return;
-      if (!entry.ready) {
+      if (!entry.ready || entry.backpressured) {
         entry.pendingFps = fps;
         return;
       }
-      writeLine(entry, JSON.stringify({ fps }));
+      if (writeLine(entry, JSON.stringify({ fps })) !== 'written') entry.pendingFps = fps;
     },
     unmap(mapping: SessionPreviewMapping): void {
       const entry = active.get(mapping);
@@ -1225,6 +1303,8 @@ export function createFrameBufferBridgeBackend(
       entry.closed = true;
       entry.latestPng = null;
       entry.pendingFps = null;
+      entry.backpressured = false;
+      entry.drainAttached = false;
       entry.closedListeners.clear();
       try {
         if (entry.child.stdin && !entry.child.stdin.destroyed) {

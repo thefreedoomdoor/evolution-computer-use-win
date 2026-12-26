@@ -57,7 +57,7 @@ const lastText = (text, limit) => {
 };
 const tail = (text, limit) => (text.length > limit ? '…' + lastText(text, limit - 1) : text);
 
-const shortName = (name) => String(name === undefined ? '' : name).replace(/^(?:mcp__)?(?:evo-cu-local|evolution-computer-use)__/, '');
+const shortName = (name) => String(name === undefined ? '' : name).replace(/^(?:mcp__)?(?:evo-cu-local|evolution-computer-use-win|evolution-computer-use)__/, '');
 
 /** 工具调用的人话标签：只由工具名和参数形状决定，绝不带上输入的文字、网址、坐标。 */
 export function actionLabel(name, args, locale) {

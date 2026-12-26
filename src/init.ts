@@ -106,6 +106,11 @@ function markdown(report: InitReport): string {
       const status = item.status === 'passed' ? '通过' : item.status === 'failed' ? '失败' : '跳过';
       lines.push(`| ${item.name} | ${status} | ${item.detail.replace(/\|/g, '\\|')} | ${(item.ms / 1000).toFixed(1)}s |`);
     }
+    const warnings = (report.selftest as unknown as { warnings?: Array<{ id?: string; text?: string } | string> }).warnings ?? [];
+    if (warnings.length) {
+      lines.push('', '### 警告（不判失败）');
+      for (const warning of warnings) lines.push(`- ${typeof warning === 'string' ? warning : (warning.text ?? warning.id ?? '')}`);
+    }
     const detailed = report.selftest.items.filter(item => item.subchecks?.length);
     if (detailed.length) {
       lines.push('', '### 桌面动作矩阵（HOLO DIAGNOSTIC）');
@@ -188,6 +193,7 @@ export async function runInit(options: InitOptions): Promise<InitReport> {
     } finally {
       if (temp) {
         try { temp.stop(); } catch { /* 尽力而为 */ }
+        try { temp.cleanup(); } catch { /* 尽力而为 */ }
         try { killBrowser(profileDir); } catch { /* 尽力而为 */ }
         try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* 尽力而为 */ }
       }

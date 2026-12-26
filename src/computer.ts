@@ -13,6 +13,7 @@ import type { ToolResult, ToolSpec } from './tool.ts';
 import { createDesktop, windowsNamed, type Desktop } from './desktop/desktop.ts';
 import { createDesktopDriver, HELPER_SCRIPT, type DesktopDriver } from './desktop/driver.ts';
 import { createScreen, type Screen } from './desktop/screen.ts';
+import { createExplicitConfirmAuthorizer, createL3Authorizer, type L3Authorizer, type L3Environment, type L3Target } from './desktop/l3.ts';
 import type { DesktopMode } from './desktop/mode.ts';
 import { createInbox } from './inbox/inbox.ts';
 import { createAudit, type AuditSink } from './audit.ts';
@@ -58,8 +59,11 @@ function createReadableSessionPipe(): SessionLaunchPipe {
   let rejectHello: ((error: Error) => void) | null = null;
   let pending: Promise<SessionLaunchLink> | null = null;
   const handlers: ((line: string) => void)[] = [];
+  const sockets = new Set<Socket>();
   const server = createServer((socket: Socket) => {
     if (settled) { socket.destroy(); return; }
+    sockets.add(socket);
+    socket.on('close', () => { sockets.delete(socket); });
     let proven = false;
     const lines = createInterface({ input: socket });
     lines.on('line', (line: string) => {
@@ -83,26 +87,52 @@ function createReadableSessionPipe(): SessionLaunchPipe {
     });
     socket.on('error', () => { /* close follows */ });
   });
-  server.on('error', (error: Error) => { if (!settled) { settled = true; rejectHello?.(error); } });
+  server.on('error', (error: Error) => { if (!settled) { settled = true; if (timer !== null) clearTimeout(timer); rejectHello?.(error); } });
   return {
     pipeName, helloKey, path,
     waitForHello(timeoutMs = 30000) {
       if (pending) return pending;
       pending = new Promise<SessionLaunchLink>((resolve, reject) => {
         resolveHello = resolve; rejectHello = reject;
-        timer = setTimeout(() => { if (!settled) { settled = true; reject(new Error('子会话 helper 没有在规定时间内连上命名管道：已关闭管道并清理临时文件。')); try { server.close(); } catch { /* ignore */ } } }, timeoutMs);
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            for (const s of sockets) { try { s.destroy(); } catch { /* ignore */ } }
+            sockets.clear();
+            reject(new Error('子会话 helper 没有在规定时间内连上命名管道：已关闭管道并清理临时文件。'));
+            try { server.close(); } catch { /* ignore */ }
+          }
+        }, timeoutMs);
+        timer.unref?.();
         server.listen(path);
       });
       return pending;
     },
-    close() { if (timer !== null) clearTimeout(timer); try { server.close(); } catch { /* ignore */ } },
+    close() {
+      if (timer !== null) clearTimeout(timer);
+      for (const s of sockets) { try { s.destroy(); } catch { /* ignore */ } }
+      sockets.clear();
+      try { server.close(); } catch { /* ignore */ }
+    },
   };
 }
 
 /** win32.ps1 -Pipe 说一行一个 JSON：请求 {id,op,args}，应答 {id,data} 或 {id,error}。 */
 function sessionHelperFromLink(link: ReadableSessionLink): SessionHelper {
   let next = 0;
+  let closed = false;
   const pending = new Map<number, { resolve(value: Record<string, unknown>): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  const failAll = (error: Error) => {
+    for (const [id, waiting] of pending) {
+      pending.delete(id);
+      clearTimeout(waiting.timer);
+      waiting.reject(error);
+    }
+  };
+  link.onClose?.(() => {
+    closed = true;
+    failAll(new Error('子会话 helper 管道已断开。'));
+  });
   link.onLine(line => {
     let message: { id?: unknown; data?: unknown; error?: unknown };
     try { message = JSON.parse(line) as { id?: unknown; data?: unknown; error?: unknown }; } catch { return; }
@@ -114,6 +144,7 @@ function sessionHelperFromLink(link: ReadableSessionLink): SessionHelper {
   });
   return {
     call(op: string, args: Record<string, unknown> = {}) {
+      if (closed) return Promise.reject(new Error('子会话 helper 管道已断开。'));
       const id = ++next;
       return new Promise<Record<string, unknown>>((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error('子会话 helper 应答超时。')); }, 30000);
@@ -122,7 +153,7 @@ function sessionHelperFromLink(link: ReadableSessionLink): SessionHelper {
         catch (error) { clearTimeout(timer); pending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
       });
     },
-    stop() { try { link.end(); } catch { /* ignore */ } },
+    stop() { closed = true; failAll(new Error('子会话 helper 已停止。')); try { link.end(); } catch { /* ignore */ } },
   };
 }
 
@@ -131,6 +162,8 @@ const DESKTOP_MODE_FILE = 'desktop-mode.json';
 export interface ComputerUseOptions {
   /** Holds `procedures/` (what the agent learned), `browser/` (its browser profile, with logins) and `messages.jsonl`. */
   dataDir: string;
+  /** Where audit files go. Defaults to `<dataDir>/audit`, unless EVOCU_AUDIT_DIR overrides it. */
+  auditDir?: string;
   /** Overrides for the two folders, e.g. one procedures folder shared by several agents, each with a browser of its own. */
   proceduresDir?: string; profileDir?: string;
   /** Where procedures file the messages they read; `false` files nothing. Default: `<dataDir>/messages.jsonl`. */
@@ -150,6 +183,8 @@ export interface ComputerUseOptions {
   browser?: Browser; platform?: NodeJS.Platform;
   desktopDriver?(events: (name: string) => void): Hands;
   foregroundDriver?(events: (name: string) => void): Hands;
+  /** L3 authorization gate; production defaults to sound + non-activating prompt + restore; custom drivers may inject their own. */
+  l3?: L3Authorizer;
   inboxHelper?(): Hands;
   /** 仅供测试注入：默认 probeSessionEnv（只读）。 */
   sessionEnvProbe?: () => Promise<SessionEnvReport>;
@@ -191,9 +226,37 @@ export function createComputerUse(options: ComputerUseOptions) {
   const routines = createRoutines({ library, browser });
   const companion = () => options.name?.trim() || 'DSH';
   /** 审计：桌面每一步（turns 里记）和工具调用（call 里记）都写进同一个目录，给用户的审计窗口读。 */
-  const audit = createAudit(options.log ? { log: options.log } : {});
+  const auditDir = options.auditDir ?? (process.env.EVOCU_AUDIT_DIR?.trim() ? undefined : join(options.dataDir, 'audit'));
+  const audit = createAudit({ ...(auditDir ? { dir: auditDir } : {}), ...(options.log ? { log: options.log } : {}) });
   /** turns 只看 screenshots() 决定要不要把截图交过来；落不落盘由审计按 appearance 再判一次。 */
   const audited: AuditSink = { record: entry => audit.record(entry), screenshots: () => readAppearance().auditLog.screenshots };
+  const l3: L3Authorizer = options.l3 ?? (options.foregroundDriver
+    ? createExplicitConfirmAuthorizer({ audit: audited })
+    : createL3Authorizer({
+        dataDir: options.dataDir,
+        audit: audited,
+        secureDesktop: async () => {
+          const driver = desktopUse?.foreground?.driver ?? desktopUse?.driver;
+          if (!driver) return false;
+          try {
+            const data = await driver.call('windows');
+            const fg = Number(data.foreground ?? 0);
+            const hit = ((data.windows ?? []) as Array<Record<string, unknown>>).find(w => Number(w.hwnd) === fg);
+            const exe = String(hit?.exe ?? '').toLowerCase();
+            return ['logonui.exe', 'consent.exe', 'winlogon.exe', 'lockapp.exe'].includes(exe);
+          } catch { return true; }
+        },
+        captureState: async () => {
+          const driver = desktopUse?.foreground?.driver ?? desktopUse?.driver;
+          if (!driver) return {} as L3Environment;
+          return await driver.call('envstate') as L3Environment;
+        },
+        restoreState: async (state: L3Environment) => {
+          const driver = desktopUse?.foreground?.driver ?? desktopUse?.driver;
+          if (!driver) return {};
+          return await driver.call('restorestate', { state });
+        },
+      }));
   /** Said with the agent's next result: the user stopped it between steps. */
   const notices: string[] = [];
   /** Inbox words not read yet, and whether the agent has been told there are some. */
@@ -221,6 +284,8 @@ export function createComputerUse(options: ComputerUseOptions) {
     explicit: boolean;
     /** 只为设置页预览临时拉起的子会话：关闭预览时一并停止，不动常驻会话。 */
     previewOnly: boolean;
+    /** 预览打开代次：每次请求打开预览就递增（不等宿主回应）：关闭预览排队的停止只在代次没变时才停，避免误杀刚重开的预览。 */
+    previewShown: number;
     idleTimer?: ReturnType<typeof setTimeout>;
   };
   let sessionUse: SessionUse | undefined;
@@ -235,15 +300,37 @@ export function createComputerUse(options: ComputerUseOptions) {
   let sessionControlServer: SessionControlServer | undefined;
   /** 正在进行的 startSession：并发调用共用同一个 Promise，只 connect 一次。 */
   let sessionStarting: Promise<string | undefined> | undefined;
+  /** 正在进行的启动的可变标志与中止状态：并发调用把 explicit/previewOnly 合并进来，停止请求把它标成中止。 */
+  type SessionStartAttempt = {
+    explicit: boolean;
+    previewOnly: boolean;
+    /** 被停止请求中止：不算启动失败，不写重试冷却。 */
+    aborted: boolean;
+    /** 启动中已经建好的宿主：停止时 dispose 它，让卡在 connect 的启动尽早返回。 */
+    host?: SessionHost;
+  };
+  let sessionStartingAttempt: SessionStartAttempt | undefined;
   /** stopSession 每次调用都递增；startSession 用它判断等待期间是否已经被要求停止。 */
   let sessionEpoch = 0;
+  /** 正在进行的停止流程：新启动必须等它彻底收尾，避免旧停止清理误伤新会话或收起新横幅。 */
+  let sessionStopInProgress: Promise<void> | undefined;
   /** 最近一次子会话启动失败（时间 + 原因）。冷却期内 pick() 直接回这条原因，不再自动重试：
    *  否则启动失败后，Agent 的每一个工具步骤都会重新投递一次 helper，在桌面上弹出一次 UAC 窗口。 */
   let sessionStartFailure: { at: number; why: string } | undefined;
   const SESSION_START_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+  /** 请求停止：递增 epoch，并让正在进行的启动立刻中止（dispose 还卡在 connect 的宿主，别让停止报完还在等 300s）。 */
+  function requestSessionStop(): void {
+    sessionEpoch += 1;
+    const attempt = sessionStartingAttempt;
+    if (!attempt) return;
+    attempt.aborted = true;
+    const host = attempt.host;
+    // 已经落地成 sessionUse 的宿主由 runStopSession 按顺序收尾；还没落地的先 dispose 解开 connect。
+    if (host && sessionUse?.host !== host) { try { host.dispose(); } catch { /* ignore */ } }
+  }
 
   const signFault = (text: string | undefined) => { if (text) faults.set('desktop-sign', text); else faults.clear('desktop-sign'); };
-  const revision = () => `${desktopUse ? 'desktop' : ''}|${desktopUse?.foreground ? 'foreground' : ''}|${desktopUse?.inbox ? 'inbox' : ''}|${sessionUse ? 'session' : ''}`;
+  const revision = () => `${desktopUse ? 'desktop' : ''}|${desktopUse?.foreground ? 'foreground' : ''}|${desktopUse?.inbox ? 'inbox' : ''}|${sessionUse && !sessionUse.previewOnly ? 'session' : ''}`;
   function changed(before: string): void { if (revision() !== before) options.onToolsChanged?.(); }
   function noteSessionEnvCheck(check: InitSessionEnvCheck | undefined): void {
     sessionEnvCheck = check;
@@ -315,8 +402,34 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (banner && banner !== desktopUse?.driver) { try { banner.stop(); } catch { /* ignore */ } }
   }
   /** 退出、空闲、halt 或换模式：关控制桥、拆预览与事件、停 helper、断开并释放宿主，再清记录、注销本次子会话与孤儿记录。 */
-  async function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
-    sessionEpoch += 1;
+  function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
+    requestSessionStop();
+    const previous = sessionStopInProgress;
+    const work = (): Promise<void> => runStopSession(reason);
+    const run = previous ? previous.catch(() => {}).then(work) : work();
+    const tracked = run.finally(() => { if (sessionStopInProgress === tracked) sessionStopInProgress = undefined; });
+    sessionStopInProgress = tracked;
+    return tracked;
+  }
+  /** 先把当前响应写回再停：停止闸门立即生效，新启动必须等这次停止。 */
+  function queueStopAfterCurrentTurn(reason: 'ui' | 'preview', onlyIf?: () => boolean): Promise<void> {
+    requestSessionStop();
+    const previous = sessionStopInProgress;
+    const work = (): Promise<void> => (onlyIf && !onlyIf() ? Promise.resolve() : runStopSession(reason));
+    const afterPrevious = previous ? previous.catch(() => {}) : Promise.resolve();
+    const run = new Promise<void>((resolve) => { setImmediate(resolve); }).then(() => afterPrevious).then(work);
+    const tracked = run.finally(() => { if (sessionStopInProgress === tracked) sessionStopInProgress = undefined; });
+    sessionStopInProgress = tracked;
+    return tracked;
+  }
+  async function runStopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview', waitForStarting = true): Promise<void> {
+    // 启动还没落地时收到的停止：requestSessionStop 已经把它标成中止并 dispose 了卡在 connect 的宿主，
+    // 这里等它彻底收尾（释放本地资源）再继续；若它恰好已经落地成会话，下面照常停掉。
+    // 从启动自己的 catch 里直接收尾时（waitForStarting=false）不能等：那个启动正在等这次收尾。
+    if (waitForStarting) {
+      const starting = sessionStarting;
+      if (starting) { try { await starting; } catch { /* ignore */ } }
+    }
     const current = sessionUse;
     if (!current) { stopSessionStartupGuard(); return; }
     clearSessionIdle();
@@ -347,8 +460,9 @@ export function createComputerUse(options: ComputerUseOptions) {
     try { options.onToolsChanged?.(); } catch { /* ignore */ }
   }
   /** 设置页「一键停下」：先回包再停，避免关控制桥时把正在写的响应掐断。 */
-  async function stopSessionFromUi(): Promise<{ ok: true; status: 'stopped'; message: string }> {
-    setImmediate(() => { void stopSession('ui').catch(() => {}); });
+  async function stopSessionFromUi(): Promise<{ ok: boolean; status: 'stopped' | 'not-running'; message: string }> {
+    if (!sessionUse && !sessionStarting) return { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' };
+    void queueStopAfterCurrentTurn('ui').catch(() => {});
     return { ok: true, status: 'stopped', message: '已停止子会话。' };
   }
   /** 设置页预览开关：没有活动子会话时按需拉起临时预览会话；关闭预览时只停这次临时拉起的会话。 */
@@ -367,21 +481,29 @@ export function createComputerUse(options: ComputerUseOptions) {
       stats: current.preview.getStats(),
       running: sessionUse === current && !(current.previewOnly && !shown),
     });
-    const stopPreviewOnly = (): void => {
+    const stopPreviewOnly = (shownAt = current.previewShown): void => {
       if (!current.previewOnly) return;
-      setImmediate(() => { if (sessionUse === current) void stopSession('preview').catch(() => {}); });
+      // 关闭预览排队的停止只在「还是同一个会话、仍是预览专用、预览没被重新打开」时才停：
+      // 重开预览的请求一出现就递增 previewShown（在等宿主回应之前），旧排队停止不能把刚打开的预览误杀。
+      void queueStopAfterCurrentTurn('preview', () => sessionUse === current && current.previewOnly && current.previewShown === shownAt).catch(() => {});
     };
     if (!visible || parsedFps === 0) {
+      const shownAt = current.previewShown;
       if (parsedFps === 0) current.preview.setFps(0);
       else current.preview.disable();
-      const hostResult = await current.host.preview(false);
-      touchSession();
-      const result = reply(hostResult, false);
-      stopPreviewOnly();
-      return result;
+      try {
+        const hostResult = await current.host.preview(false);
+        touchSession();
+        return reply(hostResult, false);
+      } finally {
+        // host.preview(false) 抛错也要收尾：关预览失败的临时预览会话不该留着。
+        stopPreviewOnly(shownAt);
+      }
     }
     const currentFps = current.preview.getState().fps;
     const targetFps = (parsedFps ?? (currentFps === 0 ? FRAME_BUFFER_DEFAULT_FPS : currentFps)) as FrameBufferFps;
+    // 先把代次换掉再等宿主：关闭预览排队的停止会在下一个事件循环回合跑，不能等宿主回应回来才换代。
+    current.previewShown += 1;
     const hostResult = await current.host.preview(true);
     const effectiveVisible = !(hostResult && typeof hostResult === 'object' && (hostResult as { visible?: unknown }).visible === false);
     if (!effectiveVisible) {
@@ -406,28 +528,49 @@ export function createComputerUse(options: ComputerUseOptions) {
   /** 打开子会话的入口：并发调用共用同一个 in-flight Promise，只 connect 一次；结果永不 reject。 */
   function startSession(explicit = false, previewOnly = false): Promise<string | undefined> {
     if (!windows()) return Promise.resolve('子会话模式只在 Windows 上可用。');
+    if (sessionStopInProgress) return sessionStopInProgress.catch(() => {}).then(() => startSession(explicit, previewOnly));
     if (sessionUse) {
-      // 借来的子会话被用户明确选成 session 模式后转为常驻并取消空闲回收。
-      if (explicit) { sessionUse.explicit = true; clearSessionIdle(); }
+      // 借来的子会话被用户明确选成 session 模式后转为常驻并取消空闲回收；
+      // 预览专用会话也会转正，之后关闭预览不再把用户刚选的 session 模式停掉。
+      const before = revision();
+      if (explicit) { sessionUse.explicit = true; sessionUse.previewOnly = false; clearSessionIdle(); }
+      else if (sessionUse.previewOnly) { sessionUse.previewOnly = false; clearSessionIdle(); }
+      // 转正后 revision() 变了、工具表要跟着变：通知宿主刷新（MCP 客户端才会重新拉工具列表）。
+      changed(before);
       return Promise.resolve(undefined);
     }
-    if (sessionStarting) return sessionStarting;
+    if (sessionStarting) {
+      // 启动还在进行：把这次调用的标志合并进正在进行的启动，别让它按旧标志落地
+      // （预览启动中切到 session 会丢 explicit，关预览就把显式会话停掉）。
+      const attempt = sessionStartingAttempt;
+      if (attempt) {
+        if (explicit) { attempt.explicit = true; attempt.previewOnly = false; }
+        else if (!previewOnly) attempt.previewOnly = false;
+      }
+      return sessionStarting;
+    }
     if (!explicit && !previewOnly && sessionStartFailure && Date.now() - sessionStartFailure.at < SESSION_START_RETRY_COOLDOWN_MS) {
       return Promise.resolve(sessionStartFailure.why);
     }
-    const run = doStartSession(explicit, previewOnly).catch((error: unknown) => errorText(error));
+    const attempt: SessionStartAttempt = { explicit, previewOnly, aborted: false };
+    const run = doStartSession(attempt).catch((error: unknown) => errorText(error));
     const tracked: Promise<string | undefined> = run
-      .then((why) => { sessionStartFailure = why ? { at: Date.now(), why } : undefined; return why; })
-      .finally(() => { if (sessionStarting === tracked) sessionStarting = undefined; });
+      .then((why) => {
+        // 被停止请求中止的启动不算失败：不写重试冷却，否则用户停掉后立刻再切 session 会被挡 5 分钟。
+        if (!attempt.aborted) sessionStartFailure = why ? { at: Date.now(), why } : undefined;
+        return why;
+      })
+      .finally(() => { if (sessionStarting === tracked) { sessionStarting = undefined; sessionStartingAttempt = undefined; } });
     sessionStarting = tracked;
+    sessionStartingAttempt = attempt;
     return tracked;
   }
   /** 打开子会话：host.connect 拿 childSessionId → 投递 helper 并握手 → createSessionDesktop。 */
-  async function doStartSession(explicit = false, previewOnly = false): Promise<string | undefined> {
+  async function doStartSession(attempt: SessionStartAttempt): Promise<string | undefined> {
     if (!windows()) return '子会话模式只在 Windows 上可用。';
     if (sessionUse) return undefined;
     const epoch = sessionEpoch;
-    const aborted = () => sessionEpoch !== epoch;
+    const aborted = () => attempt.aborted || sessionEpoch !== epoch;
     const ABORTED_MESSAGE = '子会话启动被中止：已经收到停止请求。';
     const startupGuardDeps = autostartDeps();
     let startupGuardPlan: SessionStartupGuardPlan | undefined;
@@ -436,11 +579,22 @@ export function createComputerUse(options: ComputerUseOptions) {
     let preview: SessionPreviewController | undefined;
     let unbindHostEvent: (() => void) | undefined;
     let helper: SessionHelper | undefined;
+    let childSessionId: number | undefined;
     const releaseLocal = async (): Promise<void> => {
+      stopSessionStartupGuard();
       try { unbindHostEvent?.(); } catch { /* ignore */ }
       try { preview?.close(); } catch { /* ignore */ }
       try { await helper?.stop?.(); } catch { /* ignore */ }
       if (host) await releaseSessionHost(host);
+      // A session that was logged on but never handed over must not stay behind:
+      // its explorer would keep the auto-start programs running (2026-12-22).
+      if (childSessionId !== undefined) {
+        const orphanId = childSessionId;
+        childSessionId = undefined;
+        try {
+          if (resolveSessionLogoff()(orphanId) === true) options.log?.(`已注销未接管的子会话：${orphanId}`);
+        } catch { /* ignore */ }
+      }
     };
       try {
         if (startupGuardDeps) {
@@ -451,8 +605,16 @@ export function createComputerUse(options: ComputerUseOptions) {
         }
         const activeHost = options.sessionHost ?? createSessionHost({});
         host = activeHost;
+        attempt.host = activeHost;
         const connection = await activeHost.connect();
+        childSessionId = connection.childSessionId;
       if (aborted()) { await releaseLocal(); return ABORTED_MESSAGE; }
+      // The guard has to cover the whole logon settling phase, not just the moment
+      // after helper delivery: explorer launches startup entries while delivery runs.
+      if (startupGuardPlan && startupGuardDeps) {
+        try { sessionStartupGuard = beginSessionStartupGuard(connection.childSessionId, startupGuardPlan, startupGuardDeps); }
+        catch (error) { options.log?.(`子会话启动项看护没起来：${errorText(error)}`); }
+      }
       const tracker = options.sessionTracker ?? createSessionTracker(join(options.dataDir, 'owned-child-sessions.json'));
       const request: SessionHelperRequest = { sessionId: connection.childSessionId, helperPath: HELPER_SCRIPT, workDir: options.dataDir };
       const delivery = options.sessionDeliver ? await options.sessionDeliver(request) : await deliverSessionHelper(request, { createPipe: createReadableSessionPipe });
@@ -469,7 +631,7 @@ export function createComputerUse(options: ComputerUseOptions) {
         : (mockedSession ? 'S-1-5-21-0-0-0-1000' : await resolveCurrentUserSid());
       if (aborted()) { await releaseLocal(); return ABORTED_MESSAGE; }
       const controller = createSessionPreviewController({
-        id: `session_${connection.childSessionId}_${process.pid}`,
+        id: `session_${connection.childSessionId}_${process.pid}_${randomBytes(8).toString('hex')}`,
         width: SESSION_HOST_DEFAULT_WIDTH,
         height: SESSION_HOST_DEFAULT_HEIGHT,
         userSid,
@@ -492,7 +654,9 @@ export function createComputerUse(options: ComputerUseOptions) {
           }
           if (event.type === 'preview-hidden') {
             if (sessionUse.previewOnly) {
-              setImmediate(() => { if (sessionUse?.host === activeHost) void stopSession('preview').catch(() => {}); });
+              // 只停这一次被隐藏的预览：排队期间用户重新打开预览（previewShown 变了）就不该再停。
+              const shownAt = sessionUse.previewShown;
+              void queueStopAfterCurrentTurn('preview', () => sessionUse?.host === activeHost && sessionUse.previewOnly && sessionUse.previewShown === shownAt).catch(() => {});
             } else {
               touchSession();
             }
@@ -501,11 +665,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       }
       if (aborted()) { await releaseLocal(); return ABORTED_MESSAGE; }
       tracker.recordSession(connection.childSessionId);
-      const entry: SessionUse = { host: activeHost, helper: linkedHelper, desktop, tracker, preview: activePreview, unbindHostEvent, sessionId: connection.childSessionId, explicit, previewOnly };
-      if (startupGuardPlan && startupGuardDeps) {
-        try { sessionStartupGuard = beginSessionStartupGuard(connection.childSessionId, startupGuardPlan, startupGuardDeps); }
-        catch (error) { options.log?.(`子会话启动项看护没起来：${errorText(error)}`); }
-      }
+      const entry: SessionUse = { host: activeHost, helper: linkedHelper, desktop, tracker, preview: activePreview, unbindHostEvent, sessionId: connection.childSessionId, explicit: attempt.explicit, previewOnly: attempt.previewOnly, previewShown: 0 };
       sessionUse = entry;
       touchSession();
       let controlServer: SessionControlServer | undefined;
@@ -529,17 +689,20 @@ export function createComputerUse(options: ComputerUseOptions) {
       return undefined;
     } catch (error) {
       if (sessionUse && sessionUse.host === host) {
-        try { await stopSession('halt'); } catch { /* ignore */ }
+        // 会话已经落地后才出错（或停止请求已经中止这次启动）：就地收尾。
+        // 不能排队 stopSession：它会先等这次启动（sessionStarting），与本函数互相等待。
+        try { await runStopSession('halt', false); } catch { /* ignore */ }
       } else {
         await releaseLocal();
         await closeSessionBanner();
       }
-      return errorText(error);
+      return aborted() ? ABORTED_MESSAGE : errorText(error);
     }
   }
 
   function stopForeground(): void {
     activeMode = undefined; activeFor = undefined;
+    l3.clearGrants();
     const foreground = desktopUse?.foreground;
     if (!foreground) return;
     foreground.screen.reset(); foreground.driver.stop();
@@ -555,8 +718,12 @@ export function createComputerUse(options: ComputerUseOptions) {
   }
   /** The user pressed stop. A step that was cut off says so itself; otherwise the agent hears it with its next result. */
   function halt(): void {
-    if (sessionUse) { void stopSession('halt').catch(() => {}); options.onHalt?.(); return; }
-    if (!desktopUse) return;
+    const hadSession = Boolean(sessionUse);
+    if (sessionUse) void stopSession('halt').catch(() => {});
+    if (!desktopUse) {
+      if (hadSession) options.onHalt?.();
+      return;
+    }
     const back = desktopUse.desktop.halt(), front = desktopUse.foreground?.screen.halt();
     options.onHalt?.();
     if (back.cut || front?.cut === true) return;
@@ -593,7 +760,7 @@ export function createComputerUse(options: ComputerUseOptions) {
         return `${report.ok ? '初始化完成，全部通过。' : '初始化完成，有失败项。'}\n报告：${report.reportMarkdown ?? report.reportJson ?? '（没有写报告）'}`;
       },
       mode: desktopMode, setMode: setDesktopMode, pick,
-      ...(sessionUse ? { desktop: sessionUse.desktop as unknown as Pick<Desktop, 'act'> } : desktopUse ? { desktop: desktopUse.desktop } : {}), ...(sessionUse ? { session: sessionUse.desktop as unknown as Pick<Desktop, 'act'> } : {}), ...(desktopUse?.foreground ? { screen: desktopUse.foreground.screen } : {}),
+      ...(desktopUse ? { desktop: desktopUse.desktop } : sessionUse && !sessionUse.previewOnly ? { desktop: sessionUse.desktop as unknown as Pick<Desktop, 'act'> } : {}), ...(sessionUse && !sessionUse.previewOnly ? { session: sessionUse.desktop as unknown as Pick<Desktop, 'act'> } : {}), ...(desktopUse?.foreground ? { screen: desktopUse.foreground.screen } : {}),
       ...(desktopUse?.inbox ? { inbox: readMail } : {}),
     });
     cached = { revision: current, tools: list };
@@ -608,7 +775,7 @@ export function createComputerUse(options: ComputerUseOptions) {
 
   /** Which of the three states the user's computer is in now. */
   function desktopMode(): DesktopMode {
-    if (sessionUse) return 'session';
+    if (sessionUse && !sessionUse.previewOnly) return 'session';
     if (!desktopUse) return 'off';
     // 按应用策略借来的管理员助手不算用户选了前台：全局模式始终是用户选的那个。
     return userForeground && desktopUse.foreground ? 'foreground' : 'background';
@@ -644,17 +811,32 @@ export function createComputerUse(options: ComputerUseOptions) {
    * administrator, and the desktop tool works the whole screen until it is turned off or the process ends. Nothing
    * keeps it across a restart, so each time it is on the user has approved it. Returns why it could not, or nothing.
    */
+  let foregroundStarting: Promise<string | undefined> | undefined;
   async function startForeground(): Promise<string | undefined> {
-    const before = revision();
-    if (!desktopUse) return '先打开桌面控制';
-    if (desktopUse.foreground) return undefined;
-    const driver = options.foregroundDriver?.(events) ?? createDesktopDriver({ faults, events, elevated: true });
-    try { await driver.start?.(); }
-    catch (error) { driver.stop(); return errorText(error); }
-    if (!desktopUse) { driver.stop(); return '桌面控制已经关掉了'; }
-    desktopUse.foreground = { driver, screen: createScreen({ hands: driver, eyes: desktopUse.driver, companion, signFault, audit: audited }) };
-    changed(before);
-    return undefined;
+    if (foregroundStarting) return foregroundStarting;
+    const run = (async (): Promise<string | undefined> => {
+      const before = revision();
+      if (!desktopUse) return '先打开桌面控制';
+      if (desktopUse.foreground) return undefined;
+      const about = desktopUse.desktop.about?.();
+      const target: L3Target = about?.exe ? { exe: about.exe, title: about.title } : { screen: true };
+      try {
+        const decision = await l3.request({ target, action: 'foreground-mode', scope: 'session', reason: '进入前台模式：使用真实鼠标键盘完成必须前台输入的任务' });
+        if (!decision.allowed) return decision.message;
+      } catch (error) { return errorText(error); }
+      if (!desktopUse) { l3.clearGrants(); return '桌面控制已经关掉了'; }
+      if (desktopUse.foreground) return undefined;
+      const driver = options.foregroundDriver?.(events) ?? createDesktopDriver({ faults, events, elevated: true });
+      try { await driver.start?.(); }
+      catch (error) { driver.stop(); l3.clearGrants(); return errorText(error); }
+      if (!desktopUse) { driver.stop(); l3.clearGrants(); return '桌面控制已经关掉了'; }
+      desktopUse.foreground = { driver, screen: createScreen({ hands: driver, eyes: desktopUse.driver, companion, signFault, audit: audited, l3 }) };
+      changed(before);
+      return undefined;
+    })();
+    foregroundStarting = run;
+    try { return await run; }
+    finally { if (foregroundStarting === run) foregroundStarting = undefined; }
   }
   /** The user's own switch: remembered even when the UAC request is refused, in which case background mode stays on. */
   async function setForeground(on: boolean): Promise<string | undefined> {
@@ -670,7 +852,7 @@ export function createComputerUse(options: ComputerUseOptions) {
    * program, so the global switch the user sees never moves; a refusal makes this one step fail, as the contract says.
    */
   async function decideMode(input: Record<string, unknown>): Promise<Exclude<DesktopMode, 'off'>> {
-    const global: Exclude<DesktopMode, 'off'> = sessionUse ? 'session' : userForeground ? 'foreground' : 'background';
+    const global: Exclude<DesktopMode, 'off'> = sessionUse && !sessionUse.previewOnly ? 'session' : userForeground ? 'foreground' : 'background';
     if (!desktopUse) return global;
     const policies = readAppPolicies();
     const action = typeof input.action === 'string' ? input.action : '';
@@ -682,7 +864,10 @@ export function createComputerUse(options: ComputerUseOptions) {
     // whose policy chose the mode keeps it, so a click after an open neither asks for UAC again nor drops to desktop.
     const who = named || target?.app;
     const same = activeMode !== undefined && who !== undefined && who === activeFor;
-    if (!policies.length || !target) return same || who === undefined ? (activeMode ?? global) : global;
+    if (!policies.length || !target) {
+      if (!policies.length && activeMode === 'foreground' && !userForeground) { stopForeground(); activeMode = undefined; activeFor = undefined; }
+      return same || who === undefined ? (activeMode ?? global) : global;
+    }
     // A program not open yet cannot be told by its executable: look it up in the window list so exe: policies know it too.
     if (named && !target.exe) {
       try {
@@ -691,21 +876,24 @@ export function createComputerUse(options: ComputerUseOptions) {
       } catch { /* nothing listed: match by the agent's name alone */ }
     }
     const decided = matchAppPolicy(policies, target)?.mode;
-    // 换到别的程序就是换了个地方：策略说什么就是什么，没有策略就回到全局模式，借来的模式不跟过去。
-    if (action === 'open' || !same) {
-      // 借来的管理员助手只服务于那个程序，离开就关掉，不让它一直以管理员身份闲着。
-      if (activeMode === 'foreground' && !userForeground && decided !== 'foreground') stopForeground();
-      activeMode = decided;
-      activeFor = decided ? who : undefined;
-    }
-    return decided ?? activeMode ?? global;
+    return decided ?? (same ? activeMode : undefined) ?? global;
   }
   /** Hands this step to the mode the policies chose; a foreground policy that cannot start its helper fails this step. */
   async function pick(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined> {
     if (!desktopUse && !sessionUse) return undefined;
+    const action = typeof input.action === 'string' ? input.action : '';
+    const named = typeof input.app === 'string' ? input.app.trim() : '';
+    const surface = activeMode === 'foreground' ? desktopUse?.foreground?.screen : desktopUse?.desktop;
+    const about = surface?.about?.();
+    const who = named || about?.app;
+    const same = activeMode !== undefined && who !== undefined && who === activeFor;
     const mode = await decideMode(input);
     if (mode === 'session') {
-      if (!sessionUse) { const why = await startSession(); if (why) throw new Error(`这个程序按你的设置要用 session 模式，但没能打开子会话：${why}`); }
+      if (!sessionUse || sessionUse.previewOnly) { const why = await startSession(false); if (why) throw new Error(`这个程序按你的设置要用 session 模式，但没能打开子会话：${why}`); }
+      if (action === 'open' || !same) {
+        if (activeMode === 'foreground' && !userForeground) stopForeground();
+        activeMode = 'session'; activeFor = who;
+      }
       touchSession();
       return { live: sessionUse!.desktop as unknown as Pick<Desktop, 'act'>, screen: false };
     }
@@ -713,6 +901,11 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (mode === 'foreground' && !desktopUse.foreground) {
       const why = await startForeground();
       if (why) throw new Error(`这个程序按你的设置要用前台模式，但没能启动管理员助手：${why}`);
+    }
+    if (action === 'open' || !same) {
+      if (activeMode === 'foreground' && !userForeground && mode !== 'foreground') stopForeground();
+      activeMode = mode === 'foreground' || mode === 'background' ? mode : undefined;
+      activeFor = activeMode ? who : undefined;
     }
     if (mode === 'foreground' && desktopUse.foreground) return { live: desktopUse.foreground.screen, screen: true };
     return { live: desktopUse.desktop, screen: false };
@@ -744,16 +937,20 @@ export function createComputerUse(options: ComputerUseOptions) {
    * One switch for the four modes. `foreground` asks the user through UAC; when that request is refused the
    * background mode stays on, so a refusal never leaves the agent without the computer it already had.
    */
-  async function setDesktopMode(mode: DesktopMode): Promise<string | undefined> {
+  async function setDesktopMode(mode: DesktopMode, opts: { remember?: boolean } = {}): Promise<string | undefined> {
     const why = await applyDesktopMode(mode);
-    rememberDesktopMode();
+    // 启动时自动应用保存的模式失败（授权被拒、子会话起不来）会退回实际模式；那时绝不能把回退值写回文件，
+    // 否则用户上次在设置页选好的模式会被 background 覆盖，下次重启就再也回不去。交互式切换照旧记下实际模式。
+    if (opts.remember !== false) rememberDesktopMode();
     return why;
   }
 
   async function applyDesktopMode(mode: DesktopMode): Promise<string | undefined> {
     if (mode === 'session') {
-      if (sessionUse) return undefined;
-      // 用户显式切到子会话：清掉失败冷却，立即重试一次。
+      // 停止已排队时，旧 sessionUse 还在：不能把“已切到 session”当成成功，必须等旧停止收尾后重新启动。
+      while (sessionStopInProgress) await sessionStopInProgress.catch(() => {});
+      if (sessionUse && !sessionUse.previewOnly) return undefined;
+      // 用户显式切到子会话：清掉失败冷却，立即重试一次；预览专用会话会被转为常驻。
       const why = await startSession(true);
       if (why) return why;
       // 从 foreground 切过来时要收掉前台屏幕，不然工具层仍优先用那块屏幕（看不到子会话）。
@@ -876,24 +1073,39 @@ export function createComputerUse(options: ComputerUseOptions) {
     }),
     /** Brings the agent's browser window forward, for the user to log in or watch. */
     show: () => browser.show(),
+    /** Uninstall/explicit cleanup: kill the managed browser tree and remove its isolated profile/cache. */
+    cleanupBrowser: () => { if (typeof (browser as unknown as { cleanup?: () => void }).cleanup === 'function') (browser as unknown as { cleanup: () => void }).cleanup(); },
     stop: () => { stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
+/** 去掉 URL 查询串与片段，避免把 token/code 等凭据写进审计 action。 */
+function redactUrl(raw: string): string {
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.search && !parsed.hash) return raw;
+    return `${parsed.origin}${parsed.pathname}${parsed.search ? '?[redacted]' : ''}`;
+  } catch {
+    return raw.split(/[?#]/, 1)[0] ?? raw;
+  }
+}
+
 /** 审计里的 action：工具名加上这次用的参数；中文说法在 audit.ts 那边生成。 */
 function toolPhrase(name: string, args: Record<string, unknown>): string {
   const said = (key: string) => typeof args[key] === 'string' ? args[key] as string : '';
   const shown = (key: string) => args[key] === undefined || args[key] === null ? '' : String(args[key]);
   switch (name) {
-    case 'page_open': return `page_open ${said('url')}`.trim();
+    case 'page_open': return `page_open ${redactUrl(said('url'))}`.trim();
     case 'page_read': return `page_read ${[shown('page'), shown('ref')].filter(Boolean).join(' ')}`.trim();
     case 'page_click': return `page_click ${shown('ref')}`.trim();
     // 在页面里打的字可能是密码，审计只留编号，不留内容。
     case 'page_type': return `page_type ${shown('ref')}`.trim();
     case 'page_press': return `page_press ${said('key')}`.trim();
     case 'page_scroll': return `page_scroll ${said('direction')} ${shown('ref')}`.trim();
-    case 'page_wait': return `page_wait ${said('text').slice(0, 40)} ${shown('ref')}`.trim();
+    case 'page_wait': return `page_wait ${shown('ref')}`.trim();
     case 'page_shot': return 'page_shot';
     case 'page_eval': return 'page_eval';
+    case 'page_close': return `page_close ${said('id')}`.trim();
     case 'computer_use': return `computer_use ${said('target')}`.trim();
     case 'procedure_run': return `procedure_run ${said('path')}`.trim();
     case 'procedure_save': return 'procedure_save';

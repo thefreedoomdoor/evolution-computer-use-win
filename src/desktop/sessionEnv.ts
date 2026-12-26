@@ -11,6 +11,9 @@
  * 所有真实系统访问（跑脚本 / UAC）都从 deps 注入；测试必须全 mock，不碰真实系统。
  */
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { errorText } from '../shared/faults.ts';
 
@@ -38,6 +41,15 @@ export interface SessionEnvFinding {
 
 export type SessionEnvStatus = 'ready' | 'needs-repair' | 'needs-restart' | 'blocked';
 
+/** 子会话不可用时可降级的桌面模式：后台输入或经用户同意的 L3 前台。 */
+export type SessionEnvFallbackMode = 'background' | 'l3';
+
+export type SessionEnvAccountType = 'local' | 'microsoft' | 'domain' | 'entra' | 'unknown';
+export type SessionEnvDevicePasswordLessState = 'missing' | 'disabled' | 'enabled' | 'passwordless' | 'other';
+export type SessionEnvLogonProviderKind = 'password' | 'hello-ngc' | 'hello-pin' | 'picture' | 'face' | 'biometric' | 'other' | 'missing';
+export type SessionEnvCredentialState = 'none' | 'present' | 'stale' | 'unknown';
+export type SessionEnvCredentialSubkeyState = 'missing' | 'empty' | 'present' | 'unknown';
+
 export interface SessionEnvDiagnosis {
   status: SessionEnvStatus;
   /** 只有 status === 'ready' 才是 true（warn/info 不阻断就绪）。 */
@@ -45,6 +57,8 @@ export interface SessionEnvDiagnosis {
   findings: SessionEnvFinding[];
   /** 给用户的下一步指引，逐条。 */
   guidance: string[];
+  /** 子会话未就绪时可用的降级模式；就绪时为空。 */
+  fallbackModes: SessionEnvFallbackMode[];
   /** 一句话结论。 */
   summary: string;
 }
@@ -85,10 +99,18 @@ export interface SessionEnvSnapshot {
   dwmFrameInterval: number | null;
   sessionFrameRate: number | null;
   devicePasswordLessBuildVersion: number | null;
+  devicePasswordLessState: SessionEnvDevicePasswordLessState | null;
   limitBlankPasswordUse: number | null;
   limitBlankPasswordUseEffective: boolean | null;
   blankPasswordAccount: boolean | null;
   blankPasswordBlocked: boolean | null;
+  accountType: SessionEnvAccountType | null;
+  accountName: string | null;
+  lastLoggedOnProvider: string | null;
+  lastLogonProviderKind: SessionEnvLogonProviderKind | null;
+  helloPinConfigured: boolean | null;
+  savedCredentialState: SessionEnvCredentialState | null;
+  credentialSubkeyState: SessionEnvCredentialSubkeyState | null;
   activeChildSession: boolean | null;
   rebootPending: boolean | null;
   isAdministrator: boolean | null;
@@ -131,6 +153,17 @@ export interface SessionEnvReport {
 
 export type SessionEnvRepairStatus = 'repaired' | 'refused' | 'cancelled' | 'failed';
 
+/** 修复脚本写过的值对应的回滚信息（原值 + 恢复命令）。 */
+export interface SessionEnvRollback {
+  id: string | null;
+  key: string | null;
+  name: string | null;
+  existed: boolean | null;
+  previousValue: string | number | boolean | null;
+  newValue: string | number | boolean | null;
+  restoreCommand: string | null;
+}
+
 export interface SessionEnvRepairResult {
   ok: boolean;
   status: SessionEnvRepairStatus;
@@ -138,6 +171,10 @@ export interface SessionEnvRepairResult {
   /** 修复是否留下需要重启 Windows 才生效的改动。 */
   needsRestart: boolean;
   notes: string[];
+  /** 可回滚项；修复脚本没有写可回滚值时为空数组。 */
+  rollback: SessionEnvRollback[];
+  /** 修复失败后已清理工具自管凭据，需要重新向用户确认。 */
+  reaskRequired: boolean;
   checkedAt: string;
 }
 
@@ -223,6 +260,40 @@ function readString(value: unknown): string | null {
   return null;
 }
 
+function readEnum<T extends string>(value: unknown, allowed: readonly T[]): T | null {
+  const text = readString(value);
+  if (text === null) return null;
+  const lower = text.toLowerCase();
+  return (allowed as readonly string[]).includes(lower) ? (lower as T) : null;
+}
+
+function readScalar(value: unknown): string | number | boolean | null {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  return null;
+}
+
+const LOGON_PROVIDER_KINDS: Record<string, SessionEnvLogonProviderKind> = {
+  '{60b78e88-ead8-445c-9cfd-0b87f74ea6cd}': 'password',
+  '{d6886603-9d2f-4eb2-b667-1971041fa96b}': 'hello-ngc',
+  '{cb82ea12-9f71-446d-89e1-8d0924e1256e}': 'hello-pin',
+  '{2135f72a-90b5-4ed3-a7f1-8bb705ac276a}': 'picture',
+  '{8af662bf-65a0-4d0a-a540-a338a999d36f}': 'face',
+  '{bec09223-b018-416d-a0ac-523971b639f5}': 'biometric',
+};
+
+function providerKindFromGuid(provider: string | null): SessionEnvLogonProviderKind | null {
+  if (provider === null) return null;
+  return LOGON_PROVIDER_KINDS[provider.toLowerCase()] ?? 'other';
+}
+
+function devicePasswordLessStateOf(value: number | null): SessionEnvDevicePasswordLessState | null {
+  if (value === null) return null;
+  if (value === 0) return 'disabled';
+  if (value === 1) return 'enabled';
+  if (value === 2) return 'passwordless';
+  return 'other';
+}
+
 function readStringList(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter((item) => item.length > 0);
@@ -233,10 +304,33 @@ function readStringList(value: unknown): string[] {
   return [];
 }
 
-/** termsrv.dll 必须落在系统目录的 System32 下（RDP Wrapper 会把它改指到第三方 dll）。 */
-export function isNativeTermServiceDll(path: string): boolean {
-  const text = path.replace(/\//g, '\\').toLowerCase();
-  return /(?:^|\\)system32\\termsrv\.dll$/.test(text);
+function stripOuterQuotes(value: string): string {
+  const text = value.trim();
+  if (
+    text.length >= 2 &&
+    ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))
+  ) {
+    return text.slice(1, -1).trim();
+  }
+  return text;
+}
+
+function normalizeTermServiceDllPath(value: string): string {
+  return stripOuterQuotes(value).replace(/\//g, '\\').replace(/\\+/g, '\\').toLowerCase();
+}
+
+/** termsrv.dll 必须正好是 %SystemRoot%\\System32\\termsrv.dll（RDP Wrapper 会把它改指到第三方 dll）。 */
+export function isNativeTermServiceDll(path: string, systemRoot?: string): boolean {
+  if (typeof path !== 'string') return false;
+  const raw = stripOuterQuotes(path);
+  if (raw.length === 0) return false;
+  const explicitRoot = typeof systemRoot === 'string' ? stripOuterQuotes(systemRoot) : '';
+  const rootText =
+    explicitRoot.length > 0 ? explicitRoot : (process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows');
+  const root = normalizeTermServiceDllPath(rootText).replace(/\\+$/, '');
+  if (root.length === 0) return false;
+  const expanded = raw.replace(/%systemroot%/gi, root).replace(/%windir%/gi, root);
+  return normalizeTermServiceDllPath(expanded) === normalizeTermServiceDllPath(root + '\\System32\\termsrv.dll');
 }
 
 /** 把探测原始 JSON 归一化成快照；允许 PascalCase / camelCase / snake_case 与嵌套对象。 */
@@ -287,7 +381,13 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
   if (serviceDllIsNative === null) {
     serviceDllIsNative = readBool(pick(map, ['serviceDllIsNative', 'isNativeTermServiceDll', 'termServiceDllIsNative', 'serviceDllNative']));
   }
-  if (serviceDllIsNative === null && serviceDll !== null) serviceDllIsNative = isNativeTermServiceDll(serviceDll);
+  if (serviceDll !== null) {
+    if (!isNativeTermServiceDll(serviceDll)) {
+      serviceDllIsNative = false;
+    } else if (serviceDllIsNative === null) {
+      serviceDllIsNative = true;
+    }
+  }
   const rdpWrapperDetected = (termDllFields ? readBool(pick(termDllFields, ['rdpWrapperDetected'])) : null) ?? readBool(pick(map, ['rdpWrapperDetected']));
   if (rdpWrapperDetected === true) serviceDllIsNative = false;
 
@@ -311,6 +411,18 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
   const scheduleStatusFromRecord = scheduleFields ? readString(pick(scheduleFields, ['status', 'state', 'statusName'])) : null;
   const scheduleStartFromRecord = scheduleFields ? readString(pick(scheduleFields, ['startType', 'startMode', 'start'])) : null;
   const termExistsFromRecord = termFields ? readBool(pick(termFields, ['exists'])) : null;
+
+  const devicePasswordLessBuildVersion = readNumber(pick(map, ['devicePasswordLessBuildVersion', 'devicePasswordlessBuildVersion', 'passwordlessBuildVersion', 'DevicePasswordLessBuildVersion']));
+  let devicePasswordLessState = readEnum(pick(map, ['devicePasswordLessState']), ['missing', 'disabled', 'enabled', 'passwordless', 'other'] as const);
+  if (devicePasswordLessState === null) devicePasswordLessState = devicePasswordLessStateOf(devicePasswordLessBuildVersion);
+  const lastLoggedOnProvider = readString(pick(map, ['lastLoggedOnProvider']));
+  let lastLogonProviderKind = readEnum(pick(map, ['lastLogonProviderKind']), ['password', 'hello-ngc', 'hello-pin', 'picture', 'face', 'biometric', 'other', 'missing'] as const);
+  if (lastLogonProviderKind === null) lastLogonProviderKind = providerKindFromGuid(lastLoggedOnProvider);
+  let helloPinConfigured = readBool(pick(map, ['helloPinConfigured', 'helloPin', 'pinConfigured']));
+  if (helloPinConfigured === null) {
+    if (lastLogonProviderKind === 'hello-ngc' || lastLogonProviderKind === 'hello-pin') helloPinConfigured = true;
+    else if (lastLogonProviderKind === 'password' || lastLogonProviderKind === 'picture' || lastLogonProviderKind === 'face' || lastLogonProviderKind === 'biometric') helloPinConfigured = false;
+  }
 
   return {
     is64Bit: readBool(pick(map, ['is64Bit', 'is64bit', 'isX64', 'os64Bit', 'osIs64Bit', 'is64BitOperatingSystem'])),
@@ -351,11 +463,19 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
     imageQuality: readNumber(pick(map, ['imageQuality', 'ImageQuality'])),
     dwmFrameInterval: readNumber(pick(map, ['dwmFrameInterval', 'DWMFRAMEINTERVAL', 'dwmFrameIntervalMs'])),
     sessionFrameRate: readNumber(pick(map, ['sessionFrameRate'])) ?? graphicsSessionFrameRate,
-    devicePasswordLessBuildVersion: readNumber(pick(map, ['devicePasswordLessBuildVersion', 'devicePasswordlessBuildVersion', 'passwordlessBuildVersion', 'DevicePasswordLessBuildVersion'])),
+    devicePasswordLessBuildVersion,
+    devicePasswordLessState,
     limitBlankPasswordUse: readNumber(pick(map, ['limitBlankPasswordUse', 'limitBlankPassword', 'LimitBlankPasswordUse'])),
     limitBlankPasswordUseEffective: readBool(pick(map, ['limitBlankPasswordUseEffective'])),
     blankPasswordAccount,
     blankPasswordBlocked,
+    accountType: readEnum(pick(map, ['accountType', 'accountKind']), ['local', 'microsoft', 'domain', 'entra', 'unknown'] as const),
+    accountName: readString(pick(map, ['accountName', 'lastLoggedOnUser'])),
+    lastLoggedOnProvider,
+    lastLogonProviderKind,
+    helloPinConfigured,
+    savedCredentialState: readEnum(pick(map, ['savedCredentialState', 'managedCredentialState']), ['none', 'present', 'stale', 'unknown'] as const),
+    credentialSubkeyState: readEnum(pick(map, ['credentialSubkeyState', 'managedCredentialSubkeyState']), ['missing', 'empty', 'present', 'unknown'] as const),
     activeChildSession,
     rebootPending: (rebootFields ? readBool(pick(rebootFields, ['pending'])) : null) ?? readBool(pick(map, ['rebootPending', 'restartPending', 'needsRestart', 'rebootRequired', 'restartRequired'])),
     isAdministrator: readBool(pick(map, ['isAdministrator'])),
@@ -420,7 +540,7 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
     else add('schedule.status', 'block', 'Schedule 服务未运行（' + snapshot.scheduleStatus + '）。', true);
   }
 
-  if (snapshot.serviceDllIsNative === false || (snapshot.serviceDllIsNative === null && snapshot.serviceDll !== null && !isNativeTermServiceDll(snapshot.serviceDll))) {
+  if (snapshot.serviceDllIsNative === false || (snapshot.serviceDll !== null && !isNativeTermServiceDll(snapshot.serviceDll))) {
     add('termService.serviceDll', 'block', 'TermService 的 ServiceDll 被第三方程序接管（疑似 RDP Wrapper）：' + (snapshot.serviceDll ?? '未知路径') + '，应恢复为系统原生的 termsrv.dll。', true);
   } else if (snapshot.serviceDllIsNative === true) {
     add('termService.serviceDll', 'ok', 'TermService 的 ServiceDll 指向系统原生的 termsrv.dll。');
@@ -437,8 +557,36 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
   if (snapshot.avcHardwareEncodePreferred === 0) add('avcHardwareEncodePreferred', 'block', '远程桌面硬件视频编码策略尚未启用（AVCHardwareEncodePreferred=0）。', true);
   if (snapshot.imageQuality !== null && snapshot.imageQuality !== 2) add('imageQuality', 'warn', 'ImageQuality=' + snapshot.imageQuality + '，建议设为 2。', true);
 
-  if (snapshot.devicePasswordLessBuildVersion === 2) {
-    add('passwordless.microsoftAccount', 'block', '检测到微软无密码账户（Windows Hello）配置：DevicePasswordLessBuildVersion=2。请先给账户添加密码，把该值改为 0 并用密码登录一次（本工具不会静默修改这个开关）。');
+  const devicePasswordLessState = snapshot.devicePasswordLessState ?? devicePasswordLessStateOf(snapshot.devicePasswordLessBuildVersion);
+  if (devicePasswordLessState === 'passwordless' || snapshot.devicePasswordLessBuildVersion === 2) {
+    add('passwordless.microsoftAccount', 'block', '检测到微软无密码（Windows Hello）配置：DevicePasswordLessBuildVersion=2。可在显式确认后把该值改为 0（记录原值 2，可回滚）并重启后用密码登录；或先给账户添加密码并用密码登录一次。本工具不会静默修改这个开关。', true);
+  } else if (devicePasswordLessState === 'enabled') {
+    add('passwordless.microsoftAccount', 'warn', 'DevicePasswordLessBuildVersion=1：无密码配置处于中间值；若无法用密码登录，请先给账户设置密码。');
+  }
+
+  const accountLabels: Record<string, string> = {
+    local: '本地账户',
+    microsoft: '微软账户（Microsoft Account）',
+    domain: '域账户',
+    entra: 'Entra ID（Azure AD）账户',
+    unknown: '未知账户类型',
+  };
+  if (snapshot.accountType !== null) {
+    add('account.type', 'info', '账户类型：' + (accountLabels[snapshot.accountType] ?? snapshot.accountType) + '。');
+  }
+  if (snapshot.helloPinConfigured === true) {
+    add('login.helloPin', 'info', '最近一次交互登录使用 Windows Hello（PIN/NGC）；子会话仍需要账户密码。');
+  } else if (snapshot.lastLogonProviderKind === 'password') {
+    add('login.provider', 'info', '最近一次交互登录使用密码提供者（PasswordProvider）。');
+  } else if (snapshot.lastLogonProviderKind === 'missing') {
+    add('login.provider', 'info', '未读取到 LastLoggedOnProvider。');
+  }
+
+  if (snapshot.savedCredentialState === 'stale') {
+    add('credential.managed', 'block', '本工具保存的凭据与当前账户不一致（已失效），需要清理后重新输入。', true);
+  }
+  if (snapshot.credentialSubkeyState === 'empty') {
+    add('credential.subkey', 'warn', '发现空的 evolution-cu/child-session/localhost 注册表子键，修复时会清理。', true);
   }
   const blankPasswordBlocked =
     snapshot.blankPasswordBlocked === true ||
@@ -463,10 +611,14 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
   else status = 'ready';
 
   const guidance: string[] = [];
-  if (status === 'blocked') for (const finding of blocking) guidance.push(finding.message);
+  if (status === 'blocked') {
+    for (const finding of blocking) guidance.push(finding.message);
+    guidance.push('子会话当前不可用：可降级为 background 模式（后台输入，不抢焦点），或经用户同意后使用 L3 前台模式。');
+  }
   if (repairable.length > 0) guidance.push('调用 repairSessionEnv({ confirm: true }) 可一键修复（会请求一次管理员权限）。');
   if (hasRestart) guidance.push('请重启 Windows 后重新检查。');
   if (status === 'ready') guidance.push('子会话环境就绪，可以继续。');
+  const fallbackModes: SessionEnvFallbackMode[] = status === 'ready' ? [] : ['background', 'l3'];
 
   let summary: string;
   if (status === 'blocked') summary = '子会话环境被阻塞，需要用户先处理。';
@@ -474,7 +626,7 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
   else if (status === 'needs-restart') summary = '子会话环境需要重启 Windows 后生效。';
   else summary = '子会话环境就绪。';
 
-  return { status, ready: status === 'ready', findings, guidance, summary };
+  return { status, ready: status === 'ready', findings, guidance, fallbackModes, summary };
 }
 
 function failedDiagnosis(message: string): SessionEnvDiagnosis {
@@ -483,6 +635,7 @@ function failedDiagnosis(message: string): SessionEnvDiagnosis {
     ready: false,
     findings: [{ code: 'probe.failed', level: 'block', message }],
     guidance: [message],
+    fallbackModes: ['background', 'l3'],
     summary: '环境探测失败。',
   };
 }
@@ -511,6 +664,16 @@ export async function probeSessionEnv(deps: SessionEnvDeps = {}): Promise<Sessio
   } catch {
     return probeFailure(checkedAt, '环境探测脚本的输出不是合法 JSON。');
   }
+  if (!isRecord(raw)) {
+    return probeFailure(checkedAt, '环境探测脚本的输出不是合法 JSON 对象。');
+  }
+  if (raw.ok === false) {
+    const detail = readString(raw.message);
+    return probeFailure(checkedAt, detail !== null ? '环境探测失败：' + detail : '环境探测脚本报告失败。');
+  }
+  if (raw.ok !== true) {
+    return probeFailure(checkedAt, '环境探测脚本没有明确报告成功（缺少 ok: true）。');
+  }
   try {
     const snapshot = normalizeSessionEnvSnapshot(raw);
     const diagnosis = diagnoseSessionEnv(raw);
@@ -533,8 +696,40 @@ function readRepairNotes(map: Map<string, unknown>): string[] {
   return readStringList(raw);
 }
 
-function plainRepair(checkedAt: string, status: SessionEnvRepairStatus, message: string, needsRestart = false, notes: string[] = []): SessionEnvRepairResult {
-  return { ok: status === 'repaired', status, message, needsRestart, notes, checkedAt };
+function plainRepair(
+  checkedAt: string,
+  status: SessionEnvRepairStatus,
+  message: string,
+  needsRestart = false,
+  notes: string[] = [],
+  rollback: SessionEnvRollback[] = [],
+  reaskRequired = false,
+): SessionEnvRepairResult {
+  return { ok: status === 'repaired', status, message, needsRestart, notes, rollback, reaskRequired, checkedAt };
+}
+
+function failedRepair(checkedAt: string, message: string, notes: string[], rollback: SessionEnvRollback[], reaskRequired: boolean): SessionEnvRepairResult {
+  const suffix = reaskRequired ? ' 已清理失效凭据，请重新确认后再试。' : '';
+  return plainRepair(checkedAt, 'failed', message + suffix, false, notes, rollback, reaskRequired);
+}
+
+function readRepairRollback(value: unknown): SessionEnvRollback[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) return null;
+  const out: SessionEnvRollback[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return null;
+    out.push({
+      id: readString(item.id),
+      key: readString(item.key),
+      name: readString(item.name),
+      existed: readBool(item.existed),
+      previousValue: readScalar(item.previousValue),
+      newValue: readScalar(item.newValue),
+      restoreCommand: readString(item.restoreCommand),
+    });
+  }
+  return out;
 }
 
 /** 一键修复：没有 confirm: true 直接拒绝（不跑脚本）；有则跑一次 UAC 的 -Action repair。 */
@@ -555,32 +750,53 @@ export async function repairSessionEnv(deps: SessionEnvDeps = {}): Promise<Sessi
   if (script.cancelled === true || UAC_DECLINED.test(script.stderr) || UAC_DECLINED.test(script.stdout)) {
     return plainRepair(checkedAt, 'cancelled', SESSION_ENV_UAC_CANCELLED_MESSAGE);
   }
-  if (script.exitCode !== 0) {
-    const detail = (script.stderr || script.stdout).trim();
-    const suffix = detail.length > 0 ? '：' + detail : '。';
-    return plainRepair(checkedAt, 'failed', '环境修复失败（退出码 ' + String(script.exitCode) + '）' + suffix);
-  }
-
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(script.stdout);
   } catch {
     parsed = null;
   }
-  const map = isRecord(parsed) ? flattenScalars(parsed) : new Map<string, unknown>();
+  if (!isRecord(parsed)) {
+    if (script.exitCode !== 0) {
+      const detail = (script.stderr || script.stdout).trim();
+      const suffix = detail.length > 0 ? '：' + detail : '。';
+      return plainRepair(checkedAt, 'failed', '环境修复失败（退出码 ' + String(script.exitCode) + '）' + suffix);
+    }
+    return plainRepair(checkedAt, 'failed', '环境修复失败：修复脚本的输出不是合法 JSON 对象。', false, []);
+  }
+  const map = flattenScalars(parsed);
   const notes = readRepairNotes(map);
+  const rollback = readRepairRollback(parsed.rollback);
+  if (rollback === null) {
+    return failedRepair(checkedAt, '环境修复失败：修复脚本返回了无法识别的回滚项。', notes, [], false);
+  }
+  const reaskRequired = readBool(pick(map, ['reaskRequired', 'reask', 'mustReask'])) === true;
 
-  if (isRecord(parsed) && readBool(pick(map, ['ok', 'success'])) === false) {
+  if (parsed.ok === false) {
     const text = readString(pick(map, ['message', 'error', 'summary'])) ?? '环境修复脚本报告失败。';
-    return plainRepair(checkedAt, 'failed', '环境修复失败：' + text, false, notes);
+    return failedRepair(checkedAt, '环境修复失败：' + text, notes, rollback, reaskRequired);
+  }
+  if (parsed.ok !== true) {
+    return failedRepair(checkedAt, '环境修复失败：修复脚本没有明确报告成功（缺少 ok: true）。', notes, rollback, reaskRequired);
   }
 
-  const changesRaw = pick(map, ['changes']);
+  const changesRaw = parsed.changes;
+  if (changesRaw !== undefined && changesRaw !== null && !Array.isArray(changesRaw)) {
+    return failedRepair(checkedAt, '环境修复失败：修复脚本返回了无法识别的改动项。', notes, rollback, reaskRequired);
+  }
   if (Array.isArray(changesRaw)) {
     for (const item of changesRaw) {
-      if (isRecord(item) && readBool(item.ok) === false) {
+      if (!isRecord(item)) {
+        return failedRepair(checkedAt, '环境修复失败：修复脚本返回了无法识别的改动项。', notes, rollback, reaskRequired);
+      }
+      const itemOk = readBool(item.ok);
+      if (itemOk === false) {
         const text = readString(item.message) ?? '环境修复脚本报告失败。';
-        return plainRepair(checkedAt, 'failed', '环境修复失败：' + text, false, notes);
+        return failedRepair(checkedAt, '环境修复失败：' + text, notes, rollback, reaskRequired);
+      }
+      if (itemOk !== true) {
+        const id = readString(item.id) ?? readString(item.name) ?? '未知项';
+        return failedRepair(checkedAt, '环境修复失败：改动项 ' + id + ' 没有明确报告成功。', notes, rollback, reaskRequired);
       }
     }
   }
@@ -590,7 +806,7 @@ export async function repairSessionEnv(deps: SessionEnvDeps = {}): Promise<Sessi
   const providedMessage = readString(pick(map, ['message', 'rebootMessage']));
   const fallbackMessage = needsRestart ? '环境修复已执行，部分改动需要重启 Windows 后生效。' : '环境修复已执行。';
   const message = providedMessage ?? fallbackMessage;
-  return plainRepair(checkedAt, 'repaired', message, needsRestart, notes);
+  return plainRepair(checkedAt, 'repaired', message, needsRestart, notes, rollback, false);
 }
 
 function spawnCapture(powershellArgs: string[], timeoutMs: number): Promise<SessionEnvScriptResult> {
@@ -635,13 +851,35 @@ function quotePowerShellSingle(text: string): string {
   return "'" + text.replace(/'/g, "''") + "'";
 }
 
+function quoteWindowsArg(text: string): string {
+  if (!/[\s"]/.test(text) && text.length > 0) return text;
+  return '"' + text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+
 function defaultRunRepair(options: SessionEnvRepairOptions): Promise<SessionEnvScriptResult> {
-  const forwarded = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SESSION_ENV_SCRIPT, '-Action', 'repair'];
+  const outFile = join(tmpdir(), `evocu-repair-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.json`);
+  const errFile = `${outFile}.err`;
+  const forwarded = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SESSION_ENV_SCRIPT, '-Action', 'repair', '-ConfirmChanges'];
   if (options.frameRate !== undefined) forwarded.push('-FrameRate', String(options.frameRate));
-  const argumentList = forwarded.map(quotePowerShellSingle).join(', ');
+  const innerArgs = forwarded.map(quoteWindowsArg).join(' ');
   const command =
-    "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @(" +
-    argumentList +
-    ') -Wait -PassThru; exit $p.ExitCode';
-  return spawnCapture(['-NoProfile', '-NonInteractive', '-Command', command], 180_000);
+    `$out = ${quotePowerShellSingle(outFile)}; ` +
+    `$err = ${quotePowerShellSingle(errFile)}; ` +
+    `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList ${quotePowerShellSingle(innerArgs)} -Wait -PassThru; ` +
+    `if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out -Raw -Encoding UTF8; Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }; ` +
+    `if (Test-Path -LiteralPath $err) { $e = Get-Content -LiteralPath $err -Raw -Encoding UTF8; if ($e) { [Console]::Error.Write($e) }; Remove-Item -LiteralPath $err -Force -ErrorAction SilentlyContinue }; ` +
+    `exit $p.ExitCode`;
+  // Note: Start-Process with -Verb RunAs does not support -RedirectStandardOutput, so run a tiny elevated shim that captures stdout/stderr to temp files.
+  const shim =
+    `& powershell.exe ${forwarded.map(quotePowerShellSingle).join(' ')} 1> ${quotePowerShellSingle(outFile)} 2> ${quotePowerShellSingle(errFile)}; exit $LASTEXITCODE`;
+  const shimEncoded = Buffer.from(shim, 'utf16le').toString('base64');
+  const elevatedCommand =
+    `$out = ${quotePowerShellSingle(outFile)}; ` +
+    `$err = ${quotePowerShellSingle(errFile)}; ` +
+    `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',${quotePowerShellSingle(shimEncoded)}) -Wait -PassThru; ` +
+    `if (Test-Path -LiteralPath $out) { [Console]::Out.Write((Get-Content -LiteralPath $out -Raw -Encoding UTF8)); Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }; ` +
+    `if (Test-Path -LiteralPath $err) { $e = Get-Content -LiteralPath $err -Raw -Encoding UTF8; if ($e) { [Console]::Error.Write($e) }; Remove-Item -LiteralPath $err -Force -ErrorAction SilentlyContinue }; ` +
+    `exit $p.ExitCode`;
+  void command;
+  return spawnCapture(['-NoProfile', '-NonInteractive', '-Command', elevatedCommand], 180_000);
 }

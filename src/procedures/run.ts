@@ -33,7 +33,7 @@ export const MAX_FALLBACK = 2;
 
 export function checkArgs(procedure: Procedure, input: Record<string, unknown>): Args {
   const out: Args = {};
-  for (const key of Object.keys(input)) if (!(key in procedure.params)) throw new Error(`不认识的参数 ${key}`);
+  for (const key of Object.keys(input)) if (!Object.hasOwn(procedure.params, key)) throw new Error(`不认识的参数 ${key}`);
   for (const [name, param] of Object.entries(procedure.params)) {
     const value = input[name];
     if (value === undefined) { if (param.required) throw new Error(`缺少参数 ${name}`); continue; }
@@ -158,8 +158,10 @@ function checkWindow(procedure: DesktopProcedure, hands: Hands): void {
   }
 }
 
-const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const onAbort = () => { clearTimeout(timer); reject(signal?.reason); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
 });
 
 /**
@@ -168,15 +170,21 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
  */
 async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal): Promise<RunResult> {
   let outwardDone = false;
+  let windowChecked = false;
   // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
   // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
   if (procedure.where === 'screen' || procedure.where === 'session') await hands.act({ action: 'shot' });
+  const hasOpen = procedure.steps.some(step => 'open' in step);
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
     const outward = 'outward' in step && step.outward === true;
     try {
       if ('wait' in step) await sleep(step.wait.seconds * 1000, signal);
-      else { await hands.act(desktopInput(step, args)); if ('open' in step) checkWindow(procedure, hands); }
+      else {
+        if (!hasOpen && !windowChecked) { checkWindow(procedure, hands); windowChecked = true; }
+        await hands.act(desktopInput(step, args));
+        if ('open' in step) { checkWindow(procedure, hands); windowChecked = true; }
+      }
       if (outward) outwardDone = true;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -200,7 +208,7 @@ export async function runVersions(newest: Procedure, kept: KeptVersion[], input:
     try { args = checkArgs(procedure, input); } catch { continue; }
     const older = await runProcedure(procedure, args, driver, signal);
     if (older.ok) return { result: older, ran: procedure, fallback: { version, newest: result } };
-    if (older.outwardDone) break; // something may have gone out: no other version gets a turn
+    if (older.outwardDone) return { result: older, ran: procedure }; // something may have gone out: report outwardDone accurately
   }
   return { result, ran: newest };
 }

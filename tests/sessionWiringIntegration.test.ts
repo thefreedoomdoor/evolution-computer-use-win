@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createComputerUse } from '../src/index.ts';
 import { forgetPolicies } from '../src/policies.ts';
+import * as sp from '../src/desktop/sessionPreview.ts';
 // @ts-expect-error -- plugin/lib/routes.js is ESM JavaScript without type declarations
 import { createSettingsApi } from '../plugin/lib/routes.js';
 
@@ -119,6 +120,26 @@ test('desktop_mode session is confirm-gated; confirming starts the session and r
   assert.equal(fakes.calls.dispose, 1);
 });
 
+test('preview buffer ids carry a fresh random nonce for every started session', async (t) => {
+  const base = sp.createInMemorySessionPreviewBackend();
+  const ids: string[] = [];
+  const backend = {
+    map(request: sp.SessionPreviewMapRequest) { ids.push(request.id); return base.map(request); },
+    unmap(mapping: sp.SessionPreviewMapping) { base.unmap(mapping); },
+  };
+  const { computer, fakes } = makeComputer(t, { sessionPreviewBackend: backend });
+  await computer.previewSession(true, 60);
+  await computer.previewSession(false);
+  await waitFor(() => fakes.calls.clear.length === 1, 'first preview cleanup');
+  await computer.previewSession(true, 60);
+  await computer.previewSession(false);
+  await waitFor(() => fakes.calls.clear.length === 2, 'second preview cleanup');
+  assert.equal(ids.length, 2);
+  assert.match(ids[0], /^session_4242_\d+_[0-9a-f]{16}$/);
+  assert.match(ids[1], /^session_4242_\d+_[0-9a-f]{16}$/);
+  assert.notEqual(ids[0], ids[1]);
+});
+
 test('an app policy with mode session borrows the child session for that app', async (t) => {
   const { computer, fakes, dataDir } = makeComputer(t);
   const policyFile = join(dataDir, 'app-policies.json');
@@ -174,7 +195,7 @@ test('previewSession starts a temporary preview session when none is running and
   const shown = await computer.previewSession(true, 60);
   assert.equal(shown.visible, true);
   assert.equal(shown.running, true);
-  assert.equal(computer.desktopMode(), 'session');
+  assert.equal(computer.desktopMode(), 'off');
   assert.equal(fakes.calls.connect, 1);
 
   const hidden = await computer.previewSession(false);
@@ -185,6 +206,31 @@ test('previewSession starts a temporary preview session when none is running and
   assert.equal(computer.desktopMode(), 'off');
   assert.equal(fakes.calls.disconnect, 1);
   assert.equal(fakes.calls.dispose, 1);
+});
+
+test('a preview-only session does not expose session mode or session tools', async (t) => {
+  const { computer } = makeComputer(t);
+  const before = computer.tools();
+  await computer.previewSession(true, 60);
+  assert.equal(computer.desktopMode(), 'off');
+  assert.deepEqual(computer.tools(), before);
+  await computer.previewSession(false);
+});
+
+test('selecting session mode promotes a preview-only session and survives closing the preview', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  await computer.previewSession(true, 60);
+  assert.equal(fakes.calls.connect, 1);
+  const selected = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(selected.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(fakes.calls.connect, 1);
+  assert.equal(computer.desktopMode(), 'session');
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.visible, false);
+  assert.equal(hidden.running, true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.deepEqual(fakes.calls.clear, []);
+  assert.equal(computer.desktopMode(), 'session');
 });
 
 test('closing the preview keeps an explicit session running', async (t) => {
@@ -207,6 +253,37 @@ test('closing the preview keeps an explicit session running', async (t) => {
   assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
   await waitFor(() => fakes.calls.clear.length === 1, 'ui stop cleanup');
   assert.equal(computer.desktopMode(), 'off');
+});
+
+test('stopSessionFromUi reports not-running when no child session exists', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+  assert.equal(fakes.calls.disconnect, 0);
+  assert.equal(fakes.calls.clear.length, 0);
+});
+
+test('a new session start waits until the previous stop finishes cleanup', async (t) => {
+  const { computer, fakes } = makeComputer(t);
+  await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  fakes.host.disconnect = async () => {
+    fakes.calls.disconnect++;
+    await gate;
+  };
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
+  const startPromise = computer.call('desktop_mode', { mode: 'session', confirm: true });
+  await waitFor(() => fakes.calls.disconnect === 1, 'old session disconnect');
+  assert.equal(fakes.calls.connect, 1, 'new connect must wait for the old stop to release the host');
+  release();
+  const started = await startPromise;
+  assert.equal(started.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(fakes.calls.connect, 2);
+  await waitFor(() => fakes.calls.clear.length === 1, 'old session cleanup');
+  assert.equal(fakes.calls.clear.length, 1, 'old stop must not clear the new session record');
+  assert.deepEqual(fakes.calls.record, [4242, 4242]);
 });
 
 test('preview-hidden from the child host closes the temporary preview and stops its session', async (t) => {
@@ -377,6 +454,14 @@ test('POST /session/stop maps a thrown stop to 400 invalid-state without a raw e
   assert.deepEqual(failed, { status: 400, json: { ok: false, status: 'invalid-state', message: '子会话停止失败：子会话已经断开' } });
 });
 
+test('POST /session/stop reports 400 not-running when the active bridge says no session exists', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'evocu-session-route-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const api = createSettingsApi({ dataDir, sessionControl: { stop: async () => ({ ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' }) } });
+  const stopped = await call(route(api, '/session/stop'), { method: 'POST', body: { confirm: true } });
+  assert.deepEqual(stopped, { status: 400, json: { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。', value: { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' } } });
+});
+
 function recordingHost(events: string[], options: { gate?: Promise<void>; connectError?: Error } = {}) {
   return {
     connect: async () => {
@@ -490,7 +575,8 @@ test('stop during an in-flight start aborts it, releases the host, and creates n
   release();
   const result = await started;
   assert.equal(result.text, '没能切换：子会话启动被中止：已经收到停止请求。');
-  assert.deepEqual(events, ['connect', 'disconnect', 'dispose']);
+  // 收到停止请求时就 dispose 了宿主（挂起的 connect 立刻被拒），之后本地收尾再 disconnect + dispose 一次。
+  assert.deepEqual(events, ['connect', 'dispose', 'disconnect', 'dispose']);
   assert.deepEqual(record, []);
   assert.equal(computer.desktopMode(), 'off');
   assert.equal(existsSync(join(dataDir, 'session-control.json')), false);
@@ -565,5 +651,231 @@ test('stop and mode switch close the control bridge and log off the managed chil
   assert.deepEqual(logoffs, [4242, 4242]);
   assert.deepEqual(fakes.calls.clear, [4242, 4242]);
   assert.equal(logs.includes('已注销本次子会话（switch）：4242'), true);
+  assert.equal(computer.desktopMode(), 'off');
+});
+
+function withDeadline<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(label)), 2000); });
+  return Promise.race([promise, deadline]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+type FakeConnection = { childSessionId: number; credentialLevel: string; termServiceProcessId: number; reused: boolean };
+const connection4242 = (): FakeConnection => ({ childSessionId: 4242, credentialLevel: 'basic', termServiceProcessId: 7, reused: false });
+
+// 像真实宿主一样：第一次 connect 挂起，直到 dispose 才以「宿主已经释放」拒绝；之后的 connect 由 next 决定。
+function abortableHost(events: string[], next: () => Promise<FakeConnection>) {
+  let rejectConnect: ((error: Error) => void) | undefined;
+  let connects = 0;
+  return {
+    connect: () => {
+      events.push('connect');
+      connects += 1;
+      if (connects > 1) return next();
+      return new Promise<never>((_, reject) => { rejectConnect = reject; });
+    },
+    disconnect: async () => { events.push('disconnect'); },
+    dispose: () => {
+      events.push('dispose');
+      const reject = rejectConnect;
+      rejectConnect = undefined;
+      reject?.(new Error('子会话宿主已经释放：请重新创建。'));
+    },
+    preview: async () => ({}), status: () => ({}), getSnapshot: () => ({}), onEvent: () => () => {},
+  };
+}
+
+// 打开预览要等一会儿才回话的宿主：关闭预览排队的停止会在等待期间先跑。
+function slowPreviewHost(previewDelayMs: number) {
+  const calls = { connect: 0, disconnect: 0, dispose: 0 };
+  const host = {
+    connect: async () => { calls.connect += 1; return connection4242(); },
+    disconnect: async () => { calls.disconnect += 1; },
+    dispose: () => { calls.dispose += 1; },
+    preview: async (visible: boolean) => { if (visible) await new Promise((resolve) => setTimeout(resolve, previewDelayMs)); return {}; },
+    status: () => ({}), getSnapshot: () => ({}), onEvent: () => () => {},
+  };
+  return { host, calls };
+}
+
+test('a stop requested while host.connect is pending aborts the pending connect and the next switch starts right away', async (t) => {
+  const events: string[] = [];
+  const record: number[] = [];
+  const { computer, dataDir } = makeComputer(t, {
+    sessionHost: abortableHost(events, async () => connection4242()) as never,
+    sessionTracker: recordingTracker(record) as never,
+  });
+  const started = computer.call('desktop_mode', { mode: 'session', confirm: true });
+  await waitFor(() => events.includes('connect'), 'connect started');
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
+  const result = await withDeadline(started, '停止请求没有让挂起的 connect 结束');
+  assert.equal(result.text, '没能切换：子会话启动被中止：已经收到停止请求。');
+  // 停止请求一到就 dispose 宿主，挂起的 connect 立刻被拒；随后本地收尾再 disconnect + dispose 一次。
+  assert.deepEqual(events, ['connect', 'dispose', 'disconnect', 'dispose']);
+  assert.deepEqual(record, []);
+  assert.equal(computer.desktopMode(), 'off');
+  assert.equal(existsSync(join(dataDir, 'session-control.json')), false);
+  // 中止不是失败：没有残留的 sessionStarting，紧接着再切 session 能重新连接并落地。
+  const retried = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(retried.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(computer.desktopMode(), 'session');
+  assert.deepEqual(record, [4242]);
+  assert.deepEqual(events, ['connect', 'dispose', 'disconnect', 'dispose', 'connect']);
+});
+
+test('a stop requested while a policy-driven host.connect is pending writes no retry cooldown for the next step', async (t) => {
+  const events: string[] = [];
+  const record: number[] = [];
+  const { computer, dataDir } = makeComputer(t, {
+    sessionHost: abortableHost(events, async () => { throw new Error('connect 拒绝'); }) as never,
+    sessionTracker: recordingTracker(record) as never,
+  });
+  const policyFile = join(dataDir, 'app-policies.json');
+  writeFileSync(policyFile, JSON.stringify({ version: 1, apps: [{ match: 'app:游戏', label: '游戏', mode: 'session' }] }));
+  const beforePolicies = process.env.EVOCU_POLICIES_FILE;
+  process.env.EVOCU_POLICIES_FILE = policyFile;
+  forgetPolicies();
+  t.after(() => {
+    if (beforePolicies === undefined) delete process.env.EVOCU_POLICIES_FILE; else process.env.EVOCU_POLICIES_FILE = beforePolicies;
+    forgetPolicies();
+  });
+  await computer.call('desktop_mode', { mode: 'background' });
+  const opening = computer.call('desktop', { action: 'open', app: '游戏' }).then(
+    () => { throw new Error('停止请求之后这一步不该成功'); },
+    (error: unknown) => error as Error,
+  );
+  await waitFor(() => events.includes('connect'), 'connect started');
+  const stopped = await computer.stopSessionFromUi();
+  assert.deepEqual(stopped, { ok: true, status: 'stopped', message: '已停止子会话。' });
+  const failure = await withDeadline(opening, '停止请求没有让挂起的 connect 结束');
+  assert.equal(failure.message, '这个程序按你的设置要用 session 模式，但没能打开子会话：子会话启动被中止：已经收到停止请求。');
+  assert.deepEqual(events, ['connect', 'dispose', 'disconnect', 'dispose']);
+  // 中止不写 5 分钟冷却：下一步按策略再启动必须真的重新 connect，而不是直接拿到冷却里的中止结论。
+  await assert.rejects(
+    () => computer.call('desktop', { action: 'open', app: '游戏' }),
+    /但没能打开子会话：connect 拒绝/,
+  );
+  assert.equal(events.filter((event) => event === 'connect').length, 2);
+  assert.deepEqual(record, []);
+  assert.equal(computer.desktopMode(), 'background');
+});
+
+test('selecting session mode while a preview-only start is still connecting promotes that start', async (t) => {
+  const events: string[] = [];
+  const record: number[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { computer } = makeComputer(t, {
+    sessionHost: recordingHost(events, { gate }) as never,
+    sessionTracker: recordingTracker(record) as never,
+  });
+  const preview = computer.previewSession(true, 60);
+  await waitFor(() => events.includes('connect'), 'connect started');
+  const selected = computer.call('desktop_mode', { mode: 'session', confirm: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  const [shown, mode] = await Promise.all([preview, selected]);
+  assert.equal(shown.visible, true);
+  assert.equal(shown.running, true);
+  assert.equal(mode.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(computer.desktopMode(), 'session');
+  assert.equal(events.filter((event) => event === 'connect').length, 1);
+  assert.deepEqual(record, [4242]);
+  // 这次启动被合并成显式常驻会话：关预览不再把它停掉。
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.running, true);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(events, ['connect']);
+  assert.equal(computer.desktopMode(), 'session');
+});
+
+test('opening the preview while an explicit session start is connecting keeps it explicit', async (t) => {
+  const events: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { computer } = makeComputer(t, { sessionHost: recordingHost(events, { gate }) as never });
+  const selected = computer.call('desktop_mode', { mode: 'session', confirm: true });
+  await waitFor(() => events.includes('connect'), 'connect started');
+  const preview = computer.previewSession(true, 60);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  const [mode, shown] = await Promise.all([selected, preview]);
+  assert.equal(mode.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  assert.equal(shown.visible, true);
+  assert.equal(shown.running, true);
+  assert.equal(computer.desktopMode(), 'session');
+  // 预览请求没有把显式会话降级成预览专用：关预览后会话还在。
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.running, true);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(events, ['connect']);
+  assert.equal(computer.desktopMode(), 'session');
+});
+
+test('promoting a running preview-only session to session mode refreshes the tool table', async (t) => {
+  let changes = 0;
+  const { computer } = makeComputer(t, { onToolsChanged: () => { changes += 1; } });
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  const desktopTool = () => computer.tools().find(tool => tool.name === 'desktop');
+  // 临时预览会话不暴露桌面工具（既不是后台模式也不是 session 模式）。
+  assert.equal(desktopTool(), undefined);
+  const changesBefore = changes;
+  const selected = await computer.call('desktop_mode', { mode: 'session', confirm: true });
+  assert.equal(selected.text, '已切换到 session 模式：在独立的子会话容器里用真实输入，不占主桌面键鼠。');
+  // 转正后 revision() 变了：必须通知宿主刷新工具表，工具说明也换成 session 版。
+  assert.equal(changes, changesBefore + 1);
+  assert.match(desktopTool()!.description, /^操作用户的电脑（session 模式/);
+});
+
+test('reopening the preview while its close stop is still queued is not killed by that stop', async (t) => {
+  const { host, calls } = slowPreviewHost(30);
+  const clear: number[] = [];
+  const { computer } = makeComputer(t, { sessionHost: host as never, sessionTracker: recordingTracker([], clear) as never });
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  const hidden = await computer.previewSession(false);
+  assert.equal(hidden.visible, false);
+  // 宿主回话要 30ms：关闭排队的停止会在重开还在等宿主时先跑。
+  const reopened = computer.previewSession(true, 60);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(clear, []);
+  assert.equal(calls.disconnect, 0);
+  const result = await reopened;
+  assert.equal(result.visible, true);
+  assert.equal(result.running, true);
+  assert.equal(calls.connect, 1);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(clear, []);
+  assert.equal(calls.disconnect, 0);
+  // 再关一次才真的停掉。
+  const closed = await computer.previewSession(false);
+  assert.equal(closed.running, false);
+  await waitFor(() => clear.length === 1, 'preview-only session cleanup');
+  assert.deepEqual(clear, [4242]);
+  assert.equal(calls.disconnect, 1);
+  assert.equal(calls.dispose, 1);
+});
+
+test('closing the preview still stops the preview-only session when host.preview(false) throws', async (t) => {
+  const calls = { connect: 0, disconnect: 0, dispose: 0 };
+  const clear: number[] = [];
+  const host = {
+    connect: async () => { calls.connect += 1; return connection4242(); },
+    disconnect: async () => { calls.disconnect += 1; },
+    dispose: () => { calls.dispose += 1; },
+    preview: async (visible: boolean) => { if (!visible) throw new Error('预览通道断了'); return {}; },
+    status: () => ({}), getSnapshot: () => ({}), onEvent: () => () => {},
+  };
+  const { computer } = makeComputer(t, { sessionHost: host as never, sessionTracker: recordingTracker([], clear) as never });
+  const shown = await computer.previewSession(true, 60);
+  assert.equal(shown.visible, true);
+  await assert.rejects(() => computer.previewSession(false), /预览通道断了/);
+  // 关预览报错也要收尾：临时预览会话照常停掉、不留在后台。
+  await waitFor(() => clear.length === 1, 'preview-only session cleanup after failed close');
+  assert.deepEqual(clear, [4242]);
+  assert.equal(calls.disconnect, 1);
+  assert.equal(calls.dispose, 1);
   assert.equal(computer.desktopMode(), 'off');
 });

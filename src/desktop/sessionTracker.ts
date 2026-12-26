@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { uptime as osUptime, userInfo } from 'node:os';
 import { dirname } from 'node:path';
 
@@ -116,12 +117,16 @@ export function createSessionTracker(filePath: string, deps: SessionTrackerDeps 
       deleteFileSafe();
       return;
     }
+    const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     try {
       const dir = dirname(filePath);
       if (dir) mkdirSync(dir, { recursive: true });
-      writeFileSync(filePath, JSON.stringify(entries), 'utf8');
+      // 先写同目录临时文件再原子替换，避免写到一半崩溃留下坏 JSON 导致所有记录丢失。
+      writeFileSync(tempPath, JSON.stringify(entries), 'utf8');
+      renameSync(tempPath, filePath);
     } catch {
       // Non-fatal: tracking is best-effort.
+      try { rmSync(tempPath, { force: true }); } catch { /* ignore */ }
     }
   }
 
@@ -159,8 +164,15 @@ export function createSessionTracker(filePath: string, deps: SessionTrackerDeps 
       return [];
     }
 
+    let observed: readonly OtherSessionCandidate[] = [];
+    try {
+      observed = enumerateOther() ?? [];
+    } catch {
+      // 瞬时枚举失败不能当作“所有记录都消失了”：保留文件，下次再清理。
+      return [];
+    }
     const otherById = new Map<number, OtherSession>();
-    for (const candidate of enumerateOther() ?? []) {
+    for (const candidate of observed) {
       if (typeof candidate === 'number') {
         if (readSessionId(candidate) !== null) otherById.set(candidate, { sessionId: candidate });
         continue;
@@ -177,7 +189,8 @@ export function createSessionTracker(filePath: string, deps: SessionTrackerDeps 
         remaining.push(entry);
         continue;
       }
-      if (!otherById.has(entry.sessionId)) continue;
+      // 不在枚举里的记录保留：WTS 瞬时漏报不能导致孤儿会话永远失去追踪。
+      if (!otherById.has(entry.sessionId)) { remaining.push(entry); continue; }
       let loggedOff = false;
       try {
         loggedOff = logoff(entry.sessionId) === true;

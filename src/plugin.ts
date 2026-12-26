@@ -117,7 +117,7 @@ export async function apply(ctx: any, config: PluginConfig = {}): Promise<void> 
   const manager = await hostModule('@deepseek-ai/dsh-mcp-manager/server');
   if (manager) {
     try { await ctx.plugin(manager, managerConfig(config)); return; }
-    catch { /* the manager rejected the config or is unavailable at runtime: fall back to the old bridge */ }
+    catch (error) { process.stderr.write(`[evolution-computer-use] dsh-mcp-manager/server 注册失败，回退 dsh-mcp-client：${error instanceof Error ? error.message : String(error)}\n`); }
   }
   const mcpClientSpecifier: string = '@deepseek-ai/dsh-mcp-client';
   let bridge: any;

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAudit, detailOf, type AuditEntry } from '../src/audit.ts';
 import { DEFAULT_APPEARANCE, forgetAppearance, type AuditLogAppearance } from '../src/appearance.ts';
 import { readTraceFile } from '../src/trace/archive.ts';
+import { auditRecordToLine, encodeTrace, type AuditRecord } from '../src/trace/codec.ts';
 
 const made: string[] = [];
 function temp(name: string): string { const dir = mkdtempSync(join(tmpdir(), name)); made.push(dir); return dir; }
@@ -43,11 +46,11 @@ const traceSegmentsFor = (root: string, at: Date) => {
   return readdirSync(root).filter(name => name.startsWith(`trace-${day}.`) && (name.endsWith('.trc') || name.endsWith('.trc.gz')))
     .sort((left, right) => Number(left.match(/\.(\d+)\.trc/)?.[1] ?? 0) - Number(right.match(/\.(\d+)\.trc/)?.[1] ?? 0));
 };
-/** 一天的审计记录：新格式读 trace 段（.trc/.trc.gz），旧 JSONL 也一并读（兼容旧数据）。 */
+/** 一天的审计记录：有双写的 JSONL 就以它为准（与用户看到的导出一致），只有旧数据时才读 trace 段（.trc/.trc.gz）。 */
 const dayRows = (root: string, at: Date): Record<string, unknown>[] => {
-  const out: Record<string, unknown>[] = [];
   const legacy = join(root, dayName(at));
-  if (existsSync(legacy)) out.push(...rows(legacy));
+  if (existsSync(legacy)) return rows(legacy);
+  const out: Record<string, unknown>[] = [];
   for (const name of traceSegmentsFor(root, at)) out.push(...(readTraceFile(join(root, name)) as unknown as Record<string, unknown>[]));
   return out;
 };
@@ -346,5 +349,221 @@ test('maxLogMB: nothing is dropped while the total is under the cap', () => {
   writeFileSync(b, '{}\n', 'utf8');
   const audit = createAudit();
   assert.ok(existsSync(a), 'small recent files well under 200MB are untouched');
+  audit.close();
+});
+
+test('every record is written twice: the legacy audit-YYYY-MM-DD.jsonl and the trace segment agree', () => {
+  const s = setup();
+  const audit = createAudit();
+  audit.record(entry());
+  const legacy = join(s.root, dayName(NOON));
+  assert.ok(existsSync(legacy), '旧路径的日文件还在写（别的窗口按它读）');
+  const rowsInFile = rows(legacy);
+  assert.equal(rowsInFile.length, 1);
+  const [segment] = traceSegmentsFor(s.root, NOON);
+  const traced = readTraceFile(join(s.root, segment!));
+  assert.equal(traced.length, 1);
+  assert.equal(auditRecordToLine(traced[0]!), auditRecordToLine(rowsInFile[0] as unknown as AuditRecord), '同一时刻两边的记录一致');
+  audit.close();
+});
+
+test('a failed trace append does not advance the encoder: the next record still decodes', () => {
+  const s = setup();
+  const notes: string[] = [];
+  const audit = createAudit({ log: text => notes.push(text) });
+  audit.record(entry({ app: '微信', action: 'click' }));
+  const [segment] = traceSegmentsFor(s.root, NOON);
+  const tracePath = join(s.root, segment!);
+  const backup = join(s.root, 'trace-backup.bin');
+  renameSync(tracePath, backup);
+  mkdirSync(tracePath); // 同名目录占位：追加必然失败
+  audit.record(entry({ app: '记事本', action: 'type', key: 'x', text: '你好' }));
+  assert.ok(notes.some(text => text.startsWith('审计没写进去')), '失败只记日志：' + notes.join(' / '));
+  rmSync(tracePath, { recursive: true });
+  renameSync(backup, tracePath);
+  audit.record(entry({ app: '记事本', action: 'key', key: 'Enter' }));
+  const traced = readTraceFile(tracePath);
+  assert.deepEqual(traced.map(record => record.action), ['click', 'key'], '写失败的那条不占编码器状态，下一条接着能解码');
+  assert.equal(rows(join(s.root, dayName(NOON))).length, 3, '三条都还在旧 JSONL 里，一条不丢');
+  audit.close();
+});
+
+test('a trace segment number taken by another process is skipped, not overwritten', () => {
+  const s = setup();
+  const audit = createAudit();
+  const day = '2026-11-24';
+  const taken = join(s.root, 'trace-' + day + '.1.trc');
+  const real = fs.openSync;
+  let tripped = false;
+  fs.openSync = function (path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number {
+    if (!tripped && String(path) === taken && flags === 'wx') {
+      tripped = true;
+      real.call(fs, taken, 'w'); // 另一个进程抢先建了 1 号
+      return real.call(fs, taken, flags, mode);
+    }
+    return real.call(fs, path, flags, mode);
+  } as typeof fs.openSync;
+  syncBuiltinESMExports();
+  try { audit.record(entry()); }
+  finally { fs.openSync = real; syncBuiltinESMExports(); }
+  assert.equal(tripped, true, '确实撞上了 1 号');
+  assert.deepEqual(traceSegmentsFor(s.root, NOON), ['trace-' + day + '.1.trc', 'trace-' + day + '.2.trc']);
+  assert.equal(readFileSync(taken, 'utf8'), '', '1 号还是别人的空段，没被覆盖');
+  assert.equal(readTraceFile(join(s.root, 'trace-' + day + '.2.trc')).length, 1, '自己写进 2 号段');
+  assert.equal(rows(join(s.root, dayName(NOON))).length, 1);
+  audit.close();
+});
+
+test('pruneShots keeps screenshots that are still referenced; only unreferenced oldest ones are dropped', () => {
+  const s = setup({ auditLog: { retentionDays: 36500, maxScreenshotsMB: 20 } });
+  mkdirSync(join(s.root, 'shots'), { recursive: true });
+  const keep = '20260101-000000-000-1.png';
+  const drop = '20260102-000000-000-2.png';
+  writeFileSync(join(s.root, 'shots', keep), Buffer.alloc(11 * 1024 * 1024));
+  writeFileSync(join(s.root, 'shots', drop), Buffer.alloc(11 * 1024 * 1024));
+  writeFileSync(join(s.root, 'audit-2026-01-01.jsonl'),
+    JSON.stringify({ at: '2026-01-01T10:00:00.000+08:00', shot: 'shots/' + keep, app: '微信' }) + '\n', 'utf8');
+  createAudit();
+  assert.ok(existsSync(join(s.root, 'shots', keep)), '被旧日 JSONL 引用的截图不删');
+  assert.ok(!existsSync(join(s.root, 'shots', drop)), '没被引用的最旧截图让位');
+});
+
+test('sweepBlobs keeps blobs referenced by broken trace lines, and gives up entirely when a segment cannot be read', () => {
+  const s = setup({ auditLog: { retentionDays: 36500, maxScreenshotsMB: 20 } });
+  mkdirSync(join(s.root, 'shots', 'blobs'), { recursive: true });
+  const kept = join(s.root, 'shots', 'blobs', 'aaaaaaaaaaaaaaaa.png');
+  const loose = join(s.root, 'shots', 'blobs', 'bbbbbbbbbbbbbbbb.png');
+  writeFileSync(kept, Buffer.from([1, 2, 3]));
+  writeFileSync(loose, Buffer.from([4, 5, 6]));
+  writeFileSync(join(s.root, 'trace-2026-12-01.1.trc'),
+    '{"t":"h","v":1}\n{"bad json ...,"shot":"shots/blobs/aaaaaaaaaaaaaaaa.png"\n', 'utf8');
+  createAudit();
+  assert.ok(existsSync(kept), '坏行里提到的 blob 不删');
+  assert.ok(!existsSync(loose), '没人引用的 blob 删掉');
+
+  const broken = setup({ auditLog: { retentionDays: 36500, maxScreenshotsMB: 20 } });
+  mkdirSync(join(broken.root, 'shots', 'blobs'), { recursive: true });
+  const loose2 = join(broken.root, 'shots', 'blobs', 'cccccccccccccccc.png');
+  writeFileSync(loose2, Buffer.from([7, 8, 9]));
+  const oldShot = join(broken.root, 'shots', '20261101-000000-000-1.png');
+  writeFileSync(oldShot, Buffer.alloc(21 * 1024 * 1024));
+  writeFileSync(join(broken.root, 'trace-2026-12-01.1.trc.gz'), Buffer.from('not gzip at all'));
+  const notes: string[] = [];
+  createAudit({ log: text => notes.push(text) });
+  assert.ok(existsSync(loose2), '有段解压失败就不知道谁被引用：整次不回收 blob');
+  assert.ok(existsSync(oldShot), '同样不删任何截图');
+  assert.ok(notes.some(text => text.startsWith('审计引用读不出来：')), '失败要留日志：' + notes.join(' / '));
+});
+
+const traceDay = (at: Date) => `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+/** 造一段可直接 encodeTrace 的记录（全部字段齐全，时间戳本地 ISO 带偏移）。 */
+function traceRecords(at: Date, count: number, action = 'click'): AuditRecord[] {
+  const off = -at.getTimezoneOffset();
+  const sign = off >= 0 ? '+' : '-';
+  const abs = Math.abs(off);
+  const stamp = (date: Date) => `${traceDay(date)}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}.${String(date.getMilliseconds()).padStart(3, '0')}${sign}${two(Math.floor(abs / 60))}:${two(abs % 60)}`;
+  return Array.from({ length: count }, (_, i) => ({
+    at: stamp(new Date(at.getTime() + i * 1000)),
+    session: 's', turn: 1, tool: 'desktop', action, app: '微信', exe: '', title: '',
+    x: null, y: null, x2: null, y2: null, double: false, right: false, key: '', modifiers: [],
+    text: '', direction: '', seconds: 0, ok: true, result: '', reason: '', shot: '',
+  }));
+}
+
+test('maxEntries never drops a corrupted or half-written trace segment, only trims confirmed-clean old ones', () => {
+  const s = setup({ auditLog: { maxEntries: 100, retentionDays: 365 } });
+  const at = new Date();
+  const day = traceDay(at);
+  // 最早的 1 号段是坏段（有效前缀 + 写到一半的半行），后两段各 60 步：可读的共 120 步，超 20。
+  const corrupt = join(s.root, `trace-${day}.1.trc`);
+  const corruptBody = encodeTrace(traceRecords(at, 10)).slice(0, -12);
+  writeFileSync(corrupt, corruptBody, 'utf8');
+  const second = join(s.root, `trace-${day}.2.trc`);
+  writeFileSync(second, encodeTrace(traceRecords(at, 60)), 'utf8');
+  const third = join(s.root, `trace-${day}.3.trc`);
+  writeFileSync(third, encodeTrace(traceRecords(at, 60)), 'utf8');
+  const audit = createAudit();
+  assert.ok(existsSync(corrupt), '损坏/半行段永远不删');
+  assert.equal(readFileSync(corrupt, 'utf8'), corruptBody, '坏段字节原样保留');
+  assert.equal(readTraceFile(second).length, 40, '只从确认干净的旧段裁掉超出的 20 步');
+  assert.equal(readTraceFile(third).length, 60, '干净的新段没被动过');
+  audit.close();
+});
+
+test('maxEntries keeps the active trace segment and keeps appending to it after older segments are trimmed', () => {
+  const s = setup({ auditLog: { maxEntries: 100, retentionDays: 365 } });
+  const audit = createAudit();
+  const at = new Date();
+  const day = traceDay(at);
+  audit.record(entry({ at, action: 'click' }));
+  audit.record(entry({ at: new Date(at.getTime() + 1), action: 'key', key: 'a' }));
+  const active = `trace-${day}.1.trc`;
+  assert.deepEqual(traceSegmentsFor(s.root, at), [active]);
+  // 两个干净的旧段，各 100 步：加活跃段 2 步共 202 步，超 102。
+  writeFileSync(join(s.root, `trace-${day}.2.trc`), encodeTrace(traceRecords(at, 100, 'open')), 'utf8');
+  writeFileSync(join(s.root, `trace-${day}.3.trc`), encodeTrace(traceRecords(at, 100, 'open')), 'utf8');
+  const realNow = Date.now;
+  Date.now = () => realNow() + 120_000; // 触发每分钟一次的 clean()
+  try { audit.record(entry({ at: new Date(at.getTime() + 2), action: 'press', key: 'Enter' })); }
+  finally { Date.now = realNow; }
+  assert.ok(existsSync(join(s.root, active)), '活跃热段不参与删除');
+  assert.ok(!existsSync(join(s.root, `trace-${day}.2.trc`)), '旧段 2 先让位');
+  assert.equal(readTraceFile(join(s.root, active)).length, 3, '活跃段 3 步都能解码');
+  audit.record(entry({ at: new Date(at.getTime() + 3), action: 'click' }));
+  assert.equal(readTraceFile(join(s.root, active)).length, 4, '裁剪之后仍继续写进同一个活跃段');
+  assert.deepEqual(traceSegmentsFor(s.root, at), [active, `trace-${day}.3.trc`], '不因裁剪另起新段');
+  audit.close();
+});
+
+test('a failed trace append truncates the half line it left, so the next good record still decodes', () => {
+  const s = setup();
+  const notes: string[] = [];
+  const audit = createAudit({ log: text => notes.push(text) });
+  const at = new Date();
+  audit.record(entry({ at, action: 'click' }));
+  const [segment] = traceSegmentsFor(s.root, at);
+  const tracePath = join(s.root, segment!);
+  const before = readFileSync(tracePath, 'utf8');
+  const realAppend = fs.appendFileSync;
+  let tripped = false;
+  fs.appendFileSync = function (path: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: fs.WriteFileOptions): void {
+    if (!tripped && String(path) === tracePath) {
+      tripped = true;
+      realAppend.call(fs, tracePath, '["a",12,1,"half', 'utf8'); // 只写进半行就失败
+      throw new Error('disk full');
+    }
+    realAppend.call(fs, path, data, options);
+  };
+  syncBuiltinESMExports();
+  try { audit.record(entry({ at: new Date(at.getTime() + 1), action: 'type', key: 'x', text: '你好' })); }
+  finally { fs.appendFileSync = realAppend; syncBuiltinESMExports(); }
+  assert.ok(tripped, '追加失败路径跑到了');
+  assert.ok(notes.some(text => text.startsWith('审计没写进去')), '失败只记日志：' + notes.join(' / '));
+  assert.equal(readFileSync(tracePath, 'utf8'), before, '半行被截回上一条完整帧');
+  audit.record(entry({ at: new Date(at.getTime() + 2), action: 'key', key: 'Enter' }));
+  assert.deepEqual(readTraceFile(tracePath).map(record => record.action), ['click', 'key'], '下一条好记录接在干净边界后');
+  audit.close();
+});
+
+test('a first trace append that fails leaves no empty segment behind', () => {
+  const s = setup();
+  const audit = createAudit();
+  const at = new Date();
+  const day = traceDay(at);
+  const tracePath = join(s.root, `trace-${day}.1.trc`);
+  const realAppend = fs.appendFileSync;
+  let tripped = false;
+  fs.appendFileSync = function (path: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: fs.WriteFileOptions): void {
+    if (!tripped && String(path) === tracePath) { tripped = true; throw new Error('disk full'); }
+    realAppend.call(fs, path, data, options);
+  };
+  syncBuiltinESMExports();
+  try { audit.record(entry({ at, action: 'click' })); }
+  finally { fs.appendFileSync = realAppend; syncBuiltinESMExports(); }
+  assert.ok(tripped, '追加失败路径跑到了');
+  assert.deepEqual(traceSegmentsFor(s.root, at), [], 'claimTraceSegment 建的空段已清理');
+  audit.record(entry({ at: new Date(at.getTime() + 1), action: 'key', key: 'a' }));
+  assert.deepEqual(traceSegmentsFor(s.root, at), [`trace-${day}.1.trc`], '下一条记录重新拿号，只留一个干净段');
+  assert.equal(readTraceFile(join(s.root, `trace-${day}.1.trc`)).length, 1);
   audit.close();
 });

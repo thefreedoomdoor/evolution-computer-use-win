@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, uptime as osUptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -247,7 +247,7 @@ test('cleanupOrphanedSessions：logoff 抛错当做失败并保留记录', (t) =
   assert.deepEqual(tracker.cleanupOrphanedSessions(() => [32], () => true), [32]);
 });
 
-test('cleanupOrphanedSessions：不在枚举里的记录直接丢弃且不调 logoff', (t) => {
+test('cleanupOrphanedSessions：不在枚举里的记录保留且不调 logoff', (t) => {
   const file = tempFile(t);
   writeEntries(file, [
     { sessionId: 41, bootTimeUtc: TEST_BOOT },
@@ -260,7 +260,20 @@ test('cleanupOrphanedSessions：不在枚举里的记录直接丢弃且不调 lo
   );
   assert.deepEqual(cleaned, [42]);
   assert.deepEqual(calls, [42]);
-  assert.equal(existsSync(file), false);
+  assert.deepEqual(readEntries(file), [{ sessionId: 41, bootTimeUtc: TEST_BOOT }]);
+});
+
+test('cleanupOrphanedSessions：枚举瞬时失败时保留所有记录', (t) => {
+  const file = tempFile(t);
+  writeEntries(file, [{ sessionId: 43, bootTimeUtc: TEST_BOOT }]);
+  const calls: number[] = [];
+  const cleaned = createSessionTracker(file, fixedDeps()).cleanupOrphanedSessions(
+    () => { throw new Error('WTS 枚举失败'); },
+    (id) => { calls.push(id); return true; },
+  );
+  assert.deepEqual(cleaned, []);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(readEntries(file), [{ sessionId: 43, bootTimeUtc: TEST_BOOT }]);
 });
 
 test('cleanupOrphanedSessions：没有记录时不枚举、直接删空文件', (t) => {
@@ -390,6 +403,14 @@ test('recordSession：文件写不进去也不抛错（best effort）', (t) => {
   const dir = tempDir(t);
   const tracker = createSessionTracker(dir, fixedDeps());
   assert.doesNotThrow(() => tracker.recordSession(7));
+});
+
+test('recordSession：先写同目录临时文件再原子替换，不留下临时文件', (t) => {
+  const file = tempFile(t);
+  const tracker = createSessionTracker(file, fixedDeps());
+  tracker.recordSession(44);
+  assert.deepEqual(readEntries(file), [{ sessionId: 44, bootTimeUtc: TEST_BOOT }]);
+  assert.deepEqual(readdirSync(join(file, '..')).filter((name) => name.endsWith('.tmp')), []);
 });
 
 test('完整流程：recordSession → cleanupOrphanedSessions → 文件清空', (t) => {

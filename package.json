@@ -33,7 +33,11 @@
   "files": [
     "lib",
     "scripts",
+    "scripts/fetch-chromium.mjs",
+    "scripts/uninstall-cleanup.ps1",
+    "scripts/build-installer.ps1",
     "plugin",
+    "vendor",
     "src/desktop/win32.ps1",
     "README.md",
     "README.en.md",
@@ -74,6 +78,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test",
     "start": "node --experimental-strip-types --disable-warning=ExperimentalWarning src/cli.ts",
+    "fetch:chromium": "node scripts/fetch-chromium.mjs",
+    "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
+    "cleanup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-cleanup.ps1 -DryRun",
     "prepack": "npm run typecheck && npm run build"
   },
   "devDependencies": {

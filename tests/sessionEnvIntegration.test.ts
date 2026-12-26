@@ -60,6 +60,7 @@ function makeReport(): SessionEnvReport {
       ready: false,
       findings: [{ code: 'childSessionsDisabled', level: 'warn', message: '子会话还没启用。', repairable: true }],
       guidance: ['先征得用户同意，再运行子会话环境修复。'],
+      fallbackModes: ['background', 'l3'],
       summary: '子会话环境还没准备好。',
     },
     snapshot: null,
@@ -75,6 +76,7 @@ function makeReadyReport(): SessionEnvReport {
       ready: true,
       findings: [{ code: 'childSessionsEnabled', level: 'ok', message: '子会话已启用。' }],
       guidance: [],
+      fallbackModes: [],
       summary: '子会话环境已就绪。',
     },
     snapshot: null,
@@ -96,7 +98,7 @@ function projection(report: SessionEnvReport) {
 
 const repaired: SessionEnvRepairResult = {
   ok: true, status: 'repaired', message: '已修复，请重启。', needsRestart: true,
-  notes: ['已写入修复项'], checkedAt: '2026-12-16T00:00:02.000Z',
+  notes: ['已写入修复项'], rollback: [], reaskRequired: false, checkedAt: '2026-12-16T00:00:02.000Z',
 };
 
 function fakeSessionEnv(report: SessionEnvReport, result: SessionEnvRepairResult = repaired) {

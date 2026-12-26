@@ -163,6 +163,36 @@ test('child-session-launch.ps1: every helper it starts is created hidden (no Pow
   assert.equal(/Start-Process[^\n]*-Verb RunAs[^\n]*-WindowStyle Hidden/.test(SCRIPT_SOURCE), true);
 });
 
+test('child-session-launch.ps1: the hello key is handed over a SYSTEM/Administrators-only pipe, never a same-user file', () => {
+  assert.equal(SCRIPT_SOURCE.includes('HandoffJob'), false);
+  assert.equal(SCRIPT_SOURCE.includes('child-session-handoff.json'), false);
+  assert.equal(SCRIPT_SOURCE.includes("$script:HandoffPipePrefix = 'EvolutionCuSessionHandoff-'"), true);
+  assert.equal(SCRIPT_SOURCE.includes("'-HandoffPipe'"), true);
+  assert.equal(SCRIPT_SOURCE.includes('function New-HandoffPipe'), true);
+  assert.equal(SCRIPT_SOURCE.includes('function Test-HandoffPipeClient'), true);
+  assert.equal(SCRIPT_SOURCE.includes('GetNamedPipeClientProcessId'), true);
+  assert.equal(SCRIPT_SOURCE.includes('PipeAccessRule'), true);
+  assert.equal(SCRIPT_SOURCE.includes('PipeAccessRights]::FullControl'), true);
+  assert.equal(SCRIPT_SOURCE.includes('NamedPipeServerStream'), true);
+  assert.equal(SCRIPT_SOURCE.includes('NamedPipeClientStream'), true);
+});
+
+test('child-session-launch.ps1: the staging directory is verified by owner, protected DACL, reparse point and a pinned script hash', () => {
+  assert.equal(SCRIPT_SOURCE.includes('function Test-ReparsePointInPath'), true);
+  assert.equal(SCRIPT_SOURCE.includes('AreAccessRulesProtected'), true);
+  assert.equal(SCRIPT_SOURCE.includes('GetOwner([System.Security.Principal.SecurityIdentifier]).Value'), true);
+  assert.equal(SCRIPT_SOURCE.includes("SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))"), true);
+  assert.equal(SCRIPT_SOURCE.includes('param([string]$ScriptPath, [string]$ExpectedSha256)'), true);
+  assert.equal(SCRIPT_SOURCE.includes('New-PrivilegedStage -ScriptPath $script:ScriptPath -ExpectedSha256 $baselineHash'), true);
+  assert.equal(SCRIPT_SOURCE.includes('The session launcher script changed before it could be staged.'), true);
+  assert.equal(SCRIPT_SOURCE.includes('The session launcher script could not be hashed.'), true);
+  assert.equal(SCRIPT_SOURCE.includes('The session launcher could not create the handoff pipe.'), true);
+  assert.equal(SCRIPT_SOURCE.includes("StartsWith($stageRoot + '\\'"), true);
+  const protect = SCRIPT_SOURCE.slice(SCRIPT_SOURCE.indexOf('function Protect-PrivilegedDirectory'), SCRIPT_SOURCE.indexOf('function Get-PrivilegedStageRoot'));
+  assert.equal(protect.includes('catch'), false);
+  assert.equal(protect.includes('SetOwner'), true);
+});
+
 // --- pure contract helpers ---------------------------------------------------
 
 test('shouldKeepDirectLaunch: guard truth table', () => {
@@ -228,7 +258,6 @@ test('buildSessionLaunchArgs: exact argument order and optional flags', () => {
   const got = buildSessionLaunchArgs(
     { sessionId: 42, helperPath: 'C:\\x\\win32.ps1', workDir: 'C:\\work', timeoutMs: 120000, helperArgs: ['--foo', 'bar'] },
     'evolution-cu-session-abc',
-    'deadbeef',
     'C:\\stage',
   );
   assert.deepEqual(got, [
@@ -242,8 +271,7 @@ test('buildSessionLaunchArgs: exact argument order and optional flags', () => {
     '42',
     '-Pipe',
     'evolution-cu-session-abc',
-    '-Key',
-    'deadbeef',
+    '-KeyStdin',
     '-HelperPath',
     'C:\\x\\win32.ps1',
     '-StageDir',
@@ -255,11 +283,24 @@ test('buildSessionLaunchArgs: exact argument order and optional flags', () => {
     '-HelperArgs',
     '--foo bar',
   ]);
-  const bare = buildSessionLaunchArgs({ sessionId: 1, helperPath: 'h.ps1', timeoutMs: 1500 }, 'p', 'k', 's');
+  const bare = buildSessionLaunchArgs({ sessionId: 1, helperPath: 'h.ps1', timeoutMs: 1500 }, 'p', 's');
   assert.equal(bare.includes('-WorkDir'), false);
   assert.equal(bare.includes('-HelperArgs'), false);
+  assert.equal(bare.includes('-Key'), false);
   assert.equal(bare[bare.indexOf('-WaitSeconds') + 1], '2');
-  assert.equal(bare[bare.indexOf('-WaitSeconds') - 16], '-NoProfile');
+  assert.equal(bare[0], '-NoProfile');
+});
+
+test('buildSessionLaunchArgs: the hello key never appears on the command line', () => {
+  const helloKey = 'ab'.repeat(SESSION_HELLO_KEY_BYTES);
+  const got = buildSessionLaunchArgs(
+    { sessionId: 9, helperPath: 'C:\\x\\win32.ps1', workDir: 'C:\\work', timeoutMs: 9000, helperArgs: ['a'] },
+    'evolution-cu-session-xyz',
+    'C:\\stage',
+  );
+  assert.equal(got.includes(helloKey), false);
+  assert.equal(got.includes('-Key'), false);
+  assert.equal(got[got.indexOf('-KeyStdin') + 1], '-HelperPath');
 });
 
 // --- named pipe handshake (real Windows named pipe) --------------------------
@@ -458,9 +499,10 @@ test('deliverSessionHelper: real named pipe round trip (mock launcher sends hell
   const result = await deliverSessionHelper(
     { sessionId: 7, helperPath: 'C:\\x\\win32.ps1', stageDir: stage, timeoutMs: 5000, helloTimeoutMs: 5000 },
     {
-      runLauncher: async (args: string[]) => {
+      runLauncher: async (args: string[], _timeoutMs: number, helloKey: string) => {
         const pipeName = args[args.indexOf('-Pipe') + 1]!;
-        const helloKey = args[args.indexOf('-Key') + 1]!;
+        assert.equal(args.includes(helloKey), false);
+        assert.equal(args.includes('-Key'), false);
         socket = await connectPipe('\\\\.\\pipe\\' + pipeName);
         socket.write(JSON.stringify({ hello: helloKey }) + '\n');
         return {
@@ -547,4 +589,71 @@ test('runElevatedLaunchLadder: falls through to the unelevated tier last, then r
   assert.equal(failed.uacCancelled, true);
   assert.equal(failed.message, 'user cancelled');
   assert.equal(failed.attempts.length, 4);
+});
+
+// --- privileged staging + handoff pipe guard (real PowerShell, temporary directories) ---
+
+const STAGE_GUARD_FIXTURE = fileURLToPath(new URL('./fixtures/sessionStageGuard.ps1', import.meta.url));
+
+test('privileged staging guard: owner, protected DACL, deny ACE, reparse point, pinned hash, pipe DACL and client guard', { skip: WINDOWS_ONLY }, () => {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STAGE_GUARD_FIXTURE, '-ScriptPath', SCRIPT_PATH], { encoding: 'utf8', timeout: 240000 });
+  if (result.error) throw result.error;
+  assert.equal(result.stderr.trim(), '');
+  assert.equal(result.status, 0, result.stdout);
+  const values = new Map<string, string>();
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (line.length === 0) continue;
+    const at = line.indexOf('=');
+    assert.notEqual(at, -1, 'unexpected fixture line: ' + line);
+    values.set(line.slice(0, at), line.slice(at + 1));
+  }
+  const read = (key: string): string => {
+    const value = values.get(key);
+    assert.notEqual(value, undefined, 'missing fixture key: ' + key);
+    return value as string;
+  };
+  const admin = read('ADMIN') === 'True';
+  // Rejection paths hold for both a standard user and an elevated shell.
+  assert.equal(read('TEST_DEFAULT'), 'False');
+  assert.equal(read('TEST_FOREIGN'), 'False');
+  assert.equal(read('TEST_DENY'), 'False');
+  assert.equal(read('TEST_REPARSE'), 'False');
+  assert.equal(read('REPARSE_CHILD'), 'False');
+  assert.equal(read('REPARSE_CLEAN'), 'True');
+  assert.equal(read('STAGE_PATH_REPARSE'), 'False');
+  assert.equal(read('STAGE_PATH_PLAIN'), 'True');
+  assert.equal(read('PROTECT_EMPTY_THROWS'), 'True');
+  assert.equal(read('PROTECT_MISSING_THROWS'), 'True');
+  assert.equal(read('REPARSE_PROGRAMDATA_THROWS'), 'True');
+  assert.equal(read('PREEXISTING_THROWS'), 'True');
+  assert.equal(read('HASH_LENGTH'), '64');
+  assert.equal(read('STAGE_WRONG_HASH_NULL'), 'True');
+  assert.equal(read('STAGE_BAD_FORMAT_NULL'), 'True');
+  assert.equal(read('STAGE_EMPTY_HASH_NULL'), 'True');
+  assert.equal(read('STAGE_TAMPER_NULL'), 'True');
+  assert.equal(read('TRUSTED_OUTSIDE_NULL'), 'True');
+  assert.equal(read('PIPE_CREATE'), 'True');
+  assert.equal(read('PIPE_PROTECTED'), 'True');
+  assert.equal(read('PIPE_RULES'), 'S-1-5-18,S-1-5-32-544');
+  assert.equal(read('PIPE_GUARD_NULL'), 'False');
+  assert.equal(read('PIPE_GUARD_ZERO'), 'False');
+  // The positive paths need an elevated token: a standard user can neither own a
+  // SYSTEM/Administrators directory nor open a pipe that only they may use.
+  if (admin) {
+    assert.equal(read('CLEAN_OWNER'), 'S-1-5-32-544');
+    assert.equal(read('TEST_CLEAN'), 'True');
+    assert.equal(read('STAGE_ROOT_OK'), 'True');
+    assert.equal(read('STAGE_ROOT_TEST'), 'True');
+    assert.equal(read('STAGE_OK'), 'True');
+    assert.equal(read('STAGE_HASH'), read('STAGE_STAGED_HASH'));
+    assert.equal(read('STAGE_DIR_TEST'), 'True');
+    assert.equal(read('PIPE_CLIENT_CONNECTED'), 'True');
+    assert.equal(read('PIPE_GUARD_SELF'), 'True');
+    assert.equal(read('PIPE_GUARD_OTHER'), 'False');
+  } else {
+    assert.equal(read('TEST_CLEAN'), 'False');
+    assert.equal(read('STAGE_ROOT_OK'), 'False');
+    assert.equal(read('STAGE_OK'), 'False');
+    assert.equal(read('PIPE_CLIENT_CONNECTED'), 'False');
+  }
 });

@@ -166,6 +166,23 @@ test('a refused foreground switch records background, the mode that is actually 
   assert.equal(savedMode(dataDir), 'background', 'the file never claims a mode the user refused');
 });
 
+test('a startup apply that falls back to background keeps the saved choice on disk', async t => {
+  const { computer, dataDir } = harness(t, { refuseForeground: '用户拒绝了管理员权限' });
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(await computer.setDesktopMode('foreground', { remember: false }), '用户拒绝了管理员权限');
+  assert.equal(computer.desktopMode(), 'background');
+  assert.equal(savedMode(dataDir), 'foreground', 'the saved choice survives a failed startup apply');
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'foreground');
+});
+
+test('a startup apply that succeeds leaves the saved choice untouched', async t => {
+  const { computer, dataDir } = harness(t);
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(await computer.setDesktopMode('foreground', { remember: false }), undefined);
+  assert.equal(computer.desktopMode(), 'foreground');
+  assert.equal(savedMode(dataDir), 'foreground');
+});
+
 test('at startup the settings page saved mode wins over the --desktop flag and a missing or broken file falls back to it', t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'computer-mode-saved-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));

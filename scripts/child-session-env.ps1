@@ -4,7 +4,8 @@
 #                  If the process is not elevated it exits 1 with a message on stderr.
 param(
     [string]$Action = 'probe',
-    [int]$FrameRate = 60
+    [int]$FrameRate = 60,
+    [switch]$ConfirmChanges
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,9 @@ $script:PolicyKey = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 $script:TermServiceParamsKey = 'SYSTEM\CurrentControlSet\Services\TermService\Parameters'
 $script:LsaKey = 'SYSTEM\CurrentControlSet\Control\Lsa'
 $script:PasswordLessKey = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
+$script:LogonUiKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+$script:ManagedCredentialTarget = 'evolution-cu/child-session/localhost'
+$script:ManagedCredentialSubKey = 'Software\Microsoft\Windows\CurrentVersion\Credentials\evolution-cu\child-session\localhost'
 $script:HardwareGpuValue = 'bEnumerateHWBeforeSW'
 $script:AvcHardwareEncodeValue = 'AVCHardwareEncodePreferred'
 $script:ImageQualityValue = 'ImageQuality'
@@ -96,6 +100,28 @@ public static class ChildEnvNative
     public static extern bool GetProductInfo(int dwOSMajorVersion, int dwOSMinorVersion, int dwSpMajorVersion, int dwSpMinorVersion, out uint pdwReturnedProductType);
     [DllImport("slc.dll", CharSet = CharSet.Unicode)]
     public static extern int SLGetWindowsInformationDWORD(string pwszValueName, out uint pdwValue);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credentialPtr);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredDeleteW(string target, uint type, uint flags);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern void CredFree(IntPtr buffer);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIALW {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
 
     public static bool HasExport(IntPtr module, string name)
     {
@@ -131,6 +157,31 @@ public static class ChildEnvNative
         try { uint value; int hr = SLGetWindowsInformationDWORD("TerminalServices-RemoteConnectionManager-AllowRemoteConnections", out value); if (hr == 0) return unchecked((int)value); } catch { }
         return -1;
     }
+
+    public static bool HasCredential(string target)
+    {
+        IntPtr ptr;
+        if (!CredReadW(target, 1, 0, out ptr)) return false;
+        CredFree(ptr);
+        return true;
+    }
+
+    public static string ReadCredentialUserName(string target)
+    {
+        IntPtr ptr;
+        if (!CredReadW(target, 1, 0, out ptr)) return null;
+        try {
+            CREDENTIALW cred = (CREDENTIALW)Marshal.PtrToStructure(ptr, typeof(CREDENTIALW));
+            return cred.UserName ?? "";
+        } finally {
+            CredFree(ptr);
+        }
+    }
+
+    public static bool DeleteCredential(string target)
+    {
+        return CredDeleteW(target, 1, 0);
+    }
 }
 '@
     Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
@@ -143,6 +194,102 @@ function Test-IsAdministrator {
         return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
     } catch {
         return $false
+    }
+}
+
+function ConvertTo-LogonProviderKind {
+    param([string]$Provider)
+    if ([string]::IsNullOrWhiteSpace($Provider)) { return 'missing' }
+    $normalized = $Provider.Trim().ToLowerInvariant()
+    switch ($normalized) {
+        '{60b78e88-ead8-445c-9cfd-0b87f74ea6cd}' { return 'password' }
+        '{d6886603-9d2f-4eb2-b667-1971041fa96b}' { return 'hello-ngc' }
+        '{cb82ea12-9f71-446d-89e1-8d0924e1256e}' { return 'hello-pin' }
+        '{2135f72a-90b5-4ed3-a7f1-8bb705ac276a}' { return 'picture' }
+        '{8af662bf-65a0-4d0a-a540-a338a999d36f}' { return 'face' }
+        '{bec09223-b018-416d-a0ac-523971b639f5}' { return 'biometric' }
+        default { return 'other' }
+    }
+}
+
+function Get-AccountInfo {
+    $provider = Get-RegistryString $script:LogonUiKey 'LastLoggedOnProvider'
+    $lastUser = Get-RegistryString $script:LogonUiKey 'LastLoggedOnUser'
+    $kind = ConvertTo-LogonProviderKind $provider
+    $domain = $env:USERDOMAIN
+    $computer = $env:COMPUTERNAME
+    $identityName = ''
+    try { $identityName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { $identityName = '' }
+    $accountType = 'local'
+    if ($null -ne $domain -and $domain -eq 'AzureAD') { $accountType = 'entra' }
+    elseif ($null -ne $lastUser -and $lastUser -match '^(?i)AzureAD\\') { $accountType = 'entra' }
+    elseif ($null -ne $domain -and $domain -eq 'MicrosoftAccount') { $accountType = 'microsoft' }
+    elseif ($null -ne $lastUser -and $lastUser -match '^(?i)MicrosoftAccount\\') { $accountType = 'microsoft' }
+    elseif ($null -ne $identityName -and $identityName -match '^(?i)MicrosoftAccount\\') { $accountType = 'microsoft' }
+    elseif ($null -ne $domain -and $null -ne $computer -and $domain -ne $computer) { $accountType = 'domain' }
+    $accountName = $lastUser
+    if ([string]::IsNullOrWhiteSpace($accountName)) {
+        if ($null -ne $domain -and $null -ne $env:USERNAME) { $accountName = $domain + '\' + $env:USERNAME }
+    }
+    $helloPinConfigured = $null
+    if ($kind -eq 'hello-ngc' -or $kind -eq 'hello-pin') { $helloPinConfigured = $true }
+    elseif ($kind -eq 'password' -or $kind -eq 'picture' -or $kind -eq 'face' -or $kind -eq 'biometric') { $helloPinConfigured = $false }
+    return [ordered]@{
+        accountType = $accountType
+        accountName = $accountName
+        lastLoggedOnProvider = $provider
+        lastLogonProviderKind = $kind
+        helloPinConfigured = $helloPinConfigured
+    }
+}
+
+function Get-CurrentUserKeyState {
+    param([string]$SubKey)
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $false)
+        if ($null -eq $key) { return 'missing' }
+        if ($key.SubKeyCount -eq 0 -and $key.ValueCount -eq 0) { return 'empty' }
+        return 'present'
+    } catch {
+        return 'unknown'
+    } finally {
+        if ($null -ne $key) { $key.Close() }
+    }
+}
+
+function Get-ManagedCredentialInfo {
+    $cmPresent = $false
+    $cmUser = $null
+    try {
+        if ([ChildEnvNative]::HasCredential($script:ManagedCredentialTarget)) {
+            $cmPresent = $true
+            $cmUser = [ChildEnvNative]::ReadCredentialUserName($script:ManagedCredentialTarget)
+        }
+    } catch { }
+    $dpapiPath = $null
+    if ($null -ne $env:LOCALAPPDATA) { $dpapiPath = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session\credential.dat' }
+    $dpapiPresent = $false
+    if ($null -ne $dpapiPath) { try { $dpapiPresent = Test-Path -LiteralPath $dpapiPath } catch { $dpapiPresent = $false } }
+    $currentLeaf = $env:USERNAME
+    $lastUser = Get-RegistryString $script:LogonUiKey 'LastLoggedOnUser'
+    if ($null -ne $lastUser -and $lastUser.Contains('\')) { $lastUser = $lastUser.Substring($lastUser.LastIndexOf('\') + 1) }
+    $stale = $false
+    if ($cmPresent) {
+        $storedLeaf = $cmUser
+        if ($null -ne $storedLeaf -and $storedLeaf.Contains('\')) { $storedLeaf = $storedLeaf.Substring($storedLeaf.LastIndexOf('\') + 1) }
+        if ([string]::IsNullOrWhiteSpace($storedLeaf)) { $stale = $true }
+        elseif (-not [string]::Equals($storedLeaf, $currentLeaf, [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($storedLeaf, $lastUser, [System.StringComparison]::OrdinalIgnoreCase)) { $stale = $true }
+    }
+    $state = 'none'
+    if ($cmPresent -or $dpapiPresent) { $state = 'present' }
+    if ($stale) { $state = 'stale' }
+    return [ordered]@{
+        savedCredentialState = $state
+        credentialSubkeyState = (Get-CurrentUserKeyState $script:ManagedCredentialSubKey)
+        credentialManagerPresent = $cmPresent
+        dpapiFilePresent = $dpapiPresent
+        storedUserName = $cmUser
     }
 }
 
@@ -172,6 +319,34 @@ function ConvertTo-SessionFrameRate {
         if ($n -gt 8 -and $n -le 16) { return 60 }
     } catch { }
     return 30
+}
+
+function ConvertTo-NormalizedTermsrvPath {
+    param([string]$Path)
+    if ($null -eq $Path) { return $null }
+    $text = $Path.Trim()
+    if ($text.Length -ge 2) {
+        $startsDouble = $text.StartsWith('"')
+        $endsDouble = $text.EndsWith('"')
+        $startsSingle = $text.StartsWith("'")
+        $endsSingle = $text.EndsWith("'")
+        if (($startsDouble -and $endsDouble) -or ($startsSingle -and $endsSingle)) {
+            $text = $text.Substring(1, $text.Length - 2).Trim()
+        }
+    }
+    if ($text.Length -eq 0) { return $null }
+    $text = $text.Replace('/', '\')
+    while ($text.Contains('\\')) { $text = $text.Replace('\\', '\') }
+    return $text.ToLowerInvariant()
+}
+
+function Test-IsNativeTermsrvPath {
+    param([string]$Path, [string]$Expected)
+    $actual = ConvertTo-NormalizedTermsrvPath $Path
+    if ($null -eq $actual) { return $false }
+    $target = ConvertTo-NormalizedTermsrvPath $Expected
+    if ($null -eq $target) { return $false }
+    return $actual.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 # --- PROBE REGION: read-only. No registry writes and no WTSEnableChildSessions call below. ---
@@ -227,9 +402,7 @@ function Invoke-Probe {
     if ($null -ne $env:SystemRoot) { $expectedDll = Join-Path $env:SystemRoot 'System32\termsrv.dll' }
     $dllExists = $false
     if ($null -ne $serviceDllExpanded) { try { $dllExists = Test-Path -LiteralPath $serviceDllExpanded } catch { $dllExists = $false } }
-    $serviceDllLeaf = ''
-    if ($null -ne $serviceDllExpanded) { $serviceDllLeaf = [System.IO.Path]::GetFileName($serviceDllExpanded) }
-    $serviceDllIsNative = $serviceDllLeaf.Equals('termsrv.dll', [System.StringComparison]::OrdinalIgnoreCase)
+    $serviceDllIsNative = Test-IsNativeTermsrvPath $serviceDllExpanded $expectedDll
     $rdpWrapperDetected = ($null -ne $serviceDllExpanded) -and (-not $serviceDllIsNative)
 
     $fDenyTSConnections = Get-RegistryDword $script:TerminalServerKey 'fDenyTSConnections'
@@ -272,6 +445,15 @@ function Invoke-Probe {
     $limitBlankPasswordUseEffective = $false
     if ($null -ne $limitBlankPasswordUse -and $limitBlankPasswordUse -eq 1) { $limitBlankPasswordUseEffective = $true }
     $blankPasswordBlocked = $false
+    $accountInfo = Get-AccountInfo
+    $managedCredential = Get-ManagedCredentialInfo
+    $devicePasswordLessState = 'missing'
+    if ($null -ne $devicePasswordLessBuildVersion) {
+        if ($devicePasswordLessBuildVersion -eq 0) { $devicePasswordLessState = 'disabled' }
+        elseif ($devicePasswordLessBuildVersion -eq 1) { $devicePasswordLessState = 'enabled' }
+        elseif ($devicePasswordLessBuildVersion -eq 2) { $devicePasswordLessState = 'passwordless' }
+        else { $devicePasswordLessState = 'other' }
+    }
 
     $mstscaxDllPath = $null
     if ($null -ne $env:SystemRoot) { $mstscaxDllPath = Join-Path $env:SystemRoot 'System32\mstscax.dll' }
@@ -332,6 +514,10 @@ function Invoke-Probe {
     if ($null -eq $imageQuality -or $imageQuality -ne 2) { $diagnostics += 'ImageQuality is not 2.' }
     if ($null -ne $devicePasswordLessBuildVersion -and $devicePasswordLessBuildVersion -eq 2) { $diagnostics += 'DevicePasswordLessBuildVersion is 2.' }
     if ($blankPasswordBlocked) { $diagnostics += 'Blank password account policy blocks network logon.' }
+    if ($accountInfo['accountType'] -eq 'microsoft') { $diagnostics += 'Account type is Microsoft account (Windows Hello may require a password for child sessions).' }
+    if ($accountInfo['helloPinConfigured'] -eq $true) { $diagnostics += 'Last interactive logon used Windows Hello (NGC/PIN).' }
+    if ($managedCredential['savedCredentialState'] -eq 'stale') { $diagnostics += 'Stale tool-owned credential detected.' }
+    if ($managedCredential['credentialSubkeyState'] -eq 'empty') { $diagnostics += 'Empty tool-owned credential registry subkey detected.' }
     if ($rebootPending) { $diagnostics += 'A reboot is pending.' }
     $issues = @($diagnostics)
 
@@ -421,9 +607,17 @@ function Invoke-Probe {
         }
         login = [ordered]@{
             devicePasswordLessBuildVersion = $devicePasswordLessBuildVersion
+            devicePasswordLessState = $devicePasswordLessState
             limitBlankPasswordUse = $limitBlankPasswordUse
             limitBlankPasswordUseEffective = $limitBlankPasswordUseEffective
             blankPasswordBlocked = $blankPasswordBlocked
+            accountType = $accountInfo['accountType']
+            accountName = $accountInfo['accountName']
+            lastLoggedOnProvider = $accountInfo['lastLoggedOnProvider']
+            lastLogonProviderKind = $accountInfo['lastLogonProviderKind']
+            helloPinConfigured = $accountInfo['helloPinConfigured']
+            savedCredentialState = $managedCredential['savedCredentialState']
+            credentialSubkeyState = $managedCredential['credentialSubkeyState']
         }
         mstscax = [ordered]@{
             dllPath = $mstscaxDllPath
@@ -502,6 +696,21 @@ function Set-LocalMachineDword {
     }
 }
 
+function Set-LocalMachineString {
+    param([string]$SubKey, [string]$Name, [string]$Value, [bool]$Expand = $false)
+    $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($SubKey)
+    if ($null -eq $key) { throw ('Cannot open HKLM\' + $SubKey) }
+    try {
+        if ($Expand) {
+            $key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        } else {
+            $key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+    } finally {
+        $key.Close()
+    }
+}
+
 function Remove-LocalMachineValue {
     param([string]$SubKey, [string]$Name)
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($SubKey, $true)
@@ -525,6 +734,59 @@ function Set-ServiceForRepair {
     } catch {
         Add-Change $ChangeId $false ($Name + ' repair failed: ' + $_.Exception.Message)
     }
+}
+
+function Remove-EmptyRegistrySubKey {
+    param([string]$SubKey)
+    $parentPath = $SubKey
+    $leaf = $SubKey
+    $index = $SubKey.LastIndexOf('\')
+    if ($index -gt 0) {
+        $parentPath = $SubKey.Substring(0, $index)
+        $leaf = $SubKey.Substring($index + 1)
+    }
+    $parent = $null
+    try {
+        $parent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($parentPath, $true)
+        if ($null -eq $parent) { return $false }
+        $child = $parent.OpenSubKey($leaf, $false)
+        if ($null -eq $child) { return $false }
+        $empty = ($child.SubKeyCount -eq 0 -and $child.ValueCount -eq 0)
+        $child.Close()
+        if (-not $empty) { return $false }
+        $parent.DeleteSubKey($leaf, $false)
+        return $true
+    } finally {
+        if ($null -ne $parent) { $parent.Close() }
+    }
+}
+
+function Remove-ManagedCredential {
+    $removed = $false
+    try {
+        if ([ChildEnvNative]::HasCredential($script:ManagedCredentialTarget)) {
+            if ([ChildEnvNative]::DeleteCredential($script:ManagedCredentialTarget)) { $removed = $true }
+        }
+    } catch { }
+    try {
+        if ($null -ne $env:LOCALAPPDATA) {
+            $path = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session\credential.dat'
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                $removed = $true
+            }
+        }
+    } catch { }
+    $subkey = $script:ManagedCredentialSubKey
+    $stopAt = 'Software\Microsoft\Windows\CurrentVersion\Credentials'
+    while ($subkey -ne $stopAt -and $subkey.Contains('\')) {
+        $removedSubKey = $false
+        try { $removedSubKey = Remove-EmptyRegistrySubKey $subkey } catch { $removedSubKey = $false }
+        if (-not $removedSubKey) { break }
+        $removed = $true
+        $subkey = $subkey.Substring(0, $subkey.LastIndexOf('\'))
+    }
+    return $removed
 }
 
 function Invoke-Repair {
@@ -551,7 +813,46 @@ function Invoke-Repair {
         }
     }
 
-    Set-ServiceForRepair 'TermService' 'Manual' 'service.termService'
+    # Restore the native ServiceDll BEFORE TermService is started again. A running
+    # TermService keeps the DLL it loaded at start, so stop it first when the value
+    # is hijacked, restore the value, then let Set-ServiceForRepair start it below.
+    $termServiceStartable = $true
+    try {
+        $currentDllRaw = Get-RegistryString $script:TermServiceParamsKey 'ServiceDll'
+        $currentDllExpanded = $null
+        if ($null -ne $currentDllRaw) { $currentDllExpanded = [Environment]::ExpandEnvironmentVariables($currentDllRaw) }
+        $expectedDll = $null
+        if ($null -ne $env:SystemRoot) { $expectedDll = Join-Path $env:SystemRoot 'System32\termsrv.dll' }
+        if (Test-IsNativeTermsrvPath $currentDllExpanded $expectedDll) {
+            Add-Change 'termService.serviceDll' $true 'TermService ServiceDll already points to the native termsrv.dll.'
+        } else {
+            if ($null -eq $expectedDll) { throw 'SystemRoot is not set; cannot resolve the native termsrv.dll path.' }
+            try {
+                $termService = Get-Service -Name 'TermService' -ErrorAction Stop
+                if ([string]$termService.Status -eq 'Running') {
+                    Stop-Service -Name 'TermService' -Force -ErrorAction Stop
+                }
+            } catch {
+                throw ('TermService could not be stopped before restoring ServiceDll: ' + $_.Exception.Message)
+            }
+            Set-LocalMachineString $script:TermServiceParamsKey 'ServiceDll' '%SystemRoot%\System32\termsrv.dll' $true
+            $verifyRaw = Get-RegistryString $script:TermServiceParamsKey 'ServiceDll'
+            $verifyExpanded = $null
+            if ($null -ne $verifyRaw) { $verifyExpanded = [Environment]::ExpandEnvironmentVariables($verifyRaw) }
+            if (-not (Test-IsNativeTermsrvPath $verifyExpanded $expectedDll)) {
+                throw ('ServiceDll verification failed; current value is ' + [string]$verifyRaw + '.')
+            }
+            Add-Change 'termService.serviceDll' $true 'Restored TermService ServiceDll to %SystemRoot%\System32\termsrv.dll.'
+            $needsRestart = $true
+        }
+    } catch {
+        $termServiceStartable = $false
+        Add-Change 'termService.serviceDll' $false ('Restore ServiceDll failed: ' + $_.Exception.Message)
+    }
+
+    if ($termServiceStartable) {
+        Set-ServiceForRepair 'TermService' 'Manual' 'service.termService'
+    }
     Set-ServiceForRepair 'Schedule' 'Automatic' 'service.schedule'
 
     try {
@@ -579,8 +880,8 @@ function Invoke-Repair {
         $firewallPort = 3389
         $portValue = Get-RegistryDword $script:RdpTcpKey 'PortNumber'
         if ($null -ne $portValue) { $firewallPort = [int]$portValue }
-        New-NetFirewallRule -DisplayName $script:FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $firewallPort -RemoteAddress @('127.0.0.1', '::1', 'LocalSubnet') -Enabled True -ErrorAction Stop | Out-Null
-        Add-Change 'firewall.rdp3389' $true 'Added inbound RDP firewall rule for loopback and local subnet only.'
+        New-NetFirewallRule -DisplayName $script:FirewallRuleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $firewallPort -RemoteAddress @('127.0.0.1', '::1') -Enabled True -ErrorAction Stop | Out-Null
+        Add-Change 'firewall.rdp3389' $true 'Added inbound RDP firewall rule for loopback only.'
     } catch {
         Add-Change 'firewall.rdp3389' $false ('Firewall rule repair failed: ' + $_.Exception.Message)
     }
@@ -619,13 +920,57 @@ function Invoke-Repair {
         Add-Change 'graphics.dwmFrameInterval' $false ('Set DWMFRAMEINTERVAL failed: ' + $_.Exception.Message)
     }
 
+    $rollback = @()
+    try {
+        $passwordLessValue = Get-RegistryDword $script:PasswordLessKey 'DevicePasswordLessBuildVersion'
+        if ($passwordLessValue -eq 2) {
+            Set-LocalMachineDword $script:PasswordLessKey 'DevicePasswordLessBuildVersion' 0
+            $passwordLessReadback = Get-RegistryDword $script:PasswordLessKey 'DevicePasswordLessBuildVersion'
+            if ($null -eq $passwordLessReadback -or $passwordLessReadback -ne 0) {
+                throw 'DevicePasswordLessBuildVersion readback did not match 0.'
+            }
+            Add-Change 'login.devicePasswordLessBuildVersion' $true 'Set DevicePasswordLessBuildVersion from 2 to 0; password sign-in is allowed after a restart.'
+            $rollback += [ordered]@{
+                id = 'login.devicePasswordLessBuildVersion'
+                key = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
+                name = 'DevicePasswordLessBuildVersion'
+                existed = $true
+                previousValue = 2
+                newValue = 0
+                restoreCommand = 'reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device" /v DevicePasswordLessBuildVersion /t REG_DWORD /d 2 /f'
+            }
+            $needsRestart = $true
+        } else {
+            Add-Change 'login.devicePasswordLessBuildVersion' $true 'DevicePasswordLessBuildVersion already allows password sign-in; no change.'
+        }
+    } catch {
+        Add-Change 'login.devicePasswordLessBuildVersion' $false ('Update DevicePasswordLessBuildVersion failed: ' + $_.Exception.Message)
+    }
+
+    try {
+        $credentialInfo = Get-ManagedCredentialInfo
+        if ($credentialInfo['savedCredentialState'] -eq 'stale' -or $credentialInfo['credentialSubkeyState'] -eq 'empty') {
+            $null = Remove-ManagedCredential
+            Add-Change 'credential.managed' $true 'Removed stale tool-owned credential and empty registry subkey; the next connection will ask again (L3).'
+            $notes.Add('Stale tool-owned credential cleared; the next connection will ask for credentials again.') | Out-Null
+        } else {
+            Add-Change 'credential.managed' $true 'No stale tool-owned credential to clean.'
+        }
+    } catch {
+        Add-Change 'credential.managed' $false ('Clean stale tool-owned credential failed: ' + $_.Exception.Message)
+    }
+
     $ok = $script:RepairAllOk
+    $reaskRequired = $false
     $message = 'Repair complete.'
     if ($needsRestart) { $message = 'Repair complete. A system restart is required for the changes to take effect.' }
     if (-not $ok) {
         $first = $null
         foreach ($change in $script:RepairChanges) { if (-not $change.ok) { $first = $change; break } }
         if ($null -ne $first) { $message = [string]$first.message } else { $message = 'Repair failed.' }
+        try { $null = Remove-ManagedCredential } catch { }
+        Add-Change 'credential.cleanup' $true 'Removed the tool-owned credential after the failed repair; the next attempt will ask again.'
+        $reaskRequired = $true
     }
     return [ordered]@{
         schemaVersion = 1
@@ -636,6 +981,8 @@ function Invoke-Repair {
         message = $message
         changes = $script:RepairChanges
         notes = @($notes)
+        rollback = @($rollback)
+        reaskRequired = $reaskRequired
     }
 }
 
@@ -652,6 +999,10 @@ if ($Action -eq 'repair') {
     if (-not (Test-IsAdministrator)) {
         [Console]::Error.WriteLine('child-session-env: -Action repair requires an elevated administrator session.')
         exit 1
+    }
+    if (-not $ConfirmChanges) {
+        [Console]::Error.WriteLine('child-session-env: -Action repair requires -ConfirmChanges.')
+        exit 2
     }
 }
 

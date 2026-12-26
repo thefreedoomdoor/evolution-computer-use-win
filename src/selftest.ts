@@ -12,8 +12,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser } from './browser/browser.ts';
+import { isDeepStrictEqual } from 'node:util';
+import type { Browser, BrowserStatus } from './browser/browser.ts';
+import { packageRoot } from './browser/runtime.ts';
+import type { AuditEntry, AuditSink } from './audit.ts';
 import type { Desktop, DesktopResult, Listed } from './desktop/desktop.ts';
+import { createL3Authorizer, type L3Deps, type L3Request } from './desktop/l3.ts';
 import { errorText } from './shared/faults.ts';
 
 export type SelftestStatus = 'passed' | 'failed' | 'skipped';
@@ -33,6 +37,8 @@ export interface SelftestItem {
   ms: number;
   screenshots?: string[];
   subchecks?: SelftestSubcheck[];
+  /** Non-fatal degradations found during this item (for example a document opened by the bundled viewer). */
+  warnings?: string[];
 }
 
 export interface SelftestReport {
@@ -40,6 +46,13 @@ export interface SelftestReport {
   finishedAt: string;
   ok: boolean;
   items: SelftestItem[];
+  /** All item warnings, deduplicated. Never affects ok. */
+  warnings?: string[];
+}
+
+/** 汇总所有自测项的 warning 并去重；warning 从不影响 ok。 */
+export function collectWarnings(items: readonly SelftestItem[]): string[] {
+  return [...new Set(items.flatMap(item => item.warnings ?? []))];
 }
 
 /** 每一项的预算；测试里可以传小值，避免真的等几十秒。 */
@@ -47,6 +60,8 @@ export interface SelftestTimeouts {
   environment: number;
   browserLocal: number;
   desktopWindow: number;
+  l3Auth: number;
+  backgroundIsolation: number;
   webDemo: number;
   cleanup: number;
 }
@@ -59,12 +74,16 @@ export interface SelftestDeps {
   log?: (line: string) => void;
   /** 仅供测试缩短等待；正常调用不用传。 */
   timeouts?: Partial<SelftestTimeouts>;
+  /** 仅供测试：只跑列出的自测项 id（其余不跑）。 */
+  only?: string[];
 }
 
 const DEFAULT_TIMEOUTS: SelftestTimeouts = {
   environment: 15_000,
   browserLocal: 60_000,
   desktopWindow: 120_000,
+  l3Auth: 10_000,
+  backgroundIsolation: 60_000,
   webDemo: 90_000,
   cleanup: 15_000,
 };
@@ -88,6 +107,7 @@ interface Outcome {
   detail: string;
   screenshots?: string[];
   subchecks?: SelftestSubcheck[];
+  warnings?: string[];
 }
 
 /** 用于把“环境打不开”与“页面打开后步骤失败”区分开。 */
@@ -149,7 +169,8 @@ async function stopProcess(proc: ChildProcess): Promise<void> {
   // Windows 上 PowerShell 可能还带着子进程：按 pid 树强杀一次。
   if (proc.pid) {
     try {
-      spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      killer.on('error', () => { /* 尽力而为 */ });
     } catch {
       /* 尽力而为 */
     }
@@ -226,14 +247,20 @@ const LOCAL_PAGE = `<!doctype html>
 </body></html>`;
 
 async function checkBrowserLocal(ctx: Context): Promise<Outcome> {
-  let browserState = 'running';
+  let status: BrowserStatus;
   try {
-    browserState = ctx.deps.browser.status().state;
-  } catch {
-    /* status 不可用就继续尝试 */
+    status = ctx.deps.browser.status();
+  } catch (error) {
+    return {
+      status: 'failed',
+      detail: 'browser.status() 抛错：' + errorText(error) + '。修复建议：运行 node scripts/fetch-chromium.mjs --verify 检查内置 Chromium 运行时。',
+    };
   }
-  if (browserState === 'missing') {
-    return { status: 'skipped', detail: '本机没有可用的 Edge/Chrome（browser.status() 为 missing），跳过本地浏览器流程。' };
+  if (status.state === 'missing') {
+    const code = status.code ? '（' + status.code + '）' : '';
+    const detail = status.detail ? '：' + status.detail : '';
+    const hint = status.hint ? '修复建议：' + status.hint : '修复建议：运行 node scripts/fetch-chromium.mjs --verify 检查内置 Chromium 运行时。';
+    return { status: 'failed', detail: '内置 Chromium 浏览器不可用' + code + detail + '。' + hint };
   }
 
   const server = createServer((request, response) => {
@@ -341,6 +368,13 @@ function centerOf(box: HoloBox): { x: number; y: number } {
   return { x: box.x + Math.round(box.w / 2), y: box.y + Math.round(box.h / 2) };
 }
 
+/** 文档打开结果归类：没有默认程序回退内置查看器时只记 warning，不判失败。 */
+export function documentOpenOutcome(result: Pick<DesktopResult, 'text' | 'warning'>, docFile: string): { detail: string; warning?: string } {
+  if (!result.text.includes('已')) throw new Error('打开文档返回：' + result.text.slice(0, 160));
+  if (result.warning) return { detail: '已用插件内置查看器打开文档 ' + docFile + '（warning：' + result.warning + '）', warning: result.warning };
+  return { detail: '已用默认程序打开文档 ' + docFile + '，窗口出现。' };
+}
+
 async function checkDesktopWindow(ctx: Context): Promise<Outcome> {
   const desktop = ctx.deps.desktop;
   if (!desktop) {
@@ -390,6 +424,7 @@ async function checkDesktopWindow(ctx: Context): Promise<Outcome> {
 
   const screenshots: string[] = [];
   const subchecks: SelftestSubcheck[] = [];
+  const warnings: string[] = [];
   const add = (id: string, name: string, status: SelftestStatus, detail: string) => {
     subchecks.push({ id, name, status, detail });
   };
@@ -520,10 +555,11 @@ async function checkDesktopWindow(ctx: Context): Promise<Outcome> {
     await runCheck('open-doc', '打开文档', async () => {
       writeFileSync(docFile, 'Evolution computer-use diagnostic document.\nGenerated by init selftest.\n', 'utf8');
       const result = await desktop.act({ action: 'open', file: docFile });
-      if (!result.text.includes('已')) throw new Error('打开文档返回：' + result.text.slice(0, 160));
+      const doc = documentOpenOutcome(result, docFile);
       docOpened = true;
       save('desktop-doc-open', result);
-      return '已用默认程序打开文档 ' + docFile + '，窗口出现。';
+      if (doc.warning) warnings.push(doc.warning);
+      return doc.detail;
     });
     await runCheck('close-doc', '关闭文档', async () => {
       if (!docOpened) throw new Error('文档没有打开，无法验证关闭');
@@ -541,13 +577,14 @@ async function checkDesktopWindow(ctx: Context): Promise<Outcome> {
 
     const failed = subchecks.filter(item => item.status === 'failed');
     const passed = subchecks.length - failed.length;
-    if (!subchecks.length) return { status: 'failed', detail: '桌面诊断没有产生任何子项。', screenshots };
+    if (!subchecks.length) return { status: 'failed', detail: '桌面诊断没有产生任何子项。', screenshots, ...(warnings.length ? { warnings } : {}) };
     if (failed.length) {
       return {
         status: 'failed',
         detail: '桌面诊断 ' + passed + '/' + subchecks.length + ' 项通过；失败：' + failed.map(item => item.name).join('、') + '。',
         screenshots,
         subchecks,
+        ...(warnings.length ? { warnings } : {}),
       };
     }
     return {
@@ -555,14 +592,249 @@ async function checkDesktopWindow(ctx: Context): Promise<Outcome> {
       detail: '桌面诊断 ' + subchecks.length + ' 项全部通过：左键、双击、右键、滚动、拖动、无点击移动、流式输入、非流式输入、快捷键、打开/关闭应用、打开/关闭文档。',
       screenshots,
       subchecks,
+      ...(warnings.length ? { warnings } : {}),
     };
   } catch (error) {
     const tail = stderr ? '（PowerShell：' + stderr.slice(-300) + '）' : '';
-    return { status: 'failed', detail: '桌面诊断失败：' + errorText(error) + tail, screenshots, ...(subchecks.length ? { subchecks } : {}) };
+    return { status: 'failed', detail: '桌面诊断失败：' + errorText(error) + tail, screenshots, ...(subchecks.length ? { subchecks } : {}), ...(warnings.length ? { warnings } : {}) };
   } finally {
     await stopProcess(proc);
     ctx.windowProc = undefined;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* L3 前台授权自测（全部注入 fake：不弹通知、不出声、不碰真实桌面）   */
+/* ------------------------------------------------------------------ */
+
+const L3_TEST_TARGET = { hwnd: 7001, exe: 'selftest-l3.exe', title: 'L3 Selftest Target' };
+const L3_TEST_REQUEST: L3Request = { target: L3_TEST_TARGET, action: 'click', scope: 'once', reason: 'selftest' };
+
+function l3CodeOf(error: unknown): string {
+  return error !== null && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+}
+
+function l3TestAuthorizer(overrides: Partial<L3Deps> = {}): ReturnType<typeof createL3Authorizer> {
+  return createL3Authorizer({
+    now: () => 1_000_000,
+    playAlert: async () => ({ played: true }),
+    requestApproval: async () => ({ decision: 'allow', scope: 'once' }),
+    ...overrides,
+  });
+}
+
+async function checkL3Auth(_ctx: Context): Promise<Outcome> {
+  const subchecks: SelftestSubcheck[] = [];
+  const runCheck = async (id: string, name: string, work: () => string | Promise<string>): Promise<void> => {
+    try {
+      subchecks.push({ id, name, status: 'passed', detail: await work() });
+    } catch (error) {
+      subchecks.push({ id, name, status: 'failed', detail: errorText(error) });
+    }
+  };
+  const request = L3_TEST_REQUEST;
+
+  await runCheck('l3-alert', '提示音与视觉兜底', async () => {
+    let alerts = 0;
+    const loud = l3TestAuthorizer({
+      playAlert: async () => { alerts++; return { played: true }; },
+    });
+    const allowed = await loud.request(request);
+    if (!allowed.allowed) throw new Error('playAlert 成功时 request 应该允许');
+    if (allowed.soundPlayed !== true || allowed.visualFallback !== false) {
+      throw new Error('soundPlayed/visualFallback 不对：' + JSON.stringify({ soundPlayed: allowed.soundPlayed, visualFallback: allowed.visualFallback }));
+    }
+    let quiet = 0;
+    const silent = l3TestAuthorizer({
+      playAlert: async () => { quiet++; return { played: false, reason: 'selftest 静音' }; },
+      requestApproval: async () => ({ decision: 'deny' }),
+    });
+    const denied = await silent.request(request);
+    if (denied.allowed) throw new Error('用户拒绝时不应允许');
+    if (denied.soundPlayed !== false || denied.visualFallback !== true) {
+      throw new Error('提示音失败时应 visualFallback=true：' + JSON.stringify({ soundPlayed: denied.soundPlayed, visualFallback: denied.visualFallback }));
+    }
+    if (alerts !== 1 || quiet !== 1) throw new Error('playAlert 调用次数不对：' + alerts + '/' + quiet);
+    return 'playAlert 成功 → soundPlayed=true；播放失败 → visualFallback=true，仍会弹非抢焦点通知。';
+  });
+
+  await runCheck('l3-timeout', '超时默认拒绝', async () => {
+    let prompts = 0, ran = false;
+    const auth = l3TestAuthorizer({ requestApproval: async () => { prompts++; return { decision: 'timeout' }; } });
+    let caught: unknown;
+    try { await auth.execute(request, async () => { ran = true; return 'nope'; }); } catch (error) { caught = error; }
+    if (!caught) throw new Error('超时后 execute 应该拒绝');
+    if (l3CodeOf(caught) !== 'L3_AUTH_TIMEOUT') throw new Error('超时错误码应是 L3_AUTH_TIMEOUT，实际 ' + (l3CodeOf(caught) || '无'));
+    const decision = (caught as { decision?: { allowed?: boolean; decidedBy?: string } }).decision;
+    if (decision?.allowed !== false || decision?.decidedBy !== 'timeout') throw new Error('超时 decision 不对：' + JSON.stringify(decision));
+    if (ran) throw new Error('超时后不应执行真实动作');
+    if (prompts !== 1) throw new Error('应只请求一次授权，实际 ' + prompts);
+    return 'requestApproval 返回 timeout → L3_AUTH_TIMEOUT（decidedBy=timeout），动作没有执行。';
+  });
+
+  await runCheck('l3-allow', '授权后执行', async () => {
+    let prompts = 0, runs = 0;
+    const auth = l3TestAuthorizer({ requestApproval: async () => { prompts++; return { decision: 'allow', scope: 'once' }; } });
+    const executed = await auth.execute(request, async () => { runs++; return 'done-42'; });
+    if (executed.result !== 'done-42') throw new Error('execute 结果不对：' + String(executed.result));
+    if (!executed.decision.allowed || executed.decision.decidedBy !== 'user' || executed.decision.scope !== 'once') throw new Error('授权 decision 不对：' + JSON.stringify(executed.decision));
+    if (runs !== 1 || prompts !== 1) throw new Error('执行/授权次数不对：' + runs + '/' + prompts);
+    await auth.execute(request, async () => 'again');
+    if (prompts < 2) throw new Error('一次性授权用过应再次询问，prompts=' + prompts);
+    return '用户同意后 execute 执行一次并返回结果；一次性授权只放行一次，再次执行会重新询问。';
+  });
+
+  await runCheck('l3-session', '会话级授权绑定', async () => {
+    let prompts = 0;
+    const auth = l3TestAuthorizer({ requestApproval: async () => { prompts++; return { decision: 'allow', scope: 'session' }; } });
+    const first = await auth.request({ ...request, scope: 'session' });
+    if (!first.allowed || first.scope !== 'session') throw new Error('第一次会话级授权应允许');
+    if (!auth.hasGrant(request)) throw new Error('hasGrant 应为 true');
+    const second = await auth.request(request);
+    if (!second.allowed || second.decidedBy !== 'session-grant') throw new Error('第二次应沿用会话级授权：' + JSON.stringify(second.decidedBy));
+    if (prompts !== 1) throw new Error('会话级授权不应再次询问，prompts=' + prompts);
+    if (auth.hasGrant({ ...request, action: 'type' })) throw new Error('会话级授权不应覆盖不同 action');
+    if (auth.hasGrant({ ...request, target: { hwnd: 7002, exe: 'selftest-l3.exe', title: 'L3 Selftest Target' } })) throw new Error('会话级授权不应覆盖不同 target');
+    auth.clearGrants();
+    if (auth.hasGrant(request)) throw new Error('clearGrants 后不应还有授权');
+    return '会话级授权绑定 target+action，第二次直接沿用且不再询问；不同 action/target 不共享，clearGrants 清空。';
+  });
+
+  await runCheck('l3-restore', '现场恢复', async () => {
+    const snapshot = { foreground: 11, focus: 12, cursor: [3, 4], clipboard: { present: true, text: 'x' }, ime: [1], display: [1920, 1080], audio: { devices: ['OK'], audiodg: true } };
+    let captured: unknown; let restored: unknown;
+    const auth = l3TestAuthorizer({
+      captureState: async () => { captured = snapshot; return snapshot; },
+      restoreState: async state => { restored = state; return { foreground: true, focus: true, cursor: true, clipboard: true, ime: true, display: true, audio: true }; },
+    });
+    const done = await auth.execute(request, async () => 'ok');
+    if (!isDeepStrictEqual(captured, snapshot) || !isDeepStrictEqual(restored, snapshot)) throw new Error('captureState/restoreState 收到的快照不一致');
+    if (done.restore?.ok !== true) throw new Error('restore.ok 应为 true：' + JSON.stringify(done.restore));
+    const partial = l3TestAuthorizer({ captureState: async () => snapshot, restoreState: async () => ({ foreground: false }) });
+    const bad = await partial.execute(request, async () => 'ok');
+    if (bad.restore?.ok !== false) throw new Error('restoreState 有 false 时应 restore.ok=false');
+    return 'execute 先 captureState 快照，执行后 restoreState 收到同一快照；全部恢复 → restore.ok=true，有失败项 → false。';
+  });
+
+  await runCheck('l3-audit', '审计事件完整', async () => {
+    const entries: AuditEntry[] = [];
+    const audit: AuditSink = { record: entry => entries.push(entry), screenshots: () => false };
+    const auth = l3TestAuthorizer({
+      audit,
+      captureState: async () => ({ foreground: 1 }),
+      restoreState: async () => ({ foreground: true }),
+    });
+    await auth.execute(request, async () => 'ok');
+    const actions = entries.map(entry => entry.action);
+    const need = ['l3-request', 'l3-alert', 'l3-decision', 'l3-execute-start', 'l3-execute-end', 'l3-restore'];
+    const missing = need.filter(action => !actions.includes(action));
+    if (missing.length) throw new Error('缺少审计事件：' + missing.join('、') + '，实际：' + actions.join('、'));
+    if (entries.some(entry => entry.tool !== 'desktop' || entry.mode !== 'l3')) throw new Error('L3 审计条目的 tool/mode 不对');
+    if (entries.find(entry => entry.action === 'l3-decision')?.ok !== true) throw new Error('l3-decision 应为 ok=true');
+    const deniedEntries: AuditEntry[] = [];
+    const deniedAudit: AuditSink = { record: entry => deniedEntries.push(entry), screenshots: () => false };
+    const denied = l3TestAuthorizer({ audit: deniedAudit, requestApproval: async () => ({ decision: 'timeout' }) });
+    await denied.request(request);
+    const decisions = deniedEntries.filter(entry => entry.action === 'l3-decision');
+    if (decisions.length !== 1 || decisions[0]?.ok !== false) throw new Error('超时也要留一条 ok=false 的 l3-decision 审计');
+    return '审计事件齐全：' + need.join('、') + '（tool=desktop，mode=l3；超时拒绝同样留痕）。';
+  });
+
+  await runCheck('l3-secure', '安全桌面直接拒绝', async () => {
+    let alerts = 0, prompts = 0;
+    const auth = l3TestAuthorizer({
+      playAlert: async () => { alerts++; return { played: true }; },
+      requestApproval: async () => { prompts++; return { decision: 'allow', scope: 'once' }; },
+    });
+    const secure = await auth.request({ ...request, target: { exe: 'LogonUI.exe', title: '安全桌面' } });
+    if (secure.allowed || secure.code !== 'L3_SECURE_DESKTOP') throw new Error('安全桌面目标应被直接拒绝：' + JSON.stringify(secure));
+    if (alerts !== 0 || prompts !== 0) throw new Error('安全桌面不应弹提示音/授权框');
+    return '锁屏 / UAC 安全桌面直接返回 L3_SECURE_DESKTOP，不发提示音也不弹授权框。';
+  });
+
+  await runCheck('l3-snapshot', '现场快照失败不执行', async () => {
+    let prompts = 0, ran = false;
+    const auth = l3TestAuthorizer({
+      requestApproval: async () => { prompts++; return { decision: 'allow', scope: 'once' }; },
+      captureState: async () => { throw new Error('capture boom'); },
+    });
+    let caught: unknown;
+    try { await auth.execute(request, async () => { ran = true; return 'no'; }); } catch (error) { caught = error; }
+    if (l3CodeOf(caught) !== 'L3_SNAPSHOT_FAILED') throw new Error('应返回 L3_SNAPSHOT_FAILED，实际 ' + (l3CodeOf(caught) || '无错误'));
+    if (ran || prompts !== 0) throw new Error('快照失败时不应请求授权或执行');
+    return 'captureState 抛错 → L3_SNAPSHOT_FAILED，不请求授权也不执行动作。';
+  });
+
+  const failed = subchecks.filter(item => item.status === 'failed');
+  if (failed.length) {
+    return { status: 'failed', detail: 'L3 前台授权自测 ' + (subchecks.length - failed.length) + '/' + subchecks.length + ' 项通过；失败：' + failed.map(item => item.name).join('、') + '。', subchecks };
+  }
+  return { status: 'passed', detail: 'L3 前台授权自测 ' + subchecks.length + ' 项全部通过：提示音与视觉兜底、超时默认拒绝、授权后执行、会话级授权绑定、现场恢复、审计事件完整、安全桌面拒绝、现场快照失败拒绝。', subchecks };
+}
+
+/* ------------------------------------------------------------------ */
+/* 后台不干扰前台自测                                                  */
+/* ------------------------------------------------------------------ */
+
+const BACKGROUND_ENV_KEYS = ['foreground', 'focus', 'cursor', 'clipboard', 'ime', 'display', 'audio'] as const;
+
+function pickEnv(state: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const key of keys) picked[key] = state[key];
+  return picked;
+}
+
+async function checkBackgroundIsolation(ctx: Context): Promise<Outcome> {
+  const desktop = ctx.deps.desktop;
+  if (!desktop) return { status: 'skipped', detail: '没有传入 desktop（Desktop 未启用），跳过后台隔离自测。' };
+  if (process.platform !== 'win32') return { status: 'skipped', detail: '平台是 ' + process.platform + '，后台隔离自测只在 win32 可用。' };
+  if (typeof desktop.environment !== 'function') return { status: 'failed', detail: 'Desktop 没有 environment()，无法验证后台不干扰前台。' };
+
+  const subchecks: SelftestSubcheck[] = [];
+  const runCheck = async (id: string, name: string, work: () => string | Promise<string>): Promise<void> => {
+    try {
+      subchecks.push({ id, name, status: 'passed', detail: await work() });
+    } catch (error) {
+      subchecks.push({ id, name, status: 'failed', detail: errorText(error) });
+    }
+  };
+
+  await runCheck('bg-env-shape', '前台环境快照字段完整', async () => {
+    const state = await desktop.environment() as Record<string, unknown>;
+    const missing = BACKGROUND_ENV_KEYS.filter(key => !(key in state));
+    if (missing.length) throw new Error('desktop.environment() 缺少字段：' + missing.join('、'));
+    return 'environment() 返回 foreground/focus/cursor/clipboard/ime/display/audio。';
+  });
+
+  await runCheck('bg-env-stable', '后台动作不改变前台环境', async () => {
+    const before = await desktop.environment() as Record<string, unknown>;
+    await desktop.act({ action: 'displays' });
+    const after = await desktop.environment() as Record<string, unknown>;
+    const changed = BACKGROUND_ENV_KEYS.filter(key => !isDeepStrictEqual(before[key], after[key]));
+    if (changed.length) throw new Error('后台动作前后前台环境变了：' + changed.join('、') + '。 before=' + JSON.stringify(pickEnv(before, changed)) + ' after=' + JSON.stringify(pickEnv(after, changed)));
+    return '背景只读 displays 前后，foreground/focus/cursor/clipboard/ime/display/audio 七个字段完全一致。';
+  });
+
+  await runCheck('bg-overlay-static', '浮层不污染截图（静态）', () => {
+    const problems: string[] = [];
+    const files: [string, string][] = [
+      [join(packageRoot(), 'src', 'desktop', 'win32.ps1'), 'SetWindowDisplayAffinity'],
+      [join(packageRoot(), 'scripts', 'windows-takeover.cs'), 'ApplyDisplayAffinity'],
+    ];
+    for (const [file, needle] of files) {
+      if (!existsSync(file)) { problems.push('找不到 ' + file); continue; }
+      const text = readFileSync(file, 'utf8');
+      if (!text.includes(needle) || !text.includes('0x11')) problems.push(file + ' 缺少 ' + needle + ' 的 0x11（WDA_EXCLUDEFROMCAPTURE）设置：浮层可能被截图捕获。');
+    }
+    if (problems.length) throw new Error(problems.join('；'));
+    return 'win32.ps1 的横幅/光晕/指针浮层与 windows-takeover.cs 的思考/审计浮窗都设置了 SetWindowDisplayAffinity(0x11)。';
+  });
+
+  const failed = subchecks.filter(item => item.status === 'failed');
+  if (failed.length) {
+    return { status: 'failed', detail: '后台不干扰前台自测 ' + (subchecks.length - failed.length) + '/' + subchecks.length + ' 项通过；失败：' + failed.map(item => item.name).join('、') + '。', subchecks };
+  }
+  return { status: 'passed', detail: '后台不干扰前台自测 ' + subchecks.length + ' 项全部通过：环境快照字段完整、前后环境一致、浮层不污染截图（静态）。', subchecks };
 }
 
 async function checkWebDemo(ctx: Context): Promise<Outcome> {
@@ -648,6 +920,8 @@ const CHECKS: [string, string, Check, keyof SelftestTimeouts][] = [
   ['environment', '环境检查', checkEnvironment, 'environment'],
   ['browser-local', '本地浏览器流程', checkBrowserLocal, 'browserLocal'],
   ['desktop-window', '桌面窗口流程', checkDesktopWindow, 'desktopWindow'],
+  ['l3-auth', 'L3 前台授权自测', checkL3Auth, 'l3Auth'],
+  ['background-isolation', '后台不干扰前台自测', checkBackgroundIsolation, 'backgroundIsolation'],
   ['web-demo', '真实网站流程（可选）', checkWebDemo, 'webDemo'],
   ['cleanup', '清理', checkCleanup, 'cleanup'],
 ];
@@ -669,6 +943,7 @@ async function runItem(ctx: Context, id: string, name: string, check: Check, bud
   };
   if (outcome.screenshots?.length) item.screenshots = outcome.screenshots;
   if (outcome.subchecks?.length) item.subchecks = outcome.subchecks;
+  if (outcome.warnings?.length) item.warnings = outcome.warnings;
   try {
     ctx.log(`[selftest] ${id}: ${item.status} (${item.ms}ms) ${item.detail}`);
   } catch {
@@ -694,15 +969,18 @@ export async function runSelftest(deps: SelftestDeps): Promise<SelftestReport> {
 
   const items: SelftestItem[] = [];
   for (const [id, name, check, budgetKey] of CHECKS) {
+    if (deps.only && !deps.only.includes(id)) continue;
     items.push(await runItem(ctx, id, name, check, ctx.timeouts[budgetKey]));
   }
 
   const finishedAt = new Date();
   const ok = items.length > 0 && items.every(item => item.status !== 'failed') && items.some(item => item.status === 'passed');
+  const warnings = collectWarnings(items);
   return {
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
     ok,
     items,
+    ...(warnings.length ? { warnings } : {}),
   };
 }

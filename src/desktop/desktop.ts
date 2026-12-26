@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { bannerText, readAppearance } from '../appearance.ts';
 import type { AppEntry } from '../apps/index.ts';
 import type { AuditSink } from '../audit.ts';
@@ -16,6 +17,8 @@ import { watching } from './watching.ts';
 export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 
 export type Desktop = ReturnType<typeof createDesktop>;
+/** Shipped with the plugin: opens a document in a managed WinForms window when Windows has no default program. */
+export const DOCUMENT_VIEWER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'document-viewer.ps1');
 
 /**
  * A window that went away between steps (closed, minimized, into the tray): still named by the tools, but there is
@@ -385,19 +388,34 @@ export function createDesktop(deps: {
   async function launchPath(path: string): Promise<DesktopResult> {
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
     ensureBaselineFrom(before);
+    const front = (await list()).foreground;
     const exe = path.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
     await call('launch', { path });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`启动了 ${path}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+    await giveBack(front);
     return adopt(entry, exe || path, `已启动 ${path}（窗口：${entry.title}）；看截图确认。`);
   }
   async function openDocument(file: string): Promise<DesktopResult> {
     if (!existsSync(file)) throw new Error(`要打开的文档不存在：${file}`);
-    const before = new Set((await list()).windows.map(entry => entry.hwnd));
+    const snapshot = await list();
+    const before = new Set(snapshot.windows.map(entry => entry.hwnd));
+    const front = snapshot.foreground;
     ensureBaselineFrom(before);
+    let executable = '';
+    try { executable = String((await call('assoc', { file })).executable ?? ''); } catch { executable = ''; }
+    if (!executable) {
+      await call('viewer', { file, script: DOCUMENT_VIEWER_SCRIPT, title: `Evolution CU Viewer - ${file}` });
+      const entry = await waitFresh(before);
+      if (!entry) throw new Error(`用内置查看器打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+      await giveBack(front);
+      const adopted = await adopt(entry, '文档', `系统没有为 ${file} 关联默认程序（warning），已用插件内置查看器打开（窗口：${entry.title}）；看截图确认。`);
+      return { ...adopted, warning: `系统没有为 ${file} 关联默认程序；已用插件内置查看器完成打开/关闭。` };
+    }
     await call('openfile', { file });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`用默认程序打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+    await giveBack(front);
     return adopt(entry, '文档', `已用默认程序打开 ${file}（窗口：${entry.title}）；看截图确认。`);
   }
   async function closeWindow(): Promise<DesktopResult> {
@@ -418,7 +436,7 @@ export function createDesktop(deps: {
     if (path?.trim()) return launchPath(path.trim());
     if (file?.trim()) return openDocument(file.trim());
     // 用户自己的 Edge/Chrome 无法从后台窗口输入（Chromium 丢弃投递的按键），ShellExecute 又会把它带到前台。
-    // 所以网址交给 agent 自己的浏览器（CDP 驱动）：窗口留在后面，用户不动鼠标、不丢焦点，截图仍是该后台窗口的 PrintWindow。
+    // 所以网址交给插件内置的 Chromium 无头浏览器（CDP 驱动）：默认没有桌面窗口，用户不动鼠标、不丢焦点。
     if (url?.trim()) {
       const target = url.trim();
       if (!/^https?:\/\//i.test(target)) throw new Error('url 要是 http:// 或 https:// 开头的网址');
@@ -441,7 +459,7 @@ export function createDesktop(deps: {
           const steady = now.foreground === before.foreground ? '，前台窗口没有变' : '';
           return shot(`已在后台浏览器打开 ${target}（标题：${title ?? '未知'}）${steady}；看截图确认。`);
         }
-        return { text: `已在后台浏览器打开 ${target}，但没找到它的窗口来截图。` };
+        return { text: `已在内置 Chromium 无头浏览器打开 ${target}；该运行时默认不创建桌面窗口，用 page_read/page_shot 查看页面。` };
       }
       if (app?.trim()) await open(app.trim());
       if (!baseline) ensureBaselineFrom(new Set((await list()).windows.map(entry => entry.hwnd)));
@@ -524,7 +542,7 @@ export function createDesktop(deps: {
     // 浏览器内核（Chromium/Electron/Edge）里是网页：UIA 只看得到外壳，别让 agent 去 uia list 白费时间——
     // 网页交给 agent 自己的专用浏览器（CDP）用 page_* 做；只有真要动用户已开的那扇页面才谈前台。
     if (hit[1] === 'Chromium/Electron/Edge') {
-      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，登录在专用浏览器里让用户扫码。不要改用命令行，也不要自行切前台。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。若是新开、无状态的网页任务而 page_* 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠）。`);
+      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，需要登录时用 page_shot 把登录页/二维码截给用户扫。不要改用命令行，也不要自行切前台。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。若是新开、无状态的网页任务而 page_* 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠）。`);
     }
     throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠，适合新开/无状态任务）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。`);
   }
@@ -694,6 +712,7 @@ export function createDesktop(deps: {
       return after(pressed(`按 ${input.key}`, input.hold), undefined, input.quiet === true);
     },
     scroll: async input => {
+      await refuseRealInputOnly(current().hwnd, '滚动');
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
       if (!step) throw new Error('direction 只能是 up、down、left 或 right');
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
@@ -809,6 +828,10 @@ export function createDesktop(deps: {
     about: () => window ? { app: window.app, exe: window.exe, title: window.title } : undefined,
     /** Every window on the desktop, as the user's policies may name one by its executable. */
     windows: async () => (await list()).windows,
+    /** Snapshot of the user's foreground environment (foreground/focus/cursor/clipboard/IME/display/audio) without changing it. */
+    environment: async () => await call('envstate'),
+    /** Best-effort restore of an environment snapshot after an L3 foreground action. */
+    restoreEnvironment: async (state: Record<string, unknown>) => await call('restorestate', { state }),
     /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
     endTask: (): Promise<string> => endTask(),
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */

@@ -325,7 +325,7 @@ namespace DshTakeover {
     }
     void Run(){
       while(!closing.WaitOne(40)){
-        try{if(!Read(true))stopped();}catch{stopped();return;}
+        try{Read(true);}catch{stopped();return;}
       }
     }
     internal void Publish(){

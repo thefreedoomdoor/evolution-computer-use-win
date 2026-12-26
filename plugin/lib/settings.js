@@ -62,7 +62,7 @@ export const DEFAULT_APPEARANCE = {
       title: { family: 'Microsoft YaHei UI', size: 13, bold: true },
       body: { family: 'Microsoft YaHei UI', size: 12.5, bold: false },
     },
-    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, padding: 12, gap: 6 },
+    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, liveThumb: false, padding: 12, gap: 6 },
   },
   thought: {
     width: 360,
@@ -196,6 +196,7 @@ function audit(value) {
       showTime: flag(layout.showTime, base.layout.showTime),
       showReason: flag(layout.showReason, base.layout.showReason),
       showThumb: flag(layout.showThumb, base.layout.showThumb),
+      liveThumb: flag(layout.liveThumb, base.layout.liveThumb),
       padding: int(layout.padding, base.layout.padding, 0, 60),
       gap: int(layout.gap, base.layout.gap, 0, 40),
     },

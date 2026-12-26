@@ -479,60 +479,75 @@ function parseHeaderFrame(frame: unknown[], lineNo: number): Stamp {
   return parseStamp(frame[2]);
 }
 
-export function decodeTrace(text: string, options: DecodeTraceOptions = {}): AuditRecord[] {
+export interface TraceDecoder {
+  /** 喂一行（不带换行，可带 \r）；返回这一行解出的记录（0 或 1 条）。坏行按 onBadLine 处理。 */
+  push(line: string): AuditRecord[];
+}
+
+/** 逐行解码器：与 decodeTrace 共用同一套状态机，供流式读取大文件时用（不把整个文件读进内存）。 */
+export function createTraceDecoder(options: DecodeTraceOptions = {}): TraceDecoder {
   const mode = options.onBadLine ?? 'throw';
-  const records: AuditRecord[] = [];
+  let lineNo = 0;
+  let first = true;
   let started = false;
   let lastMs = 0;
   let offsetMin = 0;
-  let contexts = new Map<number, TraceContext>();
-  let nextCid = 1;
+  const contexts = new Map<number, TraceContext>();
+  let stopped = false;
+  return {
+    push(line: string): AuditRecord[] {
+      lineNo += 1;
+      if (stopped) return [];
+      if (first) { first = false; line = line.replace(/^\uFEFF/, ''); }
+      const raw = line.trim();
+      if (raw === '') return [];
+      try {
+        let frame: unknown;
+        try { frame = JSON.parse(raw); } catch { decodeFail(lineNo, '不是有效 JSON'); }
+        if (!Array.isArray(frame)) decodeFail(lineNo, '不是 JSON 数组帧');
+        const kind = frame[0];
+        if (kind === 'h') {
+          if (started) decodeFail(lineNo, '段头重复');
+          const stamp = parseHeaderFrame(frame, lineNo);
+          started = true;
+          lastMs = stamp.ms;
+          offsetMin = stamp.offsetMin;
+          return [];
+        }
+        if (!started) decodeFail(lineNo, '缺少段头');
+        if (kind === 'c') {
+          if (frame.length !== 3) decodeFail(lineNo, '上下文帧长度不对');
+          const cid = frame[1];
+          if (typeof cid !== 'number' || !Number.isInteger(cid) || cid < 1) decodeFail(lineNo, 'cid 必须是正整数');
+          if (contexts.has(cid)) decodeFail(lineNo, '上下文 cid 重复 ' + String(cid));
+          contexts.set(cid, decodeContext(frame[2], lineNo));
+          return [];
+        }
+        if (kind === 'z') {
+          if (frame.length !== 2 || typeof frame[1] !== 'string') decodeFail(lineNo, '时区帧格式不对');
+          offsetMin = parseOffset(frame[1]);
+          return [];
+        }
+        if (kind === 'a') {
+          const state: DecodeState = { lastMs, offsetMin, contexts };
+          const record = decodeActionFrame(frame, lineNo, state);
+          lastMs = state.lastMs;
+          return [record];
+        }
+        decodeFail(lineNo, '未知帧类型 ' + JSON.stringify(kind));
+      } catch (error) {
+        if (mode === 'throw') throw error;
+        if (mode === 'stop') stopped = true;
+      }
+      return [];
+    },
+  };
+}
 
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    const raw = lines[index].trim();
-    if (raw === '') continue;
-    const lineNo = index + 1;
-    try {
-      let frame: unknown;
-      try { frame = JSON.parse(raw); } catch { decodeFail(lineNo, '不是有效 JSON'); }
-      if (!Array.isArray(frame)) decodeFail(lineNo, '不是 JSON 数组帧');
-      const kind = frame[0];
-      if (kind === 'h') {
-        if (started) decodeFail(lineNo, '段头重复');
-        const stamp = parseHeaderFrame(frame, lineNo);
-        started = true;
-        lastMs = stamp.ms;
-        offsetMin = stamp.offsetMin;
-        continue;
-      }
-      if (!started) decodeFail(lineNo, '缺少段头');
-      if (kind === 'c') {
-        if (frame.length !== 3) decodeFail(lineNo, '上下文帧长度不对');
-        const cid = frame[1];
-        if (typeof cid !== 'number' || !Number.isInteger(cid) || cid < 1) decodeFail(lineNo, 'cid 必须是正整数');
-        if (contexts.has(cid)) decodeFail(lineNo, '上下文 cid 重复 ' + String(cid));
-        contexts.set(cid, decodeContext(frame[2], lineNo));
-        continue;
-      }
-      if (kind === 'z') {
-        if (frame.length !== 2 || typeof frame[1] !== 'string') decodeFail(lineNo, '时区帧格式不对');
-        offsetMin = parseOffset(frame[1]);
-        continue;
-      }
-      if (kind === 'a') {
-        const state: DecodeState = { lastMs, offsetMin, contexts };
-        const record = decodeActionFrame(frame, lineNo, state);
-        lastMs = state.lastMs;
-        records.push(record);
-        continue;
-      }
-      decodeFail(lineNo, '未知帧类型 ' + JSON.stringify(kind));
-    } catch (error) {
-      if (mode === 'throw') throw error;
-      if (mode === 'stop') break;
-    }
-  }
+export function decodeTrace(text: string, options: DecodeTraceOptions = {}): AuditRecord[] {
+  const decoder = createTraceDecoder(options);
+  const records: AuditRecord[] = [];
+  for (const line of text.replace(/^\uFEFF/, '').split(/\r?\n/)) records.push(...decoder.push(line));
   return records;
 }
 

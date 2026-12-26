@@ -22,7 +22,7 @@
 #
 # Credential ladder (never accepts a password on stdin or logs one):
 #   L1 UseCurrentToken: connect with the current logon token and no explicit password.
-#   L2 Windows Credential Manager (TERMSRV/localhost) or LocalMachine DPAPI fallback.
+#   L2 tool-owned Windows Credential Manager target or CurrentUser DPAPI fallback.
 #   L3 CredUI prompt (CredUIPromptForWindowsCredentials) with the locked user name
 #      from GetUserNameExW / NetUserGetInfo(level 24); password never enters Node.
 #
@@ -124,6 +124,17 @@ public sealed class ChildSessionAxHost : AxHost {
     public object Ocx { get { return GetOcx(); } }
 }
 
+public sealed class ChildSessionForm : Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000;
+            return cp;
+        }
+    }
+}
+
 [ComImport, Guid("302D8188-0052-4807-806A-362B628F9AC5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IMsRdpExtendedSettingsX {
     void set_Property([In, MarshalAs(UnmanagedType.BStr)] string name, [In] ref object v);
@@ -154,6 +165,15 @@ public static class ChildSessionNative {
 
     [DllImport("wtsapi32.dll")]
     static extern void WTSFreeMemory(IntPtr buffer);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    // SW_SHOWNOACTIVATE = 4: show the preview without taking the foreground.
+    public static bool ShowNoActivate(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return false;
+        return ShowWindow(hWnd, 4);
+    }
 
     public static bool IsSessionConnected(int sessionId) {
         IntPtr buffer;
@@ -342,6 +362,11 @@ $script:PreviewLastLocation = $null
 $script:AllowFormClose = $false
 $script:ChromeDrag = $null
 $script:ChromeResize = $null
+$script:ChromeWatch = $null
+$script:ChromeAction = $null
+$script:ChromeUpTicks = 0
+$script:CertTrustSnapshot = $null
+$script:CertTrustChanged = $false
 
 function Write-JsonLine {
     param($Value)
@@ -381,23 +406,100 @@ function New-ChildSessionAxHost {
 function Set-LoopbackCertificateTrust {
     try {
         $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Remote Desktop', 'LocalMachine')
-        $store.Open('ReadOnly')
-        $cert = $store.Certificates | Sort-Object NotAfter -Descending | Select-Object -First 1
-        $store.Close()
+        $cert = $null
+        try {
+            $store.Open('ReadOnly')
+            $now = Get-Date
+            $valid = @($store.Certificates | Where-Object { $_.NotBefore -le $now -and $_.NotAfter -ge $now } | Sort-Object NotAfter -Descending)
+            if ($valid.Count -gt 0) { $cert = $valid[0] }
+            else { $cert = $store.Certificates | Sort-Object NotAfter -Descending | Select-Object -First 1 }
+        } finally {
+            try { $store.Close() } catch { }
+        }
         if (-not $cert) { return $false }
         $hash = $cert.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Terminal Server Client\Servers\localhost')
+        if ($null -eq $hash -or $hash.Length -eq 0) { return $false }
+        if ($null -eq $script:CertTrustSnapshot) {
+            $state = Read-CertTrustState
+            if (-not $state.Ok) { return $false }
+            $script:CertTrustSnapshot = $state
+        }
+        $snap = $script:CertTrustSnapshot
+        if ($snap.KeyExisted -and $snap.HadValue) {
+            # Never overwrite an existing user CertHash for Servers\localhost.
+            $same = $false
+            if ($snap.Value.Length -eq $hash.Length) {
+                $same = $true
+                for ($i = 0; $i -lt $hash.Length; $i++) { if ($snap.Value[$i] -ne $hash[$i]) { $same = $false; break } }
+            }
+            return $same
+        }
+        $path = 'Software\Microsoft\Terminal Server Client\Servers\localhost'
+        if ($snap.KeyExisted) { $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path, $true) } else { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path) }
         if ($null -eq $key) { return $false }
         try { $key.SetValue('CertHash', $hash, [Microsoft.Win32.RegistryValueKind]::Binary) } finally { $key.Close() }
+        $script:CertTrustChanged = $true
         return $true
     } catch { return $false }
+}
+
+function Read-CertTrustState {
+    $subKey = $null
+    try {
+        $subKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Terminal Server Client\Servers\localhost', $false)
+        if ($null -eq $subKey) { return @{ Ok = $true; KeyExisted = $false; HadValue = $false; Value = $null } }
+        $names = $subKey.GetValueNames()
+        $had = $false
+        foreach ($name in $names) { if ($name -eq 'CertHash') { $had = $true } }
+        if (-not $had) { return @{ Ok = $true; KeyExisted = $true; HadValue = $false; Value = $null } }
+        $raw = $subKey.GetValue('CertHash', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($raw -isnot [byte[]]) { return @{ Ok = $false; KeyExisted = $true; HadValue = $true; Value = $null } }
+        return @{ Ok = $true; KeyExisted = $true; HadValue = $true; Value = [byte[]]$raw }
+    } catch {
+        return @{ Ok = $false; KeyExisted = $false; HadValue = $false; Value = $null }
+    } finally {
+        if ($null -ne $subKey) { $subKey.Close() }
+    }
+}
+
+function Restore-LoopbackCertificateTrust {
+    $snap = $script:CertTrustSnapshot
+    if ($null -eq $snap) { return }
+    try {
+        if (-not $script:CertTrustChanged) { return }
+        $path = 'Software\Microsoft\Terminal Server Client\Servers\localhost'
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path, $true)
+        if ($null -ne $key) {
+            try {
+                if ($snap.HadValue) { $key.SetValue('CertHash', $snap.Value, [Microsoft.Win32.RegistryValueKind]::Binary) }
+                else { $key.DeleteValue('CertHash', $false) }
+            } finally { $key.Close() }
+        }
+        if (-not $snap.KeyExisted) {
+            $parent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Terminal Server Client\Servers', $true)
+            if ($null -ne $parent) {
+                try {
+                    $child = $parent.OpenSubKey('localhost', $false)
+                    if ($null -ne $child) {
+                        $empty = ($child.SubKeyCount -eq 0 -and $child.ValueCount -eq 0)
+                        $child.Close()
+                        if ($empty) { $parent.DeleteSubKey('localhost', $false) }
+                    }
+                } finally { $parent.Close() }
+            }
+        }
+    } catch {
+    } finally {
+        $script:CertTrustChanged = $false
+        $script:CertTrustSnapshot = $null
+    }
 }
 
 function Initialize-RdpControl {
     # Primary factory is the documented CLSID; the MsTscAx.MsTscAx.10..12 and 9
     # progIDs are the fallback ladder (MsTscAx.MsTscAx.10 -> 11 -> 12 -> 9).
     $script:Rdp = New-ChildSessionAxHost
-    $script:Form = New-Object System.Windows.Forms.Form
+    $script:Form = New-Object ChildSessionForm
     $script:Form.Text = 'DSH sub-session preview'
     # The DoEvents message loop gives this borderless window no usable
     # non-client hit-test, so the title bar and resize grip below are our own
@@ -461,69 +563,51 @@ function Initialize-RdpControl {
     $script:ChromeTitle.Add_MouseMove($script:ChromeDragMove)
     $script:ChromeTitle.Add_MouseUp($script:ChromeDragEnd)
 
-    # The connected RDP ActiveX swallows WM_LBUTTONDOWN/WM_LBUTTONUP for this window:
-    # WinForms never raises MouseDown here (only WM_MOUSEMOVE reaches the loop), so
-    # the Add_MouseDown handlers above never fire for real mouse input. Use a
-    # low-level mouse hook for the real left-button down/up edges, with the
-    # GetAsyncKeyState poll as a fallback if the hook cannot be installed.
+    # The connected RDP ActiveX can swallow WM_LBUTTONDOWN/WM_LBUTTONUP for this window.
+    # Avoid installing any global WH_MOUSE_LL hook into the user's main desktop input chain;
+    # instead poll local left-button state via GetAsyncKeyState only while the preview is visible.
     Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class ChildSessionInput { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey); }'
 
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class ChildSessionMouseState
-{
-    public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
-    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string lpModuleName);
-    private static HookProc s_proc;
-    private static IntPtr s_hook = IntPtr.Zero;
-    public static volatile int Down;
-    public static bool Installed { get { return s_hook != IntPtr.Zero; } }
-    public static void Install()
-    {
-        s_proc = Callback;
-        s_hook = SetWindowsHookEx(14, s_proc, GetModuleHandle(null), 0);
-    }
-    public static void Uninstall()
-    {
-        if (s_hook != IntPtr.Zero) { UnhookWindowsHookEx(s_hook); s_hook = IntPtr.Zero; }
-    }
-    private static IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        if (nCode >= 0) { int m = wParam.ToInt32(); if (m == 0x0201) Down = 1; else if (m == 0x0202) Down = 0; }
-        return CallNextHookEx(s_hook, nCode, wParam, lParam);
-    }
-}
-'@
-    [ChildSessionMouseState]::Install()
+    # Poll timer is not started at startup: Start-ChromeWatch starts it only while
+    # the preview is visible, and Stop-ChromeWatch stops it when hidden or closing.
     $script:ChromeAction = $null
     $script:ChromeUpTicks = 0
+    $script:ChromeWasDown = $false
     $script:ChromeWatch = New-Object System.Windows.Forms.Timer
     $script:ChromeWatch.Interval = 20
     $script:ChromeWatch.Add_Tick({
         if (-not $script:PreviewVisible) {
             $script:ChromeAction = $null
             $script:ChromeUpTicks = 0
+            $script:ChromeWasDown = $false
             return
         }
-        if ([ChildSessionMouseState]::Installed) { $down = [ChildSessionMouseState]::Down -ne 0 } else { $down = ([ChildSessionInput]::GetAsyncKeyState(1) -band 0x8000) -ne 0 }
+        $down = ([ChildSessionInput]::GetAsyncKeyState(1) -band 0x8000) -ne 0
         $pt = [System.Windows.Forms.Cursor]::Position
         if ($null -eq $script:ChromeAction) {
-            if (-not $down) { $script:ChromeUpTicks = 0; return }
-            if ($script:ChromeClose.ClientRectangle.Contains($script:ChromeClose.PointToClient($pt))) {
+            if (-not $down) {
+                $script:ChromeUpTicks = 0
+                $script:ChromeWasDown = $false
+                return
+            }
+            # Only a fresh rising edge whose start hit the chrome (title bar, close
+            # button or resize grip) may start a chrome action. Presses that started
+            # inside the RDP area are never hijacked even if the cursor later crosses.
+            if ($script:ChromeWasDown) { return }
+            $script:ChromeWasDown = $true
+            $start = $pt
+            if ($script:ChromeClose.ClientRectangle.Contains($script:ChromeClose.PointToClient($start))) {
                 $script:ChromeAction = @{ Kind = 'close' }
-            } elseif ($script:ChromeGrip.ClientRectangle.Contains($script:ChromeGrip.PointToClient($pt))) {
-                $script:ChromeAction = @{ Kind = 'resize'; Cursor = $pt; Size = $script:Form.Size }
-            } elseif ($script:Chrome.ClientRectangle.Contains($script:Chrome.PointToClient($pt))) {
-                $script:ChromeAction = @{ Kind = 'drag'; Cursor = $pt; Location = $script:Form.Location }
+            } elseif ($script:ChromeGrip.ClientRectangle.Contains($script:ChromeGrip.PointToClient($start))) {
+                $script:ChromeAction = @{ Kind = 'resize'; Cursor = $start; Size = $script:Form.Size }
+            } elseif ($script:Chrome.ClientRectangle.Contains($script:Chrome.PointToClient($start))) {
+                $script:ChromeAction = @{ Kind = 'drag'; Cursor = $start; Location = $script:Form.Location }
             }
             return
         }
         if ($down) {
             $script:ChromeUpTicks = 0
+            $script:ChromeWasDown = $true
             if ($script:ChromeAction.Kind -eq 'drag') {
                 $x = $script:ChromeAction.Location.X + $pt.X - $script:ChromeAction.Cursor.X
                 $y = $script:ChromeAction.Location.Y + $pt.Y - $script:ChromeAction.Cursor.Y
@@ -544,8 +628,8 @@ public static class ChildSessionMouseState
         }
         $script:ChromeAction = $null
         $script:ChromeUpTicks = 0
+        $script:ChromeWasDown = $false
     })
-    $script:ChromeWatch.Start()
 
     $script:ChromeGrip = New-Object System.Windows.Forms.Panel
     $script:ChromeGrip.Size = New-Object System.Drawing.Size(18, 18)
@@ -590,8 +674,25 @@ public static class ChildSessionMouseState
         }
     })
     $script:Form.Show()
+    [void][ChildSessionNative]::ShowNoActivate($script:Form.Handle)
     [System.Windows.Forms.Application]::DoEvents()
     $script:RdpOcx = $script:Rdp.Ocx
+}
+
+function Start-ChromeWatch {
+    if ($null -eq $script:ChromeWatch) { return }
+    $script:ChromeAction = $null
+    $script:ChromeUpTicks = 0
+    $script:ChromeWasDown = $false
+    $script:ChromeWatch.Start()
+}
+
+function Stop-ChromeWatch {
+    $script:ChromeAction = $null
+    $script:ChromeUpTicks = 0
+    $script:ChromeWasDown = $false
+    $script:ChromeResize = $null
+    if ($null -ne $script:ChromeWatch) { try { $script:ChromeWatch.Stop() } catch { } }
 }
 
 function Set-PreviewVisible {
@@ -606,7 +707,10 @@ function Set-PreviewVisible {
             }
             $script:Form.ShowInTaskbar = $true
             $script:Form.Opacity = 1
+            [void][ChildSessionNative]::ShowNoActivate($script:Form.Handle)
+            Start-ChromeWatch
         } else {
+            Stop-ChromeWatch
             if ($script:Form.Location.X -ne -32000) {
                 $script:PreviewLastLocation = $script:Form.Location
             }
@@ -624,53 +728,121 @@ function Get-LimitBlankPasswordUse {
 }
 
 function Get-DpapiCredential {
+    $path = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session\credential.dat'
     try {
-        $path = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session\credential.dat'
         if (-not (Test-Path -LiteralPath $path)) { return $null }
         $protected = [System.IO.File]::ReadAllBytes($path)
-        $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-        $text = [System.Text.Encoding]::UTF8.GetString($plain)
-        $parts = $text.Split([char]0)
-        if ($parts.Length -ge 2 -and $parts[1].Length -gt 0) {
+        $scopes = @(
+            [System.Security.Cryptography.DataProtectionScope]::CurrentUser,
+            [System.Security.Cryptography.DataProtectionScope]::LocalMachine
+        )
+        foreach ($scope in $scopes) {
+            try {
+                $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($protected, $null, $scope)
+            } catch { continue }
+            $text = [System.Text.Encoding]::UTF8.GetString($plain)
+            $parts = $text.Split([char]0)
+            if ($parts.Length -lt 2 -or $parts[1].Length -eq 0) { continue }
+            if ($scope -eq [System.Security.Cryptography.DataProtectionScope]::LocalMachine) {
+                # Legacy machine-scoped credential: migrate to CurrentUser and tighten the ACL.
+                # If migration fails, keep the legacy file for a later retry and require credentials.
+                if (-not (Save-DpapiCredential -UserName $parts[0] -Password $parts[1])) { return $null }
+            }
             return @{ user = $parts[0]; password = $parts[1]; source = 'dpapi' }
         }
     } catch { }
     return $null
 }
 
+function Set-PrivateFileAcl {
+    param([string]$Path)
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $acl = New-Object System.Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)
+    $acl.AddAccessRule($rule)
+    [System.IO.File]::SetAccessControl($Path, $acl)
+    $applied = [System.IO.File]::GetAccessControl($Path)
+    if (-not $applied.AreAccessRulesProtected) { throw ('Private ACL was not applied to ' + $Path + '.') }
+}
+
 function Save-DpapiCredential {
     param([string]$UserName, [string]$Password)
+    $tempPath = $null
     try {
         $dir = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session'
         [System.IO.Directory]::CreateDirectory($dir) | Out-Null
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($UserName + [char]0 + $Password)
-        $protected = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-        [System.IO.File]::WriteAllBytes((Join-Path $dir 'credential.dat'), $protected)
+        $protected = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $filePath = Join-Path $dir 'credential.dat'
+        # Tighten the ACL before the protected bytes land; ACL failures are not swallowed.
+        $tempPath = Join-Path $dir ('credential.' + [System.Guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllBytes($tempPath, [byte[]]@())
+        Set-PrivateFileAcl -Path $tempPath
+        [System.IO.File]::WriteAllBytes($tempPath, $protected)
+        if (Test-Path -LiteralPath $filePath) {
+            [System.IO.File]::Replace($tempPath, $filePath, $null)
+        } else {
+            [System.IO.File]::Move($tempPath, $filePath)
+        }
+        $tempPath = $null
+        Set-PrivateFileAcl -Path $filePath
         return $true
-    } catch { return $false }
+    } catch {
+        if ($null -ne $tempPath) {
+            try { if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue } } catch { }
+        }
+        return $false
+    }
 }
 
+# Tool-owned credential target only. The user's own TERMSRV/localhost
+# Windows Credential Manager entry is never read, overwritten or deleted.
 function Get-SavedCredential {
-    $targets = @('evolution-cu/child-session/localhost', 'TERMSRV/localhost')
-    foreach ($target in $targets) {
-        $credUser = ''; $credPassword = ''
-        try {
-            if ([ChildSessionCredentialNative]::TryReadCredential($target, [ref]$credUser, [ref]$credPassword)) {
-                if ($credPassword.Length -gt 0) { return @{ user = $credUser; password = $credPassword; source = $target } }
-            }
-        } catch { }
-    }
+    $credUser = ''; $credPassword = ''
+    try {
+        if ([ChildSessionCredentialNative]::TryReadCredential('evolution-cu/child-session/localhost', [ref]$credUser, [ref]$credPassword)) {
+            if ($credPassword.Length -gt 0) { return @{ user = $credUser; password = $credPassword; source = 'credential-manager' } }
+        }
+    } catch { }
     return (Get-DpapiCredential)
 }
 
+# Tool-owned credential target only: never delete the user's own RDP entry.
 function Clear-SavedCredential {
-    foreach ($target in @('evolution-cu/child-session/localhost', 'TERMSRV/localhost')) {
-        try { [ChildSessionCredentialNative]::DeleteCredential($target) } catch { }
-    }
+    try { [ChildSessionCredentialNative]::DeleteCredential('evolution-cu/child-session/localhost') } catch { }
     try {
         $path = Join-Path $env:LOCALAPPDATA 'evolution-computer-use\child-session\credential.dat'
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
     } catch { }
+    Remove-EmptyCredentialSubkey
+}
+
+function Remove-EmptyCredentialSubkey {
+    # Only the tool-owned target path; the user's own RDP entry is never touched.
+    $subkey = 'Software\Microsoft\Windows\CurrentVersion\Credentials\evolution-cu\child-session\localhost'
+    $stopAt = 'Software\Microsoft\Windows\CurrentVersion\Credentials'
+    while ($subkey -ne $stopAt -and $subkey.Contains('\')) {
+        $index = $subkey.LastIndexOf('\')
+        $parentPath = $subkey.Substring(0, $index)
+        $leaf = $subkey.Substring($index + 1)
+        $parent = $null
+        try {
+            $parent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($parentPath, $true)
+            if ($null -eq $parent) { return }
+            $child = $parent.OpenSubKey($leaf, $false)
+            if ($null -eq $child) { return }
+            $empty = ($child.SubKeyCount -eq 0 -and $child.ValueCount -eq 0)
+            $child.Close()
+            if (-not $empty) { return }
+            $parent.DeleteSubKey($leaf, $false)
+        } catch {
+            return
+        } finally {
+            if ($null -ne $parent) { $parent.Close() }
+        }
+        $subkey = $parentPath
+    }
 }
 
 function Get-LockedUserName {
@@ -735,41 +907,82 @@ function Request-CredUiCredential {
     $passwordBuf = New-Object System.Text.StringBuilder 256
     $uSize = [uint32]256; $dSize = [uint32]256; $pSize = [uint32]256
     $ok = [ChildSessionCredentialNative]::CredUnPackAuthenticationBufferW(0, $outAuth, $outAuthSize, $userBuf, [ref]$uSize, $domainBuf, [ref]$dSize, $passwordBuf, [ref]$pSize)
-    try { [ChildSessionCredentialNative]::CredFree($outAuth) } catch { }
+    try { if ($outAuth -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeCoTaskMem($outAuth) } } catch { }
     if (-not $ok) { return $null }
     return @{ user = $userBuf.ToString(); domain = $domainBuf.ToString(); password = $passwordBuf.ToString(); save = ($save -ne 0) }
+}
+
+function Get-ChildSessionShellProgram {
+    # The child session must not run the user's logon startup entries: explorer is
+    # what launches HKCU Run entries (Steam, QQ, WeChat), and a single-instance
+    # program started here takes over from the main session. Start a hidden idle
+    # PowerShell as this session's shell instead of explorer: the desktop still
+    # exists for screenshots and input, but explorer never reads the Run list here.
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $shell)) { $shell = 'powershell.exe' }
+    return ('"' + $shell + '" -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Sleep -Seconds 31536000"')
+}
+
+function Set-ChildSessionShellProgram {
+    param([string]$Program)
+    if ([string]::IsNullOrWhiteSpace($Program)) { return $false }
+    try { $script:RdpOcx.SecuredSettings.StartProgram = $Program; return $true } catch { }
+    try { $script:RdpOcx.SecuredSettings2.StartProgram = $Program; return $true } catch { }
+    try { $script:RdpOcx.SecuredSettings3.StartProgram = $Program; return $true } catch { }
+    return $false
 }
 
 function Test-ChildSessionDesktopReady {
     param([int]$SessionId)
     if ($SessionId -le 0) { return $false }
     try {
-        $shell = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $SessionId })
+        # Ready = the session has an interactive shell. New child sessions run our
+        # hidden idle PowerShell instead of explorer (so HKCU Run entries never
+        # launch in the child session); a warm-reused older session still has
+        # explorer.
+        $shell = @(Get-Process -Name explorer,powershell -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $SessionId })
         return ($shell.Count -gt 0)
     } catch { return $false }
 }
 
+function Test-RdpClientConnected {
+    try {
+        if ($null -eq $script:RdpOcx) { return $false }
+        return [bool]$script:RdpOcx.Connected
+    } catch { return $false }
+}
+
+function Test-ChildSessionConnectionReady {
+    param([int]$SessionId, [int]$PreviousSessionId = -1, [bool]$RequireRdpConnected = $false)
+    if ($SessionId -le 0) { return $false }
+    # WTSGetChildSessionId keeps returning a stale session left by an earlier attempt
+    # until the new child session exists, so the previous id never proves a new session.
+    if ($SessionId -eq $PreviousSessionId) { return $false }
+    if (-not (Test-ChildSessionDesktopReady -SessionId $SessionId)) { return $false }
+    if ($RequireRdpConnected -and -not (Test-RdpClientConnected)) { return $false }
+    return $true
+}
+
 function Wait-ChildSessionConnected {
-    param([int]$TimeoutSeconds, [int]$PreviousSessionId = -1)
+    param([int]$TimeoutSeconds, [int]$PreviousSessionId = -1, [switch]$RequireRdpConnected)
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $requireClient = [bool]$RequireRdpConnected
     while ([DateTime]::UtcNow -lt $deadline) {
         [System.Windows.Forms.Application]::DoEvents()
         $sid = [ChildSessionNative]::ChildSessionId()
-        # WTSGetChildSessionId keeps returning a stale session left by an earlier attempt
-        # until the new child session exists, so only a changed id proves a new session.
-        if ($sid -gt 0 -and (Test-ChildSessionDesktopReady -SessionId $sid)) { return $sid }
+        if (Test-ChildSessionConnectionReady -SessionId $sid -PreviousSessionId $PreviousSessionId -RequireRdpConnected $requireClient) { return $sid }
         Start-Sleep -Milliseconds 200
     }
     [System.Windows.Forms.Application]::DoEvents()
     $last = [ChildSessionNative]::ChildSessionId()
-    if ($last -gt 0 -and (Test-ChildSessionDesktopReady -SessionId $last)) { return $last }
+    if (Test-ChildSessionConnectionReady -SessionId $last -PreviousSessionId $PreviousSessionId -RequireRdpConnected $requireClient) { return $last }
     return -1
 }
 
 function Set-RdpCredentials {
-    param([string]$UserName, [string]$Password)
+    param([string]$UserName, [string]$Password, [string]$Domain = '')
     try { $script:RdpOcx.UserName = $UserName } catch { }
-    try { $script:RdpOcx.Domain = '' } catch { }
+    try { $script:RdpOcx.Domain = $Domain } catch { }
     try { $script:RdpOcx.AdvancedSettings2.ClearTextPassword = $Password } catch { }
     try { $script:RdpOcx.AdvancedSettings7.ClearTextPassword = $Password } catch { }
 }
@@ -788,16 +1001,10 @@ function Connect-ChildSession {
     $script:Reused = $false
     if ($null -eq $script:Rdp) { Initialize-RdpControl }
 
-    # Warm reuse: a child session left alive by an earlier host is reused fast.
+    # Warm reuse: a child session left alive by an earlier host may be reused, but only
+    # after this host's RDP client really connects to it. Never report ready on the WTS id alone.
     $existing = [ChildSessionNative]::ChildSessionId()
-    if ($existing -gt 0 -and [ChildSessionNative]::IsSessionConnected($existing)) {
-        $script:ChildSessionId = $existing
-        $script:Connected = $true
-        $script:Reused = $true
-        $script:TermServiceProcessId = GetTermServiceProcessId
-        Set-PreviewVisible -Visible $Preview
-        return $true
-    }
+    $reuseExisting = ($existing -gt 0 -and [ChildSessionNative]::IsSessionConnected($existing))
 
     $ocx = $script:Rdp.Ocx
     $enabled = [ChildSessionNative]::EnableChildSession($ocx)
@@ -813,6 +1020,11 @@ function Connect-ChildSession {
         $script:RdpOcx.AdvancedSettings2.RedirectPrinters = $false
     } catch { }
     try { $script:RdpOcx.AdvancedSettings9.EnableCredSspSupport = $true } catch { }
+    # Start the child session without explorer so the user's Run startup entries
+    # (Steam, QQ, WeChat, ...) never launch in it and cannot displace the main
+    # session's running copies.
+    $script:ChildSessionShellApplied = $false
+    try { $script:ChildSessionShellApplied = Set-ChildSessionShellProgram -Program (Get-ChildSessionShellProgram) } catch { }
     [void](Set-LoopbackCertificateTrust)
 
     # L1: UseCurrentToken - attempt with the current logon token first, no password.
@@ -820,18 +1032,28 @@ function Connect-ChildSession {
     try { Set-RdpCredentials -UserName '' -Password '' } catch { }
     $script:LastConnectError = ''
     try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
-    $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $existing
-    if ($sid -gt 0) { return (Complete-ChildSessionConnect -SessionId $sid -Preview $Preview) }
+    $waitPrevious = $existing
+    if ($reuseExisting) { $waitPrevious = -1 }
+    $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $waitPrevious -RequireRdpConnected:$reuseExisting
+    if ($sid -gt 0) {
+        if ($reuseExisting -and $sid -eq $existing) { $script:Reused = $true }
+        return (Complete-ChildSessionConnect -SessionId $sid -Preview $Preview)
+    }
 
-    # L2: saved credential from Windows Credential Manager, then LocalMachine DPAPI.
+    # L2: saved credential from the tool-owned Credential Manager target, then CurrentUser DPAPI.
     $saved = Get-SavedCredential
     if ($null -ne $saved) {
         if ($saved['source'] -eq 'dpapi') { $script:CredentialLevel = 'dpapi' } else { $script:CredentialLevel = 'credential-manager' }
         try { Set-RdpCredentials -UserName $saved['user'] -Password $saved['password'] } catch { }
         $previous = [ChildSessionNative]::ChildSessionId()
         try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
-        $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $previous
-        if ($sid -gt 0) { return (Complete-ChildSessionConnect -SessionId $sid -Preview $Preview) }
+        $waitPrevious = $previous
+        if ($reuseExisting) { $waitPrevious = -1 }
+        $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $waitPrevious -RequireRdpConnected:$reuseExisting
+        if ($sid -gt 0) {
+            if ($reuseExisting -and $sid -eq $existing) { $script:Reused = $true }
+            return (Complete-ChildSessionConnect -SessionId $sid -Preview $Preview)
+        }
         Clear-SavedCredential
     }
 
@@ -852,11 +1074,14 @@ function Connect-ChildSession {
             }
         }
         $script:CredentialLevel = 'credential-ui'
-        try { Set-RdpCredentials -UserName $cred.user -Password $cred.password } catch { }
+        try { Set-RdpCredentials -UserName $cred.user -Password $cred.password -Domain $cred.domain } catch { }
         $previous = [ChildSessionNative]::ChildSessionId()
         try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
-        $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $previous
+        $waitPrevious = $previous
+        if ($reuseExisting) { $waitPrevious = -1 }
+        $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $waitPrevious -RequireRdpConnected:$reuseExisting
         if ($sid -gt 0) {
+            if ($reuseExisting -and $sid -eq $existing) { $script:Reused = $true }
             if ($cred.save) {
                 try { [void][ChildSessionCredentialNative]::SaveCredential('evolution-cu/child-session/localhost', $cred.user, $cred.password) } catch { }
                 Save-DpapiCredential -UserName $cred.user -Password $cred.password | Out-Null
@@ -897,6 +1122,7 @@ try {
                                 if ($null -ne $req.options.preview) { $preview = [bool]$req.options.preview }
                             }
                             $okConnect = Connect-ChildSession -Width $width -Height $height -Preview $preview
+                            if (-not $okConnect) { Restore-LoopbackCertificateTrust }
                             if ($okConnect) {
                                 $reply = New-Reply -RequestId $requestId -Command 'connect' -Ok $true
                                 $reply['state'] = 'ready'
@@ -913,6 +1139,7 @@ try {
                                 Write-JsonLine $reply
                             }
                         } catch {
+                            Restore-LoopbackCertificateTrust
                             $reply = New-Reply -RequestId $requestId -Command 'connect' -Ok $false
                             $reply['errorCode'] = 'CONNECT_FAILED'
                             $reply['message'] = [string]$_.Exception.Message
@@ -939,6 +1166,7 @@ try {
                         $script:TermServiceProcessId = 0
                         $script:Reused = $false
                         Set-PreviewVisible -Visible $false
+                        Restore-LoopbackCertificateTrust
                         $reply = New-Reply -RequestId $requestId -Command 'disconnect' -Ok $true
                         $reply['disconnected'] = $true
                         Write-JsonLine $reply
@@ -952,6 +1180,9 @@ try {
             if ($sidNow -le 0) {
                 $wasConnected = $false
                 $script:Connected = $false
+                Stop-ChromeWatch
+                Set-PreviewVisible -Visible $false
+                Restore-LoopbackCertificateTrust
                 $event = [ordered]@{}
                 $event['v'] = 1
                 $event['event'] = 'disconnect'
@@ -963,6 +1194,8 @@ try {
         Start-Sleep -Milliseconds 30
     }
 } finally {
+    Stop-ChromeWatch
+    Restore-LoopbackCertificateTrust
     $script:AllowFormClose = $true
     try { if ($null -ne $script:Rdp) { $script:RdpOcx.Disconnect() } } catch { }
     try { if ($null -ne $script:Form) { $script:Form.Close() } } catch { }

@@ -61,19 +61,19 @@ export function parsePolicies(value: unknown): AppPolicy[] {
   return result;
 }
 
-let cache: { stamp: number; value: AppPolicy[] } | undefined;
+let cache: { path: string; stamp: number; value: AppPolicy[] } | undefined;
 
 export function readAppPolicies(): AppPolicy[] {
   const file = policiesFile();
   let stamp = 0;
   try { stamp = statSync(file).mtimeMs; } catch { /* absent: no overrides */ }
-  if (cache && cache.stamp === stamp) return cache.value;
+  if (cache && cache.path === file && cache.stamp === stamp) return cache.value;
   let value: AppPolicy[] = [];
   if (stamp !== 0) {
     try { value = parsePolicies(JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, ''))); }
     catch { value = []; }
   }
-  cache = { stamp, value };
+  cache = { path: file, stamp, value };
   return value;
 }
 

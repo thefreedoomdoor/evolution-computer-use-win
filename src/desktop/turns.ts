@@ -4,7 +4,7 @@ import type { AuditSink } from '../audit.ts';
 import type { Recording } from './recording.ts';
 
 /** What one desktop action hands back: short text, and the picture the agent acts on (`caption` when it is not a picture of now). */
-export interface DesktopResult { text: string; image?: Image }
+export interface DesktopResult { text: string; image?: Image; /** Non-fatal degradation the caller should surface as a warning (for example no default program for a document). */ warning?: string }
 export interface DesktopAction { at: string; action: string; app?: string; ok: boolean }
 
 /** What the agent is told once the user has stopped it: in the step that was cut off, and in every later one. */
@@ -96,6 +96,7 @@ export function createTurns<I extends { action: string }>(deps: {
         busy++;
         try {
           await deps.sign(true);
+          if (stops !== before) throw new Error(STOPPED);
           const result = await traced();
           if (stops !== before) throw new Error(STOPPED);
           await deps.sign(true);

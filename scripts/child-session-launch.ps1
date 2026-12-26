@@ -13,18 +13,19 @@
 param(
     [int]$SessionId = 0,
     [string]$Pipe = '',
-    [string]$Key = '',
     [string]$HelperPath = '',
     [string]$HelperArgs = '',
     [string]$WorkDir = '',
     [string]$StageDir = '',
     [string]$ResultFile = '',
     [string]$StagedJob = '',
+    [string]$HandoffPipe = '',
     [string]$ServiceName = '',
-    [string]$ScriptsRoot = '',
     [int]$WaitSeconds = 30,
+    [switch]$KeyStdin,
     [switch]$AsSystem,
-    [switch]$ServiceMode
+    [switch]$ServiceMode,
+    [switch]$ElevatedWorker
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,18 @@ if (-not (Test-Path -LiteralPath $script:PowerShellExe)) { $script:PowerShellExe
 $script:StagedScriptName = 'child-session-launch.ps1'
 $script:JobFileName = 'child-session-job.json'
 $script:ResultFileName = 'child-session-result.json'
+$script:HandoffPipePrefix = 'EvolutionCuSessionHandoff-'
+
+# The hello key is a shared secret for the single-connection helper pipe. Command lines are
+# visible to every process of the same user, so the key never travels on one: the Node session
+# launcher writes it to this process's stdin instead (and the elevated launcher passes it to
+# the SYSTEM helper through the process environment block only).
+$HelloKey = ''
+if ($KeyStdin) {
+    $HelloKey = [Console]::In.ReadLine()
+    if ($null -eq $HelloKey) { $HelloKey = '' }
+    $HelloKey = $HelloKey.Trim()
+}
 
 $nativeSource = @'
 using System;
@@ -195,6 +208,7 @@ namespace EvolutionCuChildSession
         public static uint ServiceSessionId;
         public static string ServiceCommandLine = "";
         public static string ServiceWorkDir = "";
+        public static string ServiceHelloKey = "";
         public static string ServiceName = "";
         public static SessionLaunchOutcome ServiceOutcome = null;
 
@@ -298,11 +312,41 @@ namespace EvolutionCuChildSession
             TryEnablePrivilege("SeRestorePrivilege");
         }
 
-        private static SessionLaunchOutcome TryCreateProcessAsUser(IntPtr token, string commandLine, string workDir, bool elevated)
+        private static IntPtr AppendEnvironmentVariable(IntPtr block, string name, string value)
+        {
+            if (block == IntPtr.Zero) return IntPtr.Zero;
+            List<string> entries = new List<string>();
+            long offset = block.ToInt64();
+            while (true)
+            {
+                string entry = Marshal.PtrToStringUni(new IntPtr(offset));
+                if (string.IsNullOrEmpty(entry)) break;
+                entries.Add(entry);
+                offset += (entry.Length + 1) * 2;
+            }
+            entries.Add(name + "=" + value);
+            string joined = string.Join("\0", entries.ToArray()) + "\0";
+            return Marshal.StringToHGlobalUni(joined);
+        }
+
+        private static SessionLaunchOutcome TryCreateProcessAsUser(IntPtr token, string commandLine, string workDir, bool elevated, string helloKey)
         {
             SessionLaunchOutcome outcome = new SessionLaunchOutcome();
             IntPtr environment = IntPtr.Zero;
             bool haveEnvironment = NativeMethods.CreateEnvironmentBlock(out environment, token, false);
+            bool ownEnvironment = false;
+            if (haveEnvironment && !string.IsNullOrEmpty(helloKey))
+            {
+                // The helper reads the pipe key from its environment block so the key
+                // never shows up on any process command line.
+                IntPtr withKey = AppendEnvironmentVariable(environment, "EVOCU_SESSION_HELLO_KEY", helloKey);
+                if (withKey != IntPtr.Zero)
+                {
+                    NativeMethods.DestroyEnvironmentBlock(environment);
+                    environment = withKey;
+                    ownEnvironment = true;
+                }
+            }
 
             STARTUPINFO si = new STARTUPINFO();
             si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
@@ -321,7 +365,11 @@ namespace EvolutionCuChildSession
             bool created = NativeMethods.CreateProcessAsUserW(token, null, commandLine, IntPtr.Zero, IntPtr.Zero,
                 false, flags, haveEnvironment ? environment : IntPtr.Zero, cwd, ref si, out pi);
             int err = Marshal.GetLastWin32Error();
-            if (haveEnvironment) NativeMethods.DestroyEnvironmentBlock(environment);
+            if (haveEnvironment)
+            {
+                if (ownEnvironment) Marshal.FreeHGlobal(environment);
+                else NativeMethods.DestroyEnvironmentBlock(environment);
+            }
 
             if (created)
             {
@@ -344,7 +392,7 @@ namespace EvolutionCuChildSession
             return outcome;
         }
 
-        public static SessionLaunchOutcome TryLaunchWithToken(IntPtr token, uint sessionId, string commandLine, string workDir, bool allowUnelevatedFallback)
+        public static SessionLaunchOutcome TryLaunchWithToken(IntPtr token, uint sessionId, string commandLine, string workDir, bool allowUnelevatedFallback, string helloKey)
         {
             string sid = GetTokenUserSid(token);
             if (!IsUserAccountSid(sid))
@@ -370,7 +418,7 @@ namespace EvolutionCuChildSession
                         {
                             try
                             {
-                                SessionLaunchOutcome linkedOutcome = TryCreateProcessAsUser(linkedPrimary, commandLine, workDir, true);
+                                SessionLaunchOutcome linkedOutcome = TryCreateProcessAsUser(linkedPrimary, commandLine, workDir, true, helloKey);
                                 if (linkedOutcome.Ok) return linkedOutcome;
                             }
                             finally
@@ -391,7 +439,7 @@ namespace EvolutionCuChildSession
             {
                 try
                 {
-                    SessionLaunchOutcome primaryOutcome = TryCreateProcessAsUser(primary, commandLine, workDir, elevationType == 2);
+                    SessionLaunchOutcome primaryOutcome = TryCreateProcessAsUser(primary, commandLine, workDir, elevationType == 2, helloKey);
                     if (primaryOutcome.Ok) return primaryOutcome;
                 }
                 finally
@@ -407,7 +455,7 @@ namespace EvolutionCuChildSession
                 {
                     try
                     {
-                        SessionLaunchOutcome plainOutcome = TryCreateProcessAsUser(plain, commandLine, workDir, false);
+                        SessionLaunchOutcome plainOutcome = TryCreateProcessAsUser(plain, commandLine, workDir, false, helloKey);
                         if (plainOutcome.Ok) return plainOutcome;
                     }
                     finally
@@ -458,7 +506,7 @@ namespace EvolutionCuChildSession
             return result;
         }
 
-        public static SessionLaunchOutcome LaunchDirect(uint sessionId, string commandLine, string workDir, bool allowUnelevatedFallback)
+        public static SessionLaunchOutcome LaunchDirect(uint sessionId, string commandLine, string workDir, bool allowUnelevatedFallback, string helloKey)
         {
             EnableRequiredPrivileges();
 
@@ -468,7 +516,7 @@ namespace EvolutionCuChildSession
             {
                 try
                 {
-                    SessionLaunchOutcome fromWts = TryLaunchWithToken(userToken, sessionId, commandLine, workDir, allowUnelevatedFallback);
+                    SessionLaunchOutcome fromWts = TryLaunchWithToken(userToken, sessionId, commandLine, workDir, allowUnelevatedFallback, helloKey);
                     if (fromWts.Ok) return fromWts;
                     detail = fromWts.Message;
                 }
@@ -495,7 +543,7 @@ namespace EvolutionCuChildSession
                     {
                         string sid = GetTokenUserSid(procToken);
                         if (!IsUserAccountSid(sid)) continue;
-                        SessionLaunchOutcome fromProcess = TryLaunchWithToken(procToken, sessionId, commandLine, workDir, allowUnelevatedFallback);
+                        SessionLaunchOutcome fromProcess = TryLaunchWithToken(procToken, sessionId, commandLine, workDir, allowUnelevatedFallback, helloKey);
                         if (fromProcess.Ok) return fromProcess;
                         detail = fromProcess.Message;
                     }
@@ -590,7 +638,7 @@ namespace EvolutionCuChildSession
             NativeMethods.SetServiceStatus(ServiceStatusHandle, ref status);
             try
             {
-                ServiceOutcome = LaunchDirect(ServiceSessionId, ServiceCommandLine, ServiceWorkDir, true);
+                ServiceOutcome = LaunchDirect(ServiceSessionId, ServiceCommandLine, ServiceWorkDir, true, ServiceHelloKey);
             }
             catch (Exception ex)
             {
@@ -610,16 +658,10 @@ namespace EvolutionCuChildSession
 }
 '@
 
-$resolvedScriptsRoot = $ScriptsRoot
-if ([string]::IsNullOrEmpty($resolvedScriptsRoot) -and -not [string]::IsNullOrEmpty($StagedJob) -and [IO.File]::Exists($StagedJob)) {
-    try {
-        $preJob = Get-Content -LiteralPath $StagedJob -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $preJob -and $null -ne $preJob.PSObject.Properties['scriptsRoot']) {
-            $resolvedScriptsRoot = [string]$preJob.scriptsRoot
-        }
-    } catch { }
-}
-if ([string]::IsNullOrEmpty($resolvedScriptsRoot)) { $resolvedScriptsRoot = $PSScriptRoot }
+# The scripts root is never taken from the caller or from a staged job file: a job JSON
+# that named an arbitrary scriptsRoot used to let a low-privilege user get native-loader.ps1
+# from their own directory loaded as SYSTEM. Only this script's own directory is trusted.
+$resolvedScriptsRoot = $PSScriptRoot
 
 $precompiledSession = $false
 $nativeLoaderPath = Join-Path $resolvedScriptsRoot 'native-loader.ps1'
@@ -710,7 +752,9 @@ function Get-QuotedArg {
 }
 
 function Get-HelperCommandLine {
-    param([string]$HelperPath, [string]$PipeName, [string]$HelloKey, [string]$HelperArgs)
+    # The hello key is not an argument: the helper reads EVOCU_SESSION_HELLO_KEY from the
+    # environment block this launcher builds for it.
+    param([string]$HelperPath, [string]$PipeName, [string]$HelperArgs)
     $parts = New-Object System.Collections.ArrayList
     [void]$parts.Add((Get-QuotedArg $script:PowerShellExe))
     [void]$parts.Add('-NoProfile')
@@ -723,10 +767,92 @@ function Get-HelperCommandLine {
     [void]$parts.Add((Get-QuotedArg $HelperPath))
     [void]$parts.Add('-Pipe')
     [void]$parts.Add((Get-QuotedArg $PipeName))
-    [void]$parts.Add('-Key')
-    [void]$parts.Add((Get-QuotedArg $HelloKey))
     if (-not [string]::IsNullOrEmpty($HelperArgs)) { [void]$parts.Add($HelperArgs) }
     return ($parts -join ' ')
+}
+
+function New-HandoffPipe {
+    param([string]$PipeName)
+    # One-shot pipe whose DACL admits only SYSTEM and Administrators: a same-user process
+    # can neither connect nor read the hello key carried in the handoff.
+    $security = New-Object System.IO.Pipes.PipeSecurity
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sidValue in @('S-1-5-18', 'S-1-5-32-544')) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.IO.Pipes.PipeAccessRule($sid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($rule)
+    }
+    return (New-Object System.IO.Pipes.NamedPipeServerStream($PipeName, [System.IO.Pipes.PipeDirection]::Out, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None, 65536, 65536, $security))
+}
+
+function Test-HandoffPipeClient {
+    param($Pipe, [int]$ExpectedProcessId)
+    # The server writes the hello key only to the elevated worker it started: the client
+    # process id must be that worker and its token must be elevated.
+    if ($null -eq $Pipe -or $ExpectedProcessId -le 0) { return $false }
+    if (-not ('EvolutionCuHandoff.PipeClientGuard' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace EvolutionCuHandoff
+{
+    public static class PipeClientGuard
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, IntPtr tokenInformation, int tokenInformationLength, out int returnLength);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        public static bool IsExpectedElevatedClient(IntPtr pipeHandle, int expectedProcessId)
+        {
+            if (pipeHandle == IntPtr.Zero || pipeHandle == new IntPtr(-1)) { return false; }
+            try
+            {
+                uint clientPid = 0;
+                if (!GetNamedPipeClientProcessId(pipeHandle, out clientPid)) { return false; }
+                if (clientPid == 0 || clientPid != (uint)expectedProcessId) { return false; }
+                IntPtr process = OpenProcess(0x1000, false, (int)clientPid);
+                if (process == IntPtr.Zero) { return false; }
+                try
+                {
+                    IntPtr token = IntPtr.Zero;
+                    if (!OpenProcessToken(process, 0x0008, out token)) { return false; }
+                    try
+                    {
+                        int size = 0;
+                        GetTokenInformation(token, 20, IntPtr.Zero, 0, out size);
+                        if (size < 4) { return false; }
+                        IntPtr buffer = Marshal.AllocHGlobal(size);
+                        try
+                        {
+                            int written = 0;
+                            if (!GetTokenInformation(token, 20, buffer, size, out written)) { return false; }
+                            return Marshal.ReadInt32(buffer) != 0;
+                        }
+                        finally { Marshal.FreeHGlobal(buffer); }
+                    }
+                    finally { CloseHandle(token); }
+                }
+                finally { CloseHandle(process); }
+            }
+            catch (Exception) { return false; }
+        }
+    }
+}
+'@ -Language CSharp -ErrorAction Stop | Out-Null
+    }
+    try {
+        $handle = $Pipe.SafePipeHandle.DangerousGetHandle()
+        return [bool][EvolutionCuHandoff.PipeClientGuard]::IsExpectedElevatedClient($handle, $ExpectedProcessId)
+    } catch {
+        return $false
+    }
 }
 
 function Get-StagedScriptPath {
@@ -734,20 +860,266 @@ function Get-StagedScriptPath {
     return (Join-Path $StageDir $script:StagedScriptName)
 }
 
-function Copy-StagedScript {
-    param([string]$StageDir)
-    $destination = Get-StagedScriptPath $StageDir
-    if ([System.IO.Path]::GetFullPath($destination) -ne [System.IO.Path]::GetFullPath($script:ScriptPath)) {
-        Copy-Item -LiteralPath $script:ScriptPath -Destination $destination -Force
+function Test-ReparsePointInPath {
+    param([string]$Path)
+    # True only when neither the path nor any existing ancestor is a reparse point
+    # (junction, symlink or mount point): a redirected parent would silently move a
+    # privileged directory somewhere a same-user process can write.
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    try {
+        $current = [System.IO.Path]::GetFullPath($Path)
+        while ($true) {
+            $root = [System.IO.Path]::GetPathRoot($current)
+            $probe = $current
+            if ($probe.Length -gt $root.Length) { $probe = $probe.TrimEnd('\') }
+            if ([System.IO.File]::Exists($probe) -or [System.IO.Directory]::Exists($probe)) {
+                $attrs = [System.IO.File]::GetAttributes($probe)
+                if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            }
+            if ($probe.Length -le $root.Length) { break }
+            $parent = [System.IO.Path]::GetDirectoryName($probe)
+            if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) { break }
+            $current = $parent
+        }
+        return $true
+    } catch {
+        return $false
     }
-    return $destination
+}
+
+function Protect-PrivilegedDirectory {
+    param([string]$Path)
+    # SYSTEM and Administrators only, inheritance removed, owner Administrators. Throws
+    # on failure: a directory that could not be locked down is never used for staging.
+    if ([string]::IsNullOrEmpty($Path)) { throw 'The privileged directory path is empty.' }
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    foreach ($sidValue in @('S-1-5-18', 'S-1-5-32-544')) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inheritance, $propagation, $allow)
+        $acl.AddAccessRule($rule)
+    }
+    [System.IO.Directory]::SetAccessControl($Path, $acl)
+    $di = New-Object System.IO.DirectoryInfo($Path)
+    $sec = $di.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access -bor [System.Security.AccessControl.AccessControlSections]::Owner)
+    $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+    $di.SetAccessControl($sec)
+}
+
+function Get-PrivilegedStageRoot {
+    # Only administrators can write under ProgramData\EvolutionCu. The ProgramData chain
+    # is checked for reparse points, and a directory that already exists must already be
+    # SYSTEM/Administrators-owned with a protected ACL: a same-user non-administrator
+    # process that pre-created it (it may still hold an open handle) can never be trusted.
+    $programData = [string]$env:ProgramData
+    if ([string]::IsNullOrWhiteSpace($programData)) { throw 'ProgramData is not set.' }
+    if (-not (Test-ReparsePointInPath -Path $programData)) { throw 'The ProgramData path contains a reparse point.' }
+    if (-not [System.IO.Directory]::Exists($programData)) { throw 'The ProgramData directory does not exist.' }
+    $base = Join-Path $programData 'EvolutionCu'
+    $root = Join-Path $base 'session-stage'
+    foreach ($dir in @($base, $root)) {
+        if (-not [System.IO.Directory]::Exists($dir)) {
+            [void][System.IO.Directory]::CreateDirectory($dir)
+            Protect-PrivilegedDirectory -Path $dir
+        }
+        if (-not (Test-PrivilegedDirectory -Path $dir)) { throw ('The privileged staging directory failed validation: ' + $dir) }
+    }
+    return $root
+}
+
+function Get-ScriptSha256 {
+    param([string]$Path)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [System.IO.File]::OpenRead($Path)
+            try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    } catch {
+        return ''
+    }
+}
+
+function New-PrivilegedStage {
+    param([string]$ScriptPath, [string]$ExpectedSha256)
+    # The job pins the hash of the script the elevated caller itself started from
+    # (ExpectedSha256). The source is hashed before the copy and the staged copy is hashed
+    # again after it: a same-user process swapping the user-writable source in between
+    # cannot make the staged script differ from the protected baseline.
+    if ([string]::IsNullOrEmpty($ExpectedSha256) -or ($ExpectedSha256 -notmatch '^[0-9a-f]{64}$')) { return $null }
+    try {
+        if (-not (Test-ReparsePointInPath -Path $ScriptPath)) { return $null }
+        $sourceHash = Get-ScriptSha256 -Path $ScriptPath
+        if ([string]::IsNullOrEmpty($sourceHash)) { return $null }
+        if ($sourceHash -ne $ExpectedSha256) { return $null }
+        $root = Get-PrivilegedStageRoot
+        $stageDir = Join-Path $root ('run-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
+        [void][System.IO.Directory]::CreateDirectory($stageDir)
+        Protect-PrivilegedDirectory -Path $stageDir
+        if (-not (Test-PrivilegedDirectory -Path $stageDir)) { return $null }
+        $destination = Get-StagedScriptPath $stageDir
+        if ([System.IO.Path]::GetFullPath($destination) -ne [System.IO.Path]::GetFullPath($ScriptPath)) {
+            [System.IO.File]::Copy($ScriptPath, $destination, $true)
+        }
+        if (-not (Test-ReparsePointInPath -Path $destination)) { return $null }
+        $hash = Get-ScriptSha256 -Path $destination
+        if ([string]::IsNullOrEmpty($hash)) { return $null }
+        if ($hash -ne $ExpectedSha256) { return $null }
+        return [ordered]@{ stageDir = $stageDir; scriptPath = $destination; scriptHash = $hash }
+    } catch {
+        return $null
+    }
+}
+
+function Test-PrivilegedDirectory {
+    param([string]$Path)
+    # Owner, DACL, deny ACEs and reparse points are all part of the check: a directory is
+    # privileged only when it is owned by SYSTEM or Administrators, its DACL is protected,
+    # every ACE allows only SYSTEM/Administrators, no Deny ACE exists, and no ancestor is
+    # a reparse point.
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        if (-not [System.IO.Directory]::Exists($full)) { return $false }
+        if (-not (Test-ReparsePointInPath -Path $full)) { return $false }
+        $allowed = @('S-1-5-18', 'S-1-5-32-544')
+        $di = New-Object System.IO.DirectoryInfo($full)
+        $acl = $di.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access -bor [System.Security.AccessControl.AccessControlSections]::Owner)
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if ($allowed -notcontains $ownerSid) { return $false }
+        $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+        $hasSystem = $false
+        $hasAdmins = $false
+        foreach ($rule in $rules) {
+            $sid = $rule.IdentityReference.Value
+            $type = [string]$rule.AccessControlType
+            $rights = [string]$rule.FileSystemRights
+            if ($type -eq 'Deny') { return $false }
+            if ($allowed -notcontains $sid) { return $false }
+            if (($rights -match 'FullControl') -or ($rights -match 'Modify') -or ($rights -match 'Write')) {
+                if ($sid -eq 'S-1-5-18') { $hasSystem = $true }
+                if ($sid -eq 'S-1-5-32-544') { $hasAdmins = $true }
+            }
+        }
+        return ($hasSystem -and $hasAdmins)
+    } catch {
+        return $false
+    }
+}
+
+function Test-StageFilePath {
+    param([string]$Path, [string]$StageDir)
+    if ([string]::IsNullOrEmpty($Path) -or [string]::IsNullOrEmpty($StageDir)) { return $false }
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $fullDir = [System.IO.Path]::GetFullPath($StageDir).TrimEnd('\') + '\'
+        if (-not $fullPath.StartsWith($fullDir, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $rest = $fullPath.Substring($fullDir.Length)
+        if ($rest.Length -eq 0 -or $rest.Contains('\') -or $rest.Contains('/')) { return $false }
+        if (-not (Test-ReparsePointInPath -Path $fullPath)) { return $false }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-UserResultPath {
+    param([string]$Path, [string]$StageDir)
+    if (-not (Test-StageFilePath -Path $Path -StageDir $StageDir)) { return $false }
+    try {
+        $fullDir = [System.IO.Path]::GetFullPath($StageDir)
+        if (-not [System.IO.Directory]::Exists($fullDir)) { return $false }
+        if (([System.IO.File]::GetAttributes($fullDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if ([System.IO.File]::Exists($Path)) { return $false }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-TrustedJob {
+    param([string]$JobPath)
+    # A job is trusted only when it sits in an administrator-only staging directory,
+    # next to a staged copy of this script whose SHA-256 the job pins, and this process
+    # is that staged copy. scriptsRoot is never read from the job.
+    if ([string]::IsNullOrEmpty($JobPath)) { return $null }
+    $jobDir = Split-Path -Parent $JobPath
+    # The job must sit directly under the administrator-only staging root; any other
+    # directory is not trusted even if its ACL looks right.
+    try {
+        $stageRoot = [System.IO.Path]::GetFullPath((Join-Path ([string]$env:ProgramData) 'EvolutionCu\session-stage')).TrimEnd('\')
+        $jobDirFull = [System.IO.Path]::GetFullPath($jobDir).TrimEnd('\')
+        if (-not $jobDirFull.StartsWith($stageRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+    } catch { return $null }
+    if (-not (Test-PrivilegedDirectory -Path $jobDir)) { return $null }
+    if (-not (Test-StageFilePath -Path $JobPath -StageDir $jobDir)) { return $null }
+    try { $job = Read-JobFile -Path $JobPath } catch { return $null }
+    if ($null -eq $job) { return $null }
+    foreach ($name in @('stageDir', 'scriptHash', 'commandLine', 'resultFile', 'helloKey')) {
+        if ($null -eq $job.PSObject.Properties[$name]) { return $null }
+    }
+    $stageDir = [string]$job.stageDir
+    if (-not (Test-PrivilegedDirectory -Path $stageDir)) { return $null }
+    if (-not (Test-StageFilePath -Path $JobPath -StageDir $stageDir)) { return $null }
+    $stagedScript = Get-StagedScriptPath -StageDir $stageDir
+    if (-not [System.IO.File]::Exists($stagedScript)) { return $null }
+    $actual = Get-ScriptSha256 -Path $stagedScript
+    if ([string]::IsNullOrEmpty($actual)) { return $null }
+    if ($actual -ne ([string]$job.scriptHash).ToLowerInvariant()) { return $null }
+    if ([System.IO.Path]::GetFullPath($script:ScriptPath) -ne [System.IO.Path]::GetFullPath($stagedScript)) { return $null }
+    return $job
+}
+
+function New-StageJob {
+    param([string]$StageDir, [string]$ScriptHash, [uint32]$SessionId, [string]$Pipe, [string]$HelloKey, [string]$HelperPath, [string]$HelperArgs, [string]$WorkDir, [int]$WaitSeconds, [string]$CommandLine, [string]$ResultFile)
+    return [ordered]@{
+        sessionId = $SessionId
+        pipe = $Pipe
+        helloKey = $HelloKey
+        helperPath = $HelperPath
+        helperArgs = $HelperArgs
+        workDir = $WorkDir
+        stageDir = $StageDir
+        scriptHash = $ScriptHash
+        waitSeconds = $WaitSeconds
+        commandLine = $CommandLine
+        resultFile = $ResultFile
+    }
+}
+
+function Write-StageJob {
+    param([string]$Path, $Job)
+    Write-Utf8NoBom -Path $Path -Text (ConvertTo-Json -InputObject $Job -Depth 6 -Compress)
+}
+
+function Write-NewResultFile {
+    param([string]$Path, $Result)
+    # CreateNew: an existing file is refused, so a pre-created or redirected path can
+    # never make the elevated worker overwrite something else.
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    $bytes = $encoding.GetBytes((ConvertTo-Json -InputObject $Result -Depth 8 -Compress))
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+}
+
+function Write-ValidationFailure {
+    param([string]$ResultFile, [string]$Tier, [string]$Message)
+    if ([string]::IsNullOrEmpty($ResultFile)) { return }
+    try {
+        Write-ResultFile -Path $ResultFile -Result (New-SessionResult -Ok $false -Tier $Tier -Elevated $false -ProcessId 0 -ErrorCode 1 -Message $Message -Attempts @() -UacCancelled $false)
+    } catch { }
 }
 
 # --- tier A: direct CreateProcessAsUserW -------------------------------------
 
 function Invoke-DirectTier {
-    param([uint32]$SessionId, [string]$CommandLine, [string]$WorkDir, [bool]$AllowUnelevated)
-    $outcome = [EvolutionCuChildSession.SessionLaunchNative]::LaunchDirect($SessionId, $CommandLine, $WorkDir, $AllowUnelevated)
+    param([uint32]$SessionId, [string]$CommandLine, [string]$WorkDir, [string]$HelloKey, [bool]$AllowUnelevated)
+    $outcome = [EvolutionCuChildSession.SessionLaunchNative]::LaunchDirect($SessionId, $CommandLine, $WorkDir, $AllowUnelevated, $HelloKey)
     return New-Attempt -Tier 'direct' -Ok ([bool]$outcome.Ok) -Elevated ([bool]$outcome.Elevated) -ProcessId ([int]$outcome.Pid) -ErrorCode ([int]$outcome.ErrorCode) -Message ([string]$outcome.Message)
 }
 
@@ -758,13 +1130,26 @@ function Invoke-TaskTier {
     # schtasks prints ordinary failures on stderr; under PowerShell 5.1 a global
     # ErrorActionPreference=Stop would turn that into a terminating NativeCommandError.
     $ErrorActionPreference = 'Continue'
+    $stageDir = [string]$Job.stageDir
+    if (-not (Test-PrivilegedDirectory -Path $stageDir)) {
+        return New-Attempt -Tier 'task' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch staging directory is not restricted to administrators.'
+    }
+    if (-not (Test-StageFilePath -Path $JobPath -StageDir $stageDir)) {
+        return New-Attempt -Tier 'task' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch job is outside the staging directory.'
+    }
+    if (-not (Test-StageFilePath -Path $ResultFile -StageDir $stageDir)) {
+        return New-Attempt -Tier 'task' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch result path is outside the staging directory.'
+    }
+    $stagedScript = Get-StagedScriptPath -StageDir $stageDir
+    if (-not [System.IO.File]::Exists($stagedScript)) {
+        return New-Attempt -Tier 'task' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The staged session launcher script is missing.'
+    }
     $taskName = 'EvolutionCuChildSession-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
-    $stagedScript = Copy-StagedScript -StageDir ([string]$Job.stageDir)
     # schtasks /TR is capped at 261 characters, and Task Scheduler rejects a long
     # inline PowerShell command line (0x80070001). Put the command in a tiny .cmd
     # launcher and pass only its path to /TR.
-    $taskCmdPath = Join-Path ([string]$Job.stageDir) 'child-session-task.cmd'
-    $taskCommand = '"' + $script:PowerShellExe + '" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $stagedScript + '" -AsSystem -StagedJob "' + $JobPath + '"'
+    $taskCmdPath = Join-Path $stageDir 'child-session-task.cmd'
+    $taskCommand = '"' + $script:PowerShellExe + '" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $stagedScript + '" -AsSystem -StagedJob "' + $JobPath + '" -ResultFile "' + $ResultFile + '"'
     Set-Content -LiteralPath $taskCmdPath -Value @('@echo off', $taskCommand) -Encoding ASCII
     $tr = $taskCmdPath
 
@@ -806,27 +1191,42 @@ function Invoke-TaskTier {
 function Invoke-ServiceTier {
     param($Job, [string]$JobPath, [string]$ResultFile, [int]$WaitSeconds = 30)
     $serviceName = 'EvolutionCuChildSessionSvc' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
-    $stagedScript = Copy-StagedScript -StageDir ([string]$Job.stageDir)
-    $binaryPath = (Get-QuotedArg $script:PowerShellExe) + ' -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ' + (Get-QuotedArg $stagedScript) + ' -ServiceMode -StagedJob ' + (Get-QuotedArg $JobPath) + ' -ServiceName ' + $serviceName
+    $stageDir = [string]$Job.stageDir
+    if (-not (Test-PrivilegedDirectory -Path $stageDir)) {
+        return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch staging directory is not restricted to administrators.'
+    }
+    if (-not (Test-StageFilePath -Path $JobPath -StageDir $stageDir)) {
+        return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch job is outside the staging directory.'
+    }
+    if (-not (Test-StageFilePath -Path $ResultFile -StageDir $stageDir)) {
+        return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launch result path is outside the staging directory.'
+    }
+    $stagedScript = Get-StagedScriptPath -StageDir $stageDir
+    if (-not [System.IO.File]::Exists($stagedScript)) {
+        return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The staged session launcher script is missing.'
+    }
+    $binaryPath = (Get-QuotedArg $script:PowerShellExe) + ' -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ' + (Get-QuotedArg $stagedScript) + ' -ServiceMode -StagedJob ' + (Get-QuotedArg $JobPath) + ' -ResultFile ' + (Get-QuotedArg $ResultFile) + ' -ServiceName ' + $serviceName
 
     $rc = [EvolutionCuChildSession.SessionLaunchNative]::CreateAndStartService($serviceName, $binaryPath)
-    if ($rc -ne 0) {
-        $msg = 'CreateServiceW/StartServiceW failed with error ' + $rc.ToString()
-        return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode $rc -Message $msg
-    }
+    try {
+        if ($rc -ne 0) {
+            $msg = 'CreateServiceW/StartServiceW failed with error ' + $rc.ToString()
+            return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode $rc -Message $msg
+        }
 
-    $deadline = (Get-Date).AddSeconds([Math]::Max($WaitSeconds, 1))
-    while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $ResultFile) { break }
-        Start-Sleep -Milliseconds 250
-    }
+        $deadline = (Get-Date).AddSeconds([Math]::Max($WaitSeconds, 1))
+        while ((Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $ResultFile) { break }
+            Start-Sleep -Milliseconds 250
+        }
 
-    $serviceResult = $null
-    if (Test-Path -LiteralPath $ResultFile) {
-        try { $serviceResult = Get-Content -LiteralPath $ResultFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $serviceResult = $null }
+        $serviceResult = $null
+        if (Test-Path -LiteralPath $ResultFile) {
+            try { $serviceResult = Get-Content -LiteralPath $ResultFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $serviceResult = $null }
+        }
+    } finally {
+        try { [EvolutionCuChildSession.SessionLaunchNative]::DeleteTempService($serviceName) } catch { }
     }
-
-    [EvolutionCuChildSession.SessionLaunchNative]::DeleteTempService($serviceName)
 
     if ($null -eq $serviceResult) {
         return New-Attempt -Tier 'service' -Ok $false -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The temporary LocalSystem service did not produce a result.'
@@ -838,20 +1238,41 @@ function Invoke-ServiceTier {
 # --- worker modes ------------------------------------------------------------
 
 if ($AsSystem) {
-    if ([string]::IsNullOrEmpty($StagedJob)) { exit 1 }
-    $job = Read-JobFile -Path $StagedJob
-    $outcome = [EvolutionCuChildSession.SessionLaunchNative]::LaunchDirect([uint32]$job.sessionId, [string]$job.commandLine, [string]$job.workDir, $true)
+    # Runs as SYSTEM. Only a job inside an administrator-only staging directory whose
+    # staged script hash matches the script being executed is trusted.
+    $job = Get-TrustedJob -JobPath $StagedJob
+    if ($null -eq $job) {
+        Write-ValidationFailure -ResultFile $ResultFile -Tier 'task' -Message 'The staged session launch job failed validation.'
+        exit 1
+    }
+    $resultPath = $ResultFile
+    if ([string]::IsNullOrEmpty($resultPath)) { $resultPath = [string]$job.resultFile }
+    if (-not (Test-StageFilePath -Path $resultPath -StageDir ([string]$job.stageDir))) {
+        Write-ValidationFailure -ResultFile $ResultFile -Tier 'task' -Message 'The session launch result path is outside the staging directory.'
+        exit 1
+    }
+    $outcome = [EvolutionCuChildSession.SessionLaunchNative]::LaunchDirect([uint32]$job.sessionId, [string]$job.commandLine, [string]$job.workDir, $true, [string]$job.helloKey)
     $result = New-SessionResult -Ok ([bool]$outcome.Ok) -Tier 'task' -Elevated ([bool]$outcome.Elevated) -ProcessId ([int]$outcome.Pid) -ErrorCode ([int]$outcome.ErrorCode) -Message ([string]$outcome.Message) -Attempts @() -UacCancelled $false
-    Write-ResultFile -Path ([string]$job.resultFile) -Result $result
+    Write-ResultFile -Path $resultPath -Result $result
     if ($outcome.Ok) { exit 0 } else { exit 1 }
 }
 
 if ($ServiceMode) {
-    if ([string]::IsNullOrEmpty($StagedJob)) { exit 1 }
-    $job = Read-JobFile -Path $StagedJob
+    $job = Get-TrustedJob -JobPath $StagedJob
+    if ($null -eq $job) {
+        Write-ValidationFailure -ResultFile $ResultFile -Tier 'service' -Message 'The staged session launch job failed validation.'
+        exit 1
+    }
+    $resultPath = $ResultFile
+    if ([string]::IsNullOrEmpty($resultPath)) { $resultPath = [string]$job.resultFile }
+    if (-not (Test-StageFilePath -Path $resultPath -StageDir ([string]$job.stageDir))) {
+        Write-ValidationFailure -ResultFile $ResultFile -Tier 'service' -Message 'The session launch result path is outside the staging directory.'
+        exit 1
+    }
     [EvolutionCuChildSession.SessionLaunchNative]::ServiceSessionId = [uint32]$job.sessionId
     [EvolutionCuChildSession.SessionLaunchNative]::ServiceCommandLine = [string]$job.commandLine
     [EvolutionCuChildSession.SessionLaunchNative]::ServiceWorkDir = [string]$job.workDir
+    [EvolutionCuChildSession.SessionLaunchNative]::ServiceHelloKey = [string]$job.helloKey
     $dispatchRc = [EvolutionCuChildSession.SessionLaunchNative]::RunOneShotServiceEntry($ServiceName)
     $outcome = [EvolutionCuChildSession.SessionLaunchNative]::ServiceOutcome
     if ($null -eq $outcome) {
@@ -861,37 +1282,81 @@ if ($ServiceMode) {
         $outcome.Message = 'The service dispatcher returned before the service main ran (error ' + $dispatchRc.ToString() + ').'
     }
     $result = New-SessionResult -Ok ([bool]$outcome.Ok) -Tier 'service' -Elevated ([bool]$outcome.Elevated) -ProcessId ([int]$outcome.Pid) -ErrorCode ([int]$outcome.ErrorCode) -Message ([string]$outcome.Message) -Attempts @() -UacCancelled $false
-    Write-ResultFile -Path ([string]$job.resultFile) -Result $result
+    Write-ResultFile -Path $resultPath -Result $result
     if ($outcome.Ok) { exit 0 } else { exit 1 }
 }
 
-if (-not [string]::IsNullOrEmpty($StagedJob)) {
-    # Elevated worker started by UAC: try the SYSTEM scheduled task, then the temp service.
-    $job = Read-JobFile -Path $StagedJob
+if ($ElevatedWorker) {
+    # Started by UAC as an administrator. Read the handoff from the caller's one-shot
+    # named pipe (its DACL admits only SYSTEM and Administrators), stage this script into
+    # an administrator-only directory against the baseline hash the caller pinned, run the
+    # SYSTEM task and then the temp service against that staging directory, and write the
+    # summary back to the caller's result file with CreateNew.
     $resultPath = $ResultFile
-    if ([string]::IsNullOrEmpty($resultPath)) { $resultPath = [string]$job.resultFile }
-
-    $attempts = New-Object System.Collections.ArrayList
-    $taskAttempt = Invoke-TaskTier -Job $job -JobPath $StagedJob -ResultFile $resultPath -WaitSeconds $WaitSeconds
-    [void]$attempts.Add($taskAttempt)
-    if ($taskAttempt.ok) {
-        $result = New-SessionResult -Ok $true -Tier 'task' -Elevated ([bool]$taskAttempt.elevated) -ProcessId ([int]$taskAttempt.pid) -ErrorCode 0 -Message ([string]$taskAttempt.message) -Attempts $attempts -UacCancelled $false
-        Write-ResultFile -Path $resultPath -Result $result
-        exit 0
+    $result = $null
+    $handoff = $null
+    if (-not [string]::IsNullOrWhiteSpace($HandoffPipe)) {
+        try {
+            $handoffClient = New-Object System.IO.Pipes.NamedPipeClientStream('.', $HandoffPipe, [System.IO.Pipes.PipeDirection]::In, [System.IO.Pipes.PipeOptions]::None)
+            try {
+                $handoffClient.Connect(30000)
+                $reader = New-Object System.IO.StreamReader($handoffClient, [System.Text.Encoding]::UTF8)
+                try {
+                    $handoffText = $reader.ReadToEnd()
+                    if (-not [string]::IsNullOrEmpty($handoffText)) { $handoff = $handoffText | ConvertFrom-Json }
+                } finally { $reader.Dispose() }
+            } finally { $handoffClient.Dispose() }
+        } catch { $handoff = $null }
     }
-
-    $serviceAttempt = Invoke-ServiceTier -Job $job -JobPath $StagedJob -ResultFile $resultPath -WaitSeconds $WaitSeconds
-    [void]$attempts.Add($serviceAttempt)
-    $ok = [bool]$serviceAttempt.ok
-    $result = New-SessionResult -Ok $ok -Tier 'service' -Elevated ([bool]$serviceAttempt.elevated) -ProcessId ([int]$serviceAttempt.pid) -ErrorCode ([int]$serviceAttempt.errorCode) -Message ([string]$serviceAttempt.message) -Attempts $attempts -UacCancelled $false
-    Write-ResultFile -Path $resultPath -Result $result
-    if ($ok) { exit 0 } else { exit 1 }
+    if ($null -eq $handoff) {
+        $result = New-SessionResult -Ok $false -Tier 'task' -Elevated $true -ProcessId 0 -ErrorCode 1 -Message 'The elevated session launch handoff could not be read.' -Attempts @() -UacCancelled $false
+        if (-not [string]::IsNullOrEmpty($resultPath)) { try { Write-ResultFile -Path $resultPath -Result $result } catch { } }
+        exit 1
+    }
+    $parentStage = [string]$handoff.parentStageDir
+    if ([string]::IsNullOrEmpty($resultPath)) { $resultPath = [string]$handoff.resultFile }
+    if (-not (Test-UserResultPath -Path $resultPath -StageDir $parentStage)) { exit 1 }
+    $commandLine = Get-HelperCommandLine -HelperPath ([string]$handoff.helperPath) -PipeName ([string]$handoff.pipe) -HelperArgs ([string]$handoff.helperArgs)
+    # The worker must have been started from the same script the caller pinned: the
+    # baseline hash travels with the handoff and is compared with this script on disk.
+    $handoffHash = ''
+    if ($null -ne $handoff.scriptHash) { $handoffHash = ([string]$handoff.scriptHash).ToLowerInvariant() }
+    $baselineHash = Get-ScriptSha256 -Path $script:ScriptPath
+    $stage = $null
+    if ([string]::IsNullOrEmpty($baselineHash) -or $baselineHash -ne $handoffHash) {
+        $result = New-SessionResult -Ok $false -Tier 'task' -Elevated $true -ProcessId 0 -ErrorCode 1 -Message 'The session launcher script changed before it could be staged.' -Attempts @() -UacCancelled $false
+    } elseif ($null -eq ($stage = New-PrivilegedStage -ScriptPath $script:ScriptPath -ExpectedSha256 $baselineHash)) {
+        $result = New-SessionResult -Ok $false -Tier 'task' -Elevated $true -ProcessId 0 -ErrorCode 1 -Message 'The session launcher could not prepare an administrator-only staging directory.' -Attempts @() -UacCancelled $false
+    } else {
+        $stageDir = [string]$stage.stageDir
+        $stageResultFile = Join-Path $stageDir $script:ResultFileName
+        $job = New-StageJob -StageDir $stageDir -ScriptHash ([string]$stage.scriptHash) -SessionId ([uint32]$handoff.sessionId) -Pipe ([string]$handoff.pipe) -HelloKey ([string]$handoff.helloKey) -HelperPath ([string]$handoff.helperPath) -HelperArgs ([string]$handoff.helperArgs) -WorkDir ([string]$handoff.workDir) -WaitSeconds ([int]$handoff.waitSeconds) -CommandLine $commandLine -ResultFile $stageResultFile
+        $jobPath = Join-Path $stageDir $script:JobFileName
+        Write-StageJob -Path $jobPath -Job $job
+        $wait = [Math]::Max([int]$handoff.waitSeconds, 1)
+        $attempts = New-Object System.Collections.ArrayList
+        $taskAttempt = Invoke-TaskTier -Job $job -JobPath $jobPath -ResultFile $stageResultFile -WaitSeconds $wait
+        [void]$attempts.Add($taskAttempt)
+        if ($taskAttempt.ok) {
+            $result = New-SessionResult -Ok $true -Tier 'task' -Elevated ([bool]$taskAttempt.elevated) -ProcessId ([int]$taskAttempt.pid) -ErrorCode 0 -Message ([string]$taskAttempt.message) -Attempts $attempts -UacCancelled $false
+        } else {
+            $serviceAttempt = Invoke-ServiceTier -Job $job -JobPath $jobPath -ResultFile $stageResultFile -WaitSeconds $wait
+            [void]$attempts.Add($serviceAttempt)
+            $ok = [bool]$serviceAttempt.ok
+            $result = New-SessionResult -Ok $ok -Tier 'service' -Elevated ([bool]$serviceAttempt.elevated) -ProcessId ([int]$serviceAttempt.pid) -ErrorCode ([int]$serviceAttempt.errorCode) -Message ([string]$serviceAttempt.message) -Attempts $attempts -UacCancelled $false
+        }
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $result) {
+        try { Write-NewResultFile -Path $resultPath -Result $result } catch { exit 1 }
+    }
+    if ($null -ne $result -and [bool]$result.ok) { exit 0 } else { exit 1 }
 }
 
 # --- normal delivery called by the Node session launcher ---------------------
 
 $isAdministrator = Test-IsAdministrator
-$commandLine = Get-HelperCommandLine -HelperPath $HelperPath -PipeName $Pipe -HelloKey $Key -HelperArgs $HelperArgs
+$commandLine = Get-HelperCommandLine -HelperPath $HelperPath -PipeName $Pipe -HelperArgs $HelperArgs
 
 if ([string]::IsNullOrWhiteSpace($StageDir)) {
     $StageDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ecusl-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -903,7 +1368,6 @@ if ($StageDir -match '\s') {
     exit 1
 }
 
-$jobPath = Join-Path $StageDir $script:JobFileName
 $resultFile = Join-Path $StageDir $script:ResultFileName
 
 $attempts = New-Object System.Collections.ArrayList
@@ -912,7 +1376,7 @@ $attempts = New-Object System.Collections.ArrayList
 # direct launch (it would consume the single-connection named pipe). Only non-admins
 # may accept the unelevated direct result.
 $allowUnelevatedDirect = -not $isAdministrator
-$directAttempt = Invoke-DirectTier -SessionId ([uint32]$SessionId) -CommandLine $commandLine -WorkDir $WorkDir -AllowUnelevated $allowUnelevatedDirect
+$directAttempt = Invoke-DirectTier -SessionId ([uint32]$SessionId) -CommandLine $commandLine -WorkDir $WorkDir -HelloKey $HelloKey -AllowUnelevated $allowUnelevatedDirect
 [void]$attempts.Add($directAttempt)
 if ($directAttempt.ok) {
     $okResult = New-SessionResult -Ok $true -Tier 'direct' -Elevated ([bool]$directAttempt.elevated) -ProcessId ([int]$directAttempt.pid) -ErrorCode 0 -Message ([string]$directAttempt.message) -Attempts $attempts -UacCancelled $false
@@ -920,56 +1384,115 @@ if ($directAttempt.ok) {
     exit 0
 }
 
-# The staged job JSON has a no-space path (StageDir was checked above): the scheduled
-# task command line (/TR) must not contain quotes or spaces.
-$jobObject = [ordered]@{
-    sessionId = $SessionId
-    pipe = $Pipe
-    helloKey = $Key
-    helperPath = $HelperPath
-    helperArgs = $HelperArgs
-    workDir = $WorkDir
-    stageDir = $StageDir
-    scriptsRoot = $resolvedScriptsRoot
-    waitSeconds = $WaitSeconds
-    commandLine = $commandLine
-    resultFile = $resultFile
-}
-Write-Utf8NoBom -Path $jobPath -Text (ConvertTo-Json -InputObject $jobObject -Depth 6 -Compress)
-
 if ($isAdministrator) {
-    $taskAttempt = Invoke-TaskTier -Job $jobObject -JobPath $jobPath -ResultFile $resultFile -WaitSeconds $WaitSeconds
+    # Administrator caller: stage into an administrator-only directory (never the
+    # caller-writable StageDir) and run the SYSTEM task, then the temp service.
+    $baselineHash = Get-ScriptSha256 -Path $script:ScriptPath
+    $stage = $null
+    if (-not [string]::IsNullOrEmpty($baselineHash)) { $stage = New-PrivilegedStage -ScriptPath $script:ScriptPath -ExpectedSha256 $baselineHash }
+    if ($null -eq $stage) {
+        $failed = New-SessionResult -Ok $false -Tier 'task' -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launcher could not prepare an administrator-only staging directory.' -Attempts $attempts -UacCancelled $false
+        Write-SessionResultToStdout -Result $failed
+        exit 1
+    }
+    $stageDir = [string]$stage.stageDir
+    $stageResultFile = Join-Path $stageDir $script:ResultFileName
+    $job = New-StageJob -StageDir $stageDir -ScriptHash ([string]$stage.scriptHash) -SessionId ([uint32]$SessionId) -Pipe $Pipe -HelloKey $HelloKey -HelperPath $HelperPath -HelperArgs $HelperArgs -WorkDir $WorkDir -WaitSeconds $WaitSeconds -CommandLine $commandLine -ResultFile $stageResultFile
+    $jobPath = Join-Path $stageDir $script:JobFileName
+    Write-StageJob -Path $jobPath -Job $job
+
+    $taskAttempt = Invoke-TaskTier -Job $job -JobPath $jobPath -ResultFile $stageResultFile -WaitSeconds $WaitSeconds
     [void]$attempts.Add($taskAttempt)
     if ($taskAttempt.ok) {
         $okResult = New-SessionResult -Ok $true -Tier 'task' -Elevated ([bool]$taskAttempt.elevated) -ProcessId ([int]$taskAttempt.pid) -ErrorCode 0 -Message ([string]$taskAttempt.message) -Attempts $attempts -UacCancelled $false
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         Write-SessionResultToStdout -Result $okResult
         exit 0
     }
 
-    $serviceAttempt = Invoke-ServiceTier -Job $jobObject -JobPath $jobPath -ResultFile $resultFile -WaitSeconds $WaitSeconds
+    $serviceAttempt = Invoke-ServiceTier -Job $job -JobPath $jobPath -ResultFile $stageResultFile -WaitSeconds $WaitSeconds
     [void]$attempts.Add($serviceAttempt)
     $ok = [bool]$serviceAttempt.ok
     $final = New-SessionResult -Ok $ok -Tier 'service' -Elevated ([bool]$serviceAttempt.elevated) -ProcessId ([int]$serviceAttempt.pid) -ErrorCode ([int]$serviceAttempt.errorCode) -Message ([string]$serviceAttempt.message) -Attempts $attempts -UacCancelled $false
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-SessionResultToStdout -Result $final
     if ($ok) { exit 0 } else { exit 1 }
 }
 
-# Non-admin: ask UAC once for an elevated worker, which then runs tier B then tier C.
-$workerArgs = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath, '-StagedJob', $jobPath, '-ResultFile', $resultFile, '-ScriptsRoot', $resolvedScriptsRoot, '-WaitSeconds', [string]$WaitSeconds)
+# Non-admin: hand the job (it carries the hello key, which must not appear on a command
+# line) to the elevated worker over a one-shot named pipe whose DACL admits only SYSTEM
+# and Administrators. A same-user process can neither open the pipe nor read the key, and
+# the server only writes to the elevated worker process it just started (client process
+# id and token elevation are checked). The worker writes its summary to the result file
+# with CreateNew; the parent reads it after the worker exits.
+$baselineHash = Get-ScriptSha256 -Path $script:ScriptPath
+if ([string]::IsNullOrEmpty($baselineHash)) {
+    $failed = New-SessionResult -Ok $false -Tier 'task' -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launcher script could not be hashed.' -Attempts $attempts -UacCancelled $false
+    Write-SessionResultToStdout -Result $failed
+    exit 1
+}
+$handoffPipeName = $script:HandoffPipePrefix + [Guid]::NewGuid().ToString('N').Substring(0, 16)
+$handoffPipe = $null
+try { $handoffPipe = New-HandoffPipe -PipeName $handoffPipeName } catch { $handoffPipe = $null }
+if ($null -eq $handoffPipe) {
+    $failed = New-SessionResult -Ok $false -Tier 'task' -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launcher could not create the handoff pipe.' -Attempts $attempts -UacCancelled $false
+    Write-SessionResultToStdout -Result $failed
+    exit 1
+}
 $uacCancelled = $false
 $uacErrorCode = 0
+$worker = $null
 try {
-    $worker = Start-Process -FilePath $script:PowerShellExe -ArgumentList $workerArgs -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
-} catch {
-    $ex = $_.Exception
-    $code = 0
-    if ($null -ne $ex.NativeErrorCode) { $code = [int]$ex.NativeErrorCode }
-    if ($code -eq 1223 -or ([string]$ex.Message).ToLower().Contains('cancel')) {
-        $uacCancelled = $true
-        $uacErrorCode = 1223
-    } else {
-        $uacErrorCode = $code
+    $workerArgs = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', (Get-QuotedArg $script:ScriptPath), '-ElevatedWorker', '-HandoffPipe', (Get-QuotedArg $handoffPipeName), '-ResultFile', (Get-QuotedArg $resultFile), '-WaitSeconds', [string]$WaitSeconds)
+    try {
+        $worker = Start-Process -FilePath $script:PowerShellExe -ArgumentList $workerArgs -Verb RunAs -WindowStyle Hidden -PassThru -ErrorAction Stop
+    } catch {
+        $ex = $_.Exception
+        $code = 0
+        if ($null -ne $ex.NativeErrorCode) { $code = [int]$ex.NativeErrorCode }
+        if ($code -eq 1223 -or ([string]$ex.Message).ToLower().Contains('cancel')) {
+            $uacCancelled = $true
+            $uacErrorCode = 1223
+        } else {
+            $uacErrorCode = $code
+        }
     }
+    if ($null -ne $worker -and -not $uacCancelled) {
+        $connectWaitMs = ([Math]::Max($WaitSeconds, 1) * 1000) + 60000
+        $connected = $false
+        try { $connected = $handoffPipe.WaitForConnectionAsync().Wait($connectWaitMs) } catch { $connected = $false }
+        if ($connected) {
+            if (Test-HandoffPipeClient -Pipe $handoffPipe -ExpectedProcessId ([int]$worker.Id)) {
+                $handoff = [ordered]@{
+                    sessionId = [int]$SessionId
+                    pipe = $Pipe
+                    helloKey = $HelloKey
+                    helperPath = $HelperPath
+                    helperArgs = $HelperArgs
+                    workDir = $WorkDir
+                    waitSeconds = $WaitSeconds
+                    parentStageDir = $StageDir
+                    resultFile = $resultFile
+                    scriptHash = $baselineHash
+                }
+                $handoffBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject $handoff -Depth 6 -Compress))
+                try {
+                    $handoffPipe.Write($handoffBytes, 0, $handoffBytes.Length)
+                    $handoffPipe.Flush()
+                } catch { }
+            }
+            try { $handoffPipe.Disconnect() } catch { }
+        }
+        $exitDeadline = (Get-Date).AddSeconds(([Math]::Max($WaitSeconds, 1) * 2) + 60)
+        while ((Get-Date) -lt $exitDeadline) {
+            $exited = $true
+            try { $exited = [bool]$worker.HasExited } catch { $exited = $true }
+            if ($exited) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+} finally {
+    if ($null -ne $handoffPipe) { try { $handoffPipe.Dispose() } catch { } }
 }
 
 if ($uacCancelled) {

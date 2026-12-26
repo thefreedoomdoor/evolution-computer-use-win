@@ -45,12 +45,15 @@ export function needsArchive(metrics: ArchiveMetrics, now: Date = new Date()): b
   return false;
 }
 
+const MAX_GUNZIP_BYTES = 128 * 1024 * 1024;
+
 /** 读一个 .trc 段的真实大小与步数，套 needsArchive。文件不存在或不是 .trc 返回 false。 */
 export function shouldArchiveSegment(segmentPath: string, now: Date = new Date()): boolean {
   if (!segmentPath.toLowerCase().endsWith('.trc')) return false;
   try {
     const stats = statSync(segmentPath);
     if (!stats.isFile()) return false;
+    if (needsArchive({ bytes: stats.size, steps: 0, day: traceDayFromName(segmentPath) }, now)) return true;
     const steps = countTraceSteps(readFileSync(segmentPath, 'utf8'));
     return needsArchive({ bytes: stats.size, steps, day: traceDayFromName(segmentPath) }, now);
   } catch {
@@ -96,10 +99,11 @@ export function archiveTraceSegment(sourcePath: string, options: ArchiveTraceOpt
   try {
     const gz = gzipSync(data, { level: options.level ?? 9 });
     writeFileSync(tempPath, gz);
-    const unpacked = gunzipSync(readFileSync(tempPath));
+    const maxOutputLength = Math.max(MAX_GUNZIP_BYTES, data.byteLength);
+    const unpacked = gunzipSync(readFileSync(tempPath), { maxOutputLength });
     if (!verify(data, unpacked)) throw new TraceArchiveError('压缩校验失败：解压内容与原段不一致，原段未删');
     renameSync(tempPath, gzipPath);
-    const finalUnpacked = gunzipSync(readFileSync(gzipPath));
+    const finalUnpacked = gunzipSync(readFileSync(gzipPath), { maxOutputLength });
     if (!verify(data, finalUnpacked)) {
       rmSync(gzipPath, { force: true });
       throw new TraceArchiveError('压缩校验失败：解压内容与原段不一致，原段未删');
@@ -144,7 +148,7 @@ export function readTraceFile(path: string, options: DecodeTraceOptions = {}): A
   let text: string;
   if (path.toLowerCase().endsWith('.gz')) {
     try {
-      text = gunzipSync(data).toString('utf8');
+      text = gunzipSync(data, { maxOutputLength: MAX_GUNZIP_BYTES }).toString('utf8');
     } catch (error) {
       throw new TraceArchiveError('解压失败：' + (error instanceof Error ? error.message : String(error)));
     }

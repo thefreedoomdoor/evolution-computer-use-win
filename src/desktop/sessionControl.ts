@@ -4,7 +4,7 @@
 // 把描述符（pid/port/token）写到数据目录，路由侧用 resolveSessionControl 读回来。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { isDesktopMode, type DesktopMode } from './mode.ts';
 
@@ -19,12 +19,15 @@ export interface SessionControlDescriptor {
   port: number;
   token: string;
   updatedAt: string;
+  /** 这个桥实际能做的操作；旧进程没有这个字段时只能当作只有 preview/stop。 */
+  capabilities?: string[];
 }
 
 export interface SessionControlOperations {
   preview(visible: boolean, fps?: number): Promise<unknown>;
   stop(): Promise<unknown>;
-  setDesktopMode?(mode: DesktopMode): Promise<DesktopModeSwitchResult>;
+  /** signal 在调用方放弃等待（HTTP 连接断开）时中止；底层实现可以据此取消或尽早收手。 */
+  setDesktopMode?(mode: DesktopMode, signal?: AbortSignal): Promise<DesktopModeSwitchResult>;
   getDesktopMode?(): DesktopMode;
 }
 
@@ -40,10 +43,18 @@ export interface SessionControlServer {
   close(): Promise<void>;
 }
 
+/** 调用方等待一次桌面模式切换时的选项。 */
+export interface SessionControlDesktopModeOptions {
+  /** 路由超时时用它中止这次 HTTP 请求，别让请求在后台继续占着桥。 */
+  signal?: AbortSignal;
+  /** 这次切换最多等多久（毫秒）；默认 310 秒，前台授权和拉起子会话都可能很慢。 */
+  timeoutMs?: number;
+}
+
 export interface SessionControl {
   preview(visible: boolean, fps?: number): Promise<unknown>;
   stop(): Promise<unknown>;
-  setDesktopMode?(mode: DesktopMode): Promise<DesktopModeSwitchResult>;
+  setDesktopMode?(mode: DesktopMode, options?: SessionControlDesktopModeOptions): Promise<DesktopModeSwitchResult>;
   getDesktopMode?(): Promise<DesktopMode>;
 }
 
@@ -116,13 +127,23 @@ export async function startSessionControlServer(options: { dataDir: string; cont
         if (typeof options.control.setDesktopMode !== 'function') { sendJson(res, 404, { ok: false, message: 'not found' }); return; }
         if (desktopSwitchPending) { sendJson(res, 409, { ok: false, code: 'busy', message: '正在切换桌面模式，请等当前切换结束。' }); return; }
         desktopSwitchPending = true;
+        const switchAbort = new AbortController();
+        let released = false;
+        const release = () => { if (!released) { released = true; desktopSwitchPending = false; } };
+        // 路由超时会中止 HTTP 请求：底层切换没法强制取消，但桥不能被它一直占着，
+        // 所以调用方一断开就释放占用，并把中止信号交给底层实现。
+        const onClose = () => { if (!res.writableEnded) { switchAbort.abort(); release(); } };
+        res.on('close', onClose);
         try {
-          const result = await options.control.setDesktopMode(candidate as DesktopMode);
+          const result = await options.control.setDesktopMode(candidate as DesktopMode, switchAbort.signal);
           if (!result.ok) { sendJson(res, 502, { ok: false, code: 'switch-failed', message: result.message || '切换桌面模式失败。', desktopMode: result.desktopMode }); return; }
           sendJson(res, 200, { ok: true, desktopMode: result.desktopMode, applied: true, ...(result.message === undefined ? {} : { message: result.message }) });
         } catch (error) {
-          sendJson(res, 502, { ok: false, code: 'switch-failed', message: error instanceof Error ? error.message : String(error) });
-        } finally { desktopSwitchPending = false; }
+          if (!switchAbort.signal.aborted) sendJson(res, 502, { ok: false, code: 'switch-failed', message: error instanceof Error ? error.message : String(error) });
+        } finally {
+          res.removeListener('close', onClose);
+          release();
+        }
         return;
       }
       if (path === '/session/preview') {
@@ -157,7 +178,14 @@ export async function startSessionControlServer(options: { dataDir: string; cont
   server.unref?.();
   const address = server.address();
   const port = typeof address === 'object' && address !== null ? address.port : 0;
-  const descriptor: SessionControlDescriptor = { version: SESSION_CONTROL_VERSION, pid: process.pid, port, token, updatedAt: new Date().toISOString() };
+  const capabilities = ['preview', 'stop'];
+  const canGetDesktopMode = typeof options.control.getDesktopMode === 'function';
+  const canSetDesktopMode = typeof options.control.setDesktopMode === 'function';
+  if (canGetDesktopMode) capabilities.push('desktop-mode-get');
+  if (canSetDesktopMode) capabilities.push('desktop-mode-set');
+  // 聚合名留给只认它的旧插件：只有读写都在时才声明，免得只读的桥被调用 set 得到 404。
+  if (canGetDesktopMode && canSetDesktopMode) capabilities.push('desktop-mode');
+  const descriptor: SessionControlDescriptor = { version: SESSION_CONTROL_VERSION, pid: process.pid, port, token, updatedAt: new Date().toISOString(), capabilities };
   try {
     mkdirSync(options.dataDir, { recursive: true });
     const tmp = descriptorPath + '.' + process.pid + '.tmp';
@@ -214,23 +242,43 @@ function requestControl(descriptor: SessionControlDescriptor, path: '/session/pr
   });
 }
 
-function requestDesktopMode(descriptor: SessionControlDescriptor, mode: DesktopMode, timeoutMs = 310_000): Promise<DesktopModeSwitchResult> {
+function requestDesktopMode(descriptor: SessionControlDescriptor, mode: DesktopMode, options: SessionControlDesktopModeOptions = {}): Promise<DesktopModeSwitchResult> {
+  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 310_000;
+  const signal = options.signal;
+  const timeoutError = () => Object.assign(new Error('桌面模式控制通道超时。'), { code: 'ETIMEDOUT' });
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(timeoutError()); return; }
+    let done = false;
+    let req: ClientRequest | undefined;
+    const onAbort = () => { req?.destroy(timeoutError()); };
+    const settle = (finish: () => void) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
+      finish();
+    };
     const payload = Buffer.from(JSON.stringify({ mode }), 'utf8');
-    const req = httpRequest({ host: '127.0.0.1', port: descriptor.port, path: '/desktop-mode', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': payload.length, authorization: 'Bearer ' + descriptor.token } }, res => {
+    req = httpRequest({ host: '127.0.0.1', port: descriptor.port, path: '/desktop-mode', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': payload.length, authorization: 'Bearer ' + descriptor.token } }, res => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
         let parsed: unknown;
-        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { reject(new Error('桌面模式控制通道返回的不是 JSON。')); return; }
-        if (!isObject(parsed)) { reject(new Error('桌面模式控制通道返回了无效响应。')); return; }
-        if (res.statusCode !== 200 || parsed.ok !== true) { reject(new Error(typeof parsed.message === 'string' ? parsed.message : '桌面模式切换失败。')); return; }
-        if (typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) { reject(new Error('桌面模式控制通道返回了无效模式。')); return; }
-        resolve({ ok: true, desktopMode: parsed.desktopMode as DesktopMode, ...(typeof parsed.message === 'string' ? { message: parsed.message } : {}) });
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { settle(() => reject(new Error('桌面模式控制通道返回的不是 JSON。'))); return; }
+        if (!isObject(parsed)) { settle(() => reject(new Error('桌面模式控制通道返回了无效响应。'))); return; }
+        if (res.statusCode !== 200 || parsed.ok !== true) {
+          const error = new Error(typeof parsed.message === 'string' ? parsed.message : '桌面模式切换失败。') as NodeJS.ErrnoException & { statusCode?: number };
+          error.statusCode = res.statusCode;
+          if (res.statusCode === 404 || res.statusCode === 405 || res.statusCode === 501) error.code = 'ENOSYS';
+          settle(() => reject(error));
+          return;
+        }
+        if (typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) { settle(() => reject(new Error('桌面模式控制通道返回了无效模式。'))); return; }
+        settle(() => resolve({ ok: true, desktopMode: parsed.desktopMode as DesktopMode, ...(typeof parsed.message === 'string' ? { message: parsed.message } : {}) }));
       });
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('桌面模式控制通道超时。')));
-    req.on('error', reject);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.setTimeout(timeoutMs, () => req?.destroy(timeoutError()));
+    req.on('error', error => settle(() => reject(error)));
     req.end(payload);
   });
 }
@@ -244,11 +292,17 @@ function requestDesktopModeState(descriptor: SessionControlDescriptor, timeoutMs
         let parsed: unknown;
         try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { reject(new Error('桌面模式控制通道返回的不是 JSON。')); return; }
         if (!isObject(parsed)) { reject(new Error('桌面模式控制通道返回了无效响应。')); return; }
-        if (res.statusCode !== 200 || parsed.ok !== true || typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) { reject(new Error(typeof parsed.message === 'string' ? parsed.message : '读取桌面模式失败。')); return; }
+        if (res.statusCode !== 200 || parsed.ok !== true || typeof parsed.desktopMode !== 'string' || !isDesktopMode(parsed.desktopMode)) {
+          const error = new Error(typeof parsed.message === 'string' ? parsed.message : '读取桌面模式失败。') as NodeJS.ErrnoException & { statusCode?: number };
+          error.statusCode = res.statusCode;
+          if (res.statusCode === 404 || res.statusCode === 405 || res.statusCode === 501) error.code = 'ENOSYS';
+          reject(error);
+          return;
+        }
         resolve(parsed.desktopMode as DesktopMode);
       });
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('桌面模式控制通道超时。')));
+    req.setTimeout(timeoutMs, () => req.destroy(Object.assign(new Error('桌面模式控制通道超时。'), { code: 'ETIMEDOUT' })));
     req.on('error', reject);
     req.end();
   });
@@ -265,12 +319,17 @@ export async function resolveSessionControl(options: { dataDir: string; fileName
     if (!alive(parsed.pid)) return undefined;
     descriptor = parsed as SessionControlDescriptor;
   } catch { return undefined; }
-  return {
+  const capabilities = Array.isArray(descriptor.capabilities) ? descriptor.capabilities.filter((item): item is string => typeof item === 'string') : [];
+  // 'desktop-mode' 是旧桥的聚合名，读写都声明时才算；新桥按 get/set 分开声明。
+  const supportsDesktopModeGet = capabilities.includes('desktop-mode-get') || capabilities.includes('desktop-mode');
+  const supportsDesktopModeSet = capabilities.includes('desktop-mode-set') || capabilities.includes('desktop-mode');
+  const control: SessionControl = {
     preview: (visible, fps) => requestControl(descriptor, '/session/preview', fps === undefined ? { visible } : { visible, fps }, options.timeoutMs),
     stop: () => requestControl(descriptor, '/session/stop', { confirm: true }, options.timeoutMs),
-    setDesktopMode: (mode: DesktopMode) => requestDesktopMode(descriptor, mode),
-    getDesktopMode: () => requestDesktopModeState(descriptor),
   };
+  if (supportsDesktopModeSet) control.setDesktopMode = (mode, switchOptions) => requestDesktopMode(descriptor, mode, switchOptions);
+  if (supportsDesktopModeGet) control.getDesktopMode = () => requestDesktopModeState(descriptor);
+  return control;
 }
 
 /** CLI 常驻的预览控制桥：没有活动子会话时也能接设置页的预览开关；拉起临时子会话可能超过 5 秒，默认等 180 秒。 */

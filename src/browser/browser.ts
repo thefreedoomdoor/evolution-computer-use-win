@@ -3,36 +3,108 @@ import { createQueue } from '../shared/queue.ts';
 import { closeTarget, connectCdp, newTarget, pageTargets, windowIdsForTargets, type Cdp, type Target } from './cdp.ts';
 import { findBrowser, launchBrowser, runningPort } from './edge.ts';
 import { createPage, type Page } from './page.ts';
+import {
+  BrowserRuntimeError, MAX_TABS, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, launchBundledBrowser, readBrowserPolicy, runtimeStatus, verifyBundledRuntime,
+  type BrowserRuntimeCode, type BundledRuntimeInfo, type RuntimeStatus,
+} from './runtime.ts';
 
-export interface BrowserStatus { state: 'missing' | 'stopped' | 'running'; binary: string | null }
+export interface BrowserStatus {
+  state: 'missing' | 'stopped' | 'running';
+  binary: string | null;
+  /** Where the binary came from: the bundled runtime is the only normal source; system is an explicit fallback. */
+  source?: 'bundled' | 'system' | null;
+  version?: string | null;
+  code?: BrowserRuntimeCode;
+  detail?: string;
+  hint?: string;
+}
 export type Browser = ReturnType<typeof createBrowser>;
 
-/**
- * The agent's one browser: adopted when it already runs on its profile, started otherwise, reconnected after it was closed.
- * Every operation — the page tools, saved procedures, the routines — goes through one queue, so two of
- * them never act on the same page at once. A timeout or a stop aborts the running work and drops its connection, so
- * it cannot keep acting while the next operation takes over. Stopping drops the connection only: the window and its pages stay.
- */
-export function createBrowser(deps: {
+export interface BrowserDeps {
   profileDir: string; faults: Faults; timeoutMs?: number;
+  /** Test/embedding hooks: when supplied, the historical provider path is used. Production uses the bundled runtime. */
   find?: () => string | undefined; running?: (profileDir: string) => Promise<number>; launch?: (binary: string, profileDir: string) => Promise<number>;
   targets?: (port: number) => Promise<Target[]>; open?: (port: number) => Promise<Target>; close?: (port: number, id: string) => Promise<void>; connect?: (url: string) => Promise<Cdp>;
   /** Which OS window each page target is in, via Browser.getWindowForTarget; best-effort, may return an empty map. */
   windowIds?: (port: number, ids: string[]) => Promise<Map<string, number>>;
-}) {
-  const find = deps.find ?? (() => findBrowser()), running = deps.running ?? runningPort, launch = deps.launch ?? launchBrowser;
+  /** System Edge/Chrome is only an explicit fallback; it is never a prerequisite for page_*. */
+  allowSystemFallback?: boolean;
+  /** Test hook for runtime resolution. */
+  runtime?: { status?: () => RuntimeStatus; verify?: () => Promise<BundledRuntimeInfo>; launch?: (binary: string, profileDir: string) => Promise<number>; configure?: (port: number) => Promise<void> };
+}
+
+/**
+ * The agent's one browser: the bundled, version-pinned Chromium headless shell runs on its own isolated profile;
+ * an explicitly allowed system Edge/Chrome is only a fallback. Every operation goes through one queue, so two of them
+ * never act on the same page at once. A timeout or stop aborts the running work and drops its connection. Stopping
+ * drops the connection only; the managed browser process stays for adoption until dispose()/uninstall cleanup.
+ */
+export function createBrowser(deps: BrowserDeps) {
+  const injected = Boolean(deps.find || deps.launch);
+  const find = deps.find ?? (() => findBrowser());
+  const running = deps.running ?? runningPort;
+  const fallbackLaunch = deps.launch ?? launchBrowser;
   const targets = deps.targets ?? pageTargets, open = deps.open ?? (port => newTarget(port)), close = deps.close ?? closeTarget, connect = deps.connect ?? (url => connectCdp(url));
   const windowIds = deps.windowIds ?? ((port, ids) => windowIdsForTargets(port, ids, deps.connect ?? (url => connectCdp(url))));
-  const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? 120_000, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
+  const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? readBrowserPolicy().taskTimeoutMs, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
   let main: { cdp: Cdp; page: Page; id: string } | undefined;
-  /** Bumped on every stop and cancellation, so a connection that finishes late knows it is no longer wanted. */
   let generation = 0;
+  let runtimeInfo: BundledRuntimeInfo | undefined;
+  let source: 'bundled' | 'system' | null = injected ? 'system' : null;
+  let lastRuntimeStatus: RuntimeStatus | undefined;
 
+  function statusNow(): RuntimeStatus {
+    if (deps.runtime?.status) return deps.runtime.status();
+    return runtimeStatus();
+  }
+  function fallbackAllowed(): boolean {
+    return deps.allowSystemFallback ?? process.env['EVOCU_BROWSER_ALLOW_SYSTEM'] === '1';
+  }
+  async function provider(): Promise<{ binary: string; launch: (binary: string, profileDir: string) => Promise<number> }> {
+    if (injected) {
+      const binary = find();
+      if (!binary) throw new Error('这台电脑上找不到 Edge 或 Chrome');
+      source = 'system';
+      return { binary, launch: fallbackLaunch };
+    }
+    if (runtimeInfo) {
+      const current = statusNow();
+      lastRuntimeStatus = current;
+      if (current.state === 'ready' && current.binary === runtimeInfo.binary) {
+        return {
+          binary: runtimeInfo.binary,
+          launch: deps.runtime?.launch ?? ((binary, profileDir) => launchBundledBrowser(binary, profileDir, { configure: deps.runtime?.configure ?? configureBrowserPolicy })),
+        };
+      }
+      runtimeInfo = undefined;
+    }
+    const status = statusNow();
+    lastRuntimeStatus = status;
+    if (status.state === 'ready') {
+      runtimeInfo = deps.runtime?.verify ? await deps.runtime.verify() : await verifyBundledRuntime();
+      source = 'bundled';
+      return {
+        binary: runtimeInfo.binary,
+        launch: deps.runtime?.launch ?? ((binary, profileDir) => launchBundledBrowser(binary, profileDir, { configure: deps.runtime?.configure ?? configureBrowserPolicy })),
+      };
+    }
+    if (fallbackAllowed()) {
+      const binary = find();
+      if (binary) { source = 'system'; return { binary, launch: fallbackLaunch }; }
+    }
+    const code = status.code ?? 'BROWSER_RUNTIME_MISSING';
+    throw new BrowserRuntimeError(code, `${status.detail ?? '内置 Chromium 运行时不可用'}${status.hint ? `；修复：${status.hint}` : ''}`);
+  }
   async function port(): Promise<number> {
     const adopted = await running(deps.profileDir);
-    if (adopted) return adopted;
-    const binary = find();
-    if (!binary) throw new Error('这台电脑上找不到 Edge 或 Chrome');
+    if (adopted) {
+      if (!injected && source === null) {
+        const s = statusNow();
+        if (s.state === 'ready') source = 'bundled';
+      }
+      return adopted;
+    }
+    const { binary, launch } = await provider();
     return await launch(binary, deps.profileDir);
   }
   /** Failures to reach the browser itself are faults; a page that refuses a click is not. */
@@ -49,14 +121,20 @@ export function createBrowser(deps: {
       return Promise.race([job(controller.signal), cancelled]);
     });
   }
+  async function checkTabLimit(at: number): Promise<void> {
+    if (injected) return;
+    const list = await targets(at);
+    if (list.length >= MAX_TABS) throw new Error(`[BROWSER_TAB_LIMIT] 标签页已达上限 ${MAX_TABS} 个，先用 page_close 关闭不用的标签页。`);
+  }
   /** Connect to one page target — prefer the same target id as before (a reconnect should stay on the same tab). */
   async function connectMain(preferredId?: string): Promise<Page> {
     const mine = generation;
     const cdp = await reach(async () => {
       const at = await port();
       const list = await targets(at);
-      const target = (preferredId ? list.find(entry => entry.id === preferredId) : undefined)
-        ?? list.find(entry => entry.url && entry.url !== 'about:blank') ?? list[0] ?? await open(at);
+      let target = (preferredId ? list.find(entry => entry.id === preferredId) : undefined)
+        ?? list.find(entry => entry.url && entry.url !== 'about:blank') ?? list[0];
+      if (!target) { await checkTabLimit(at); target = await open(at); }
       const connection = await connect(target.webSocketDebuggerUrl);
       return { connection, id: target.id };
     });
@@ -91,6 +169,24 @@ export function createBrowser(deps: {
       }
     }, dropMain);
   }
+  async function closePage(id?: string): Promise<{ closed: boolean; id: string | null }> {
+    if (queue.stopped) return { closed: false, id: id ?? null };
+    return inQueue(async () => {
+      const alive = await running(deps.profileDir).catch(() => 0);
+      if (!alive) return { closed: false, id: id ?? null };
+      const list = await targets(alive);
+      const wanted = id ?? (main && !main.cdp.closed ? main.id : list.length === 1 ? list[0]!.id : undefined);
+      if (!wanted) return { closed: false, id: null };
+      const target = list.find(entry => entry.id === wanted);
+      if (!target) {
+        if (main?.id === wanted) dropMain();
+        return { closed: false, id: wanted };
+      }
+      if (main?.id === wanted) dropMain();
+      await close(alive, wanted);
+      return { closed: true, id: wanted };
+    }, dropMain);
+  }
   return {
     run,
     /** Work in a tab of its own, closed afterwards, so the page the agent is on stays as it was. */
@@ -100,6 +196,7 @@ export function createBrowser(deps: {
         // The caller may have given up while this waited in the queue; then it must not open a tab nobody reads.
         caller?.throwIfAborted();
         const at = await reach(port);
+        await reach(() => checkTabLimit(at));
         caller?.throwIfAborted();
         const target = await reach(() => open(at));
         try {
@@ -110,7 +207,7 @@ export function createBrowser(deps: {
         } finally { cdp?.close(); await close(at, target.id); }
       }, () => cdp?.close());
     },
-    /** Brings its window forward, for the user to scan a login code or watch. */
+    /** Brings its window forward, for the user to scan a login code or watch. The bundled headless shell has no window; use page_shot for QR codes. */
     show(): Promise<void> { return run(page => page.bringToFront()); },
     /** The browser's open tabs (a window.open/popup included), current one marked, with the OS window each is in. */
     tabs(): Promise<{ id: string; title: string; url: string; current: boolean; windowId?: number }[]> {
@@ -133,14 +230,51 @@ export function createBrowser(deps: {
         if (!target) throw new Error(`没有编号为 ${id} 的标签页了，先 page_tabs 看当前的标签页`);
         if (main && main.id === id && !main.cdp.closed) return;
         dropMain();
+        const mine = generation;
         const cdp = await reach(() => connect(target.webSocketDebuggerUrl));
+        if (mine !== generation) { cdp.close(); return; }
         main = { cdp, page: createPage(cdp), id };
         await cdp.send('Page.bringToFront');
       }, dropMain);
     },
+    /** Idempotent: closing a tab that is already gone, or a browser that is not running, is not an error. */
+    closePage,
+    /** Kill the managed bundled browser process tree (for plugin dispose/uninstall; not for a normal stop). */
+    dispose(): void {
+      generation++; queue.stop(); dropMain();
+      if (!injected) cleanupOrphanRuntime(deps.profileDir);
+    },
+    /** Remove the isolated profile/cache on uninstall or explicit cleanup. */
+    cleanup(): void {
+      generation++; queue.stop(); dropMain();
+      cleanupRuntimeData(deps.profileDir);
+      runtimeInfo = undefined;
+      source = null;
+    },
     status(): BrowserStatus {
-      const binary = find() ?? null;
-      return { state: !binary ? 'missing' : main && !main.cdp.closed ? 'running' : 'stopped', binary };
+      if (injected) {
+        const binary = find() ?? null;
+        return { state: !binary ? 'missing' : main && !main.cdp.closed ? 'running' : 'stopped', binary, source: 'system', version: null };
+      }
+      const runningNow = Boolean(main && !main.cdp.closed);
+      if (runtimeInfo || source === 'bundled') {
+        return { state: runningNow ? 'running' : 'stopped', binary: runtimeInfo?.binary ?? null, source: 'bundled', version: runtimeInfo?.version ?? null };
+      }
+      if (source === 'system') {
+        const binary = find() ?? null;
+        return { state: binary ? (runningNow ? 'running' : 'stopped') : 'missing', binary, source: 'system', version: null };
+      }
+      const status = statusNow();
+      lastRuntimeStatus = status;
+      if (status.state === 'ready') return { state: runningNow ? 'running' : 'stopped', binary: status.binary, source: 'bundled', version: status.version };
+      if (fallbackAllowed()) {
+        const binary = find() ?? null;
+        if (binary) return { state: runningNow ? 'running' : 'stopped', binary, source: 'system', version: null };
+      }
+      return {
+        state: 'missing', binary: status.binary, source: 'bundled', version: status.version,
+        ...(status.code ? { code: status.code } : {}), ...(status.detail ? { detail: status.detail } : {}), ...(status.hint ? { hint: status.hint } : {}),
+      };
     },
     stop(): void { generation++; queue.stop(); dropMain(); },
   };

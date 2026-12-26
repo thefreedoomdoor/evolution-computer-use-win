@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFile, spawnSync, type ChildProcess } from 'node:child_process';
 import { PassThrough, Writable } from 'node:stream';
 import { promisify } from 'node:util';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,7 @@ import {
   createFrameBufferBridgeBackend,
   createSessionPreviewController,
   resolveCurrentUserSid,
+  resolveSystemWhoamiPath,
   serializePngCommand,
   type SessionPreviewBackend,
   type SessionPreviewMapRequest,
@@ -363,6 +364,7 @@ test('sessionPreview lifecycle in computer.ts is 0Hz zero-allocation until enabl
     },
     writePng(_mapping, png, timestampUs) {
       writtenPngs.push({ size: png.byteLength, ts: timestampUs });
+      return true;
     },
     updateFps(_mapping, fps) {
       fpsUpdates.push(fps);
@@ -385,12 +387,12 @@ test('sessionPreview lifecycle in computer.ts is 0Hz zero-allocation until enabl
       const req = JSON.parse(text.trim()) as { id: number; op: string; args?: Record<string, unknown> };
       queueMicrotask(() => {
         if (req.op === 'windows') {
-          lineHandler?.(JSON.stringify({ id: req.id, ok: true, result: { windows: [{ hwnd: 7, owner: 0, pid: 7, exe: 'app.exe', title: 'App', minimized: false, width: 400, height: 300 }], foreground: 7 } }));
+          lineHandler?.(JSON.stringify({ id: req.id, data: { windows: [{ hwnd: 7, owner: 0, pid: 7, exe: 'app.exe', title: 'App', minimized: false, width: 400, height: 300 }], foreground: 7 } }));
         } else if (req.op === 'shot' || req.op === 'screen') {
           writeFileSync(String(req.args?.file), shotBytes);
-          lineHandler?.(JSON.stringify({ id: req.id, ok: true, result: { width: 4, height: 4, clientWidth: 4, clientHeight: 4, left: 0, top: 0 } }));
+          lineHandler?.(JSON.stringify({ id: req.id, data: { width: 4, height: 4, clientWidth: 4, clientHeight: 4, left: 0, top: 0 } }));
         } else {
-          lineHandler?.(JSON.stringify({ id: req.id, ok: true, result: {} }));
+          lineHandler?.(JSON.stringify({ id: req.id, data: {} }));
         }
       });
     },
@@ -606,20 +608,62 @@ test('frame-bridge backend: real Windows named section accepts WritePng + SetFps
   assert.throws(() => backend.unmap(mapping), /不能重复释放/);
 });
 
+test('frame-bridge backend: rejects an existing named section instead of mapping another process buffer', {
+  skip: process.platform === 'win32' ? false : 'Windows only',
+}, async () => {
+  const sid = await resolveCurrentUserSid();
+  const id = 'w3_conflict_' + process.pid;
+  const width = 16;
+  const height = 8;
+  const request = {
+    id, width, height, fps: 30 as const, userSid: sid,
+    framesName: `Global\\evocu_${id}_frames`, eventName: `Global\\evocu_${id}_event`,
+    sddl: `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;${sid})`,
+    totalSize: 4096 + 3 * width * height * 4,
+    layout: {
+      headerSize: 4096, slotCount: 3, slotHeaderOffset: 64, slotHeaderSize: 64,
+      width, height, stride: width * 4, slotCapacity: width * height * 4,
+      dataOffset: 4096, totalSize: 4096 + 3 * width * height * 4,
+    },
+  };
+  const owner = createFrameBufferBridgeBackend({ killDelayMs: 10 });
+  const intruder = createFrameBufferBridgeBackend({ killDelayMs: 10 });
+  const first = owner.map(request);
+  try {
+    await first.ready;
+    const second = intruder.map(request);
+    await assert.rejects(second.ready as Promise<void>, /FRAME_BUFFER_NA\s*ME_CONFLICT/);
+  } finally {
+    try { owner.unmap(first); } catch {}
+  }
+});
+
 class CaptureStdin extends Writable {
   readonly writes: string[] = [];
+  hold = false;
+  private held: Array<(error?: Error | null) => void> = [];
+  constructor(highWaterMark = 16384) {
+    super({ highWaterMark });
+  }
   override _write(
     chunk: Buffer | string,
     _encoding: BufferEncoding,
     callback: (error?: Error | null) => void,
   ): void {
     this.writes.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
-    callback();
+    if (this.hold) this.held.push(callback);
+    else callback();
+  }
+  releaseAll(): void {
+    this.hold = false;
+    const held = this.held.splice(0);
+    for (const callback of held) callback();
   }
 }
 
 interface FakeBridgeChild {
   child: ChildProcess;
+  stdin: CaptureStdin;
   writes: string[];
   stdout: PassThrough;
   stderr: PassThrough;
@@ -627,9 +671,9 @@ interface FakeBridgeChild {
   sendLine: (value: unknown) => void;
 }
 
-function createFakeBridgeChild(): FakeBridgeChild {
+function createFakeBridgeChild(stdinOptions: { highWaterMark?: number } = {}): FakeBridgeChild {
   const emitter = new EventEmitter();
-  const stdin = new CaptureStdin();
+  const stdin = new CaptureStdin(stdinOptions.highWaterMark);
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   let exitCode: number | null = null;
@@ -648,6 +692,7 @@ function createFakeBridgeChild(): FakeBridgeChild {
   });
   return {
     child,
+    stdin,
     writes: stdin.writes,
     stdout,
     stderr,
@@ -698,7 +743,7 @@ test('frame-bridge backend: unexpected exit after ready converges the controller
       return mapping;
     },
     unmap(mapping) { raw.unmap(mapping); },
-    writePng(mapping, png, timestampUs) { raw.writePng?.(mapping, png, timestampUs); },
+    writePng(mapping, png, timestampUs) { return raw.writePng?.(mapping, png, timestampUs) ?? false; },
     updateFps(mapping, fps) { raw.updateFps?.(mapping, fps); },
   };
   const controller = createSessionPreviewController({
@@ -807,6 +852,8 @@ test('frame-bridge backend: exit before ready rejects ready with stderr detail a
       return mapping;
     },
     unmap(mapping) { raw.unmap(mapping); },
+    writePng(mapping, png, timestampUs) { return raw.writePng?.(mapping, png, timestampUs) ?? false; },
+    updateFps(mapping, fps) { raw.updateFps?.(mapping, fps); },
   };
   const controller = createSessionPreviewController({
     id: 'bridge_early_exit', width: 32, height: 16, fps: 30, userSid: 'S-1-5-21-1', backend,
@@ -834,7 +881,7 @@ test('frame-bridge backend: exit before ready rejects ready with stderr detail a
     allocations: 1, unmaps: 1, allocatedBytes: 0, generation: 1, enabled: false, fps: 0,
   });
   assert.equal(fake.writes.length, 0);
-  raw.writePng?.(mapping, new Uint8Array([6]), 2000);
+  assert.equal(raw.writePng?.(mapping, new Uint8Array([6]), 2000), false);
   assert.equal(fake.writes.length, 0);
   await controller.whenReady?.();
   expectPreviewError(
@@ -896,4 +943,82 @@ test('frame-bridge backend: child error before ready rejects ready and a later e
   assert.equal(controller.getStats().unmaps, 1);
   assert.equal(fake.writes.length, 0);
   controller.close();
+});
+test('sessionPreview: system whoami path ignores PATH and resolves the real SID with a poisoned PATH', async () => {
+  assert.equal(resolveSystemWhoamiPath({ SystemRoot: 'D:\\WinNT' }), 'D:\\WinNT\\System32\\whoami.exe');
+  assert.equal(resolveSystemWhoamiPath({ windir: 'C:\\WIN' }), 'C:\\WIN\\System32\\whoami.exe');
+  assert.equal(resolveSystemWhoamiPath({}), 'C:\\Windows\\System32\\whoami.exe');
+  assert.equal(resolveSystemWhoamiPath({ SystemRoot: '   ', windir: 'E:\\W' }), 'E:\\W\\System32\\whoami.exe');
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-whoami-path-'));
+  try {
+    // 放一个不是 whoami 的可执行文件占住 PATH 首位：依赖 PATH 的实现会拿到非 SID 输出而失败。
+    copyFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'hostname.exe'), join(dir, 'whoami.exe'));
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === 'path') delete env[key];
+    }
+    env.Path = dir;
+    const moduleUrl = new URL('../src/desktop/sessionPreview.ts', import.meta.url).href;
+    const script = [
+      `import(${JSON.stringify(moduleUrl)}).then((m) => m.resolveCurrentUserSid())`,
+      '.then((sid) => { process.stdout.write(sid); }, (error) => { process.stderr.write(String(error?.message)); process.exitCode = 1; });',
+    ].join('');
+    const result = spawnSync(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script], {
+      cwd: dir, env, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout.trim(), /^S-1-[0-9]+(?:-[0-9]+)+$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('frame-bridge backend: respects stdin backpressure and only delivers the latest queued frame on drain', async () => {
+  const fake = createFakeBridgeChild({ highWaterMark: 1 });
+  const raw = createFrameBufferBridgeBackend({ killDelayMs: 5000, spawnProcess: () => fake.child });
+  let captured: SessionPreviewMapping | null = null;
+  const backend: SessionPreviewBackend = {
+    map(request) {
+      const mapping = raw.map(request);
+      captured = mapping;
+      return mapping;
+    },
+    unmap(mapping) { raw.unmap(mapping); },
+    writePng(mapping, png, timestampUs) { return raw.writePng?.(mapping, png, timestampUs) ?? false; },
+    updateFps(mapping, fps) { raw.updateFps?.(mapping, fps); },
+  };
+  const controller = createSessionPreviewController({
+    id: 'bridge_backpressure', width: 32, height: 16, fps: 30, userSid: 'S-1-5-21-1', backend,
+  });
+  controller.enable();
+  const mapping = captured;
+  if (mapping === null) throw new Error('expected mapping');
+  fake.sendLine({
+    ok: true, action: 'host', state: 'ready', id: 'bridge_backpressure', namespace: 'Local',
+    framesName: 'Local\\evocu_bp_frames', eventName: 'Local\\evocu_bp_event',
+    width: 32, height: 16, fps: 30, totalSize: 10240,
+  });
+  await controller.whenReady?.();
+  fake.stdin.hold = true;
+  const firstPng = new Uint8Array([1]);
+  const secondPng = new Uint8Array([2]);
+  const thirdPng = new Uint8Array([3]);
+  assert.equal(raw.writePng?.(mapping, firstPng, 11), true);
+  assert.deepEqual(fake.writes, [serializePngCommand(firstPng, 11) + '\n']);
+  assert.equal(raw.writePng?.(mapping, secondPng, 12), true);
+  assert.equal(raw.writePng?.(mapping, thirdPng, 13), true);
+  raw.updateFps?.(mapping, 120);
+  // 写流返回 false 后进入背压：不再往流里塞，第二帧被第三帧覆盖。
+  assert.equal(fake.writes.length, 1);
+  fake.stdin.releaseAll();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(fake.writes, [
+    serializePngCommand(firstPng, 11) + '\n',
+    '{"fps":120}\n',
+    serializePngCommand(thirdPng, 13) + '\n',
+  ]);
+  controller.close();
+  fake.emitExit(0);
 });

@@ -47,11 +47,12 @@ const missing = (target: Target) => new Error('ref' in target
 /** One numbered line per control, `perPage` of them, then the text the agent can see; what `page_read` returns. */
 export function formatRead(snapshot: Snapshot, page = 1, perPage = PER_PAGE, textBudget = TEXT_BUDGET): string {
   const pages = Math.max(1, Math.ceil(snapshot.controls.length / perPage));
-  const shown = snapshot.controls.slice((page - 1) * perPage, page * perPage);
+  const current = Math.min(pages, Math.max(1, Math.trunc(Number.isFinite(page) ? page : 1)));
+  const shown = snapshot.controls.slice((current - 1) * perPage, current * perPage);
   const lines = [`${snapshot.title || '（无标题）'} · ${snapshot.url}`];
   for (const control of shown) lines.push(`[${control.ref}] ${control.role} ${control.name}${control.value ? ` = ${control.value}` : ''}${control.view ? '' : '（屏外）'}`);
   if (!snapshot.controls.length) lines.push('（没有可操作的元素）');
-  if (pages > 1) lines.push(`（控件第 ${Math.min(page, pages)}/${pages} 页；${page < pages ? `page=${page + 1} 看后面` : '已是最后一页'}）`);
+  if (pages > 1) lines.push(`（控件第 ${current}/${pages} 页；${current < pages ? `page=${current + 1} 看后面` : '已是最后一页'}）`);
   if (snapshot.text) lines.push('—— 页面文字 ——', snapshot.text.length > textBudget ? snapshot.text.slice(0, textBudget) + '…' : snapshot.text);
   return lines.join('\n');
 }
@@ -101,6 +102,7 @@ export function createPage(cdp: Cdp): Page {
   async function has(condition: Condition): Promise<boolean> { return await call<boolean>(`window.__evolutionCU.has(${JSON.stringify(condition)})`); }
   return {
     async open(url) {
+      briefCache = undefined;
       await cdp.send('Page.enable');
       let release = () => {};
       const loaded = new Promise<void>(resolve => {
@@ -126,25 +128,29 @@ export function createPage(cdp: Cdp): Page {
     },
     async location() { return await locationText(); },
     async click(target) {
+      briefCache = undefined;
       const { x, y } = await pointOf(target);
       await mouse('mouseMoved', x, y, { button: 'none', clickCount: 0 });
       await mouse('mousePressed', x, y, { buttons: 1 });
       await mouse('mouseReleased', x, y);
     },
     async type(target, text) {
+      briefCache = undefined;
       const focused = await call<'ok' | 'missing' | 'unfocusable'>(`window.__evolutionCU.focus(${JSON.stringify(target)})`);
       if (focused === 'missing') throw missing(target);
       if (focused === 'unfocusable') throw new Error(`${describeTarget(target)} 这个元素不能输入`);
       await cdp.send('Input.insertText', { text });
     },
     async press(key) {
-      const spec = KEYS[key];
+      briefCache = undefined;
+      const spec = Object.hasOwn(KEYS, key) ? KEYS[key] : undefined;
       if (!spec) throw new Error(`不认识按键 ${key}，可用：${PAGE_KEYS.join('、')}`);
       const base = { key, code: spec.code, windowsVirtualKeyCode: spec.keyCode, nativeVirtualKeyCode: spec.keyCode };
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base, ...(spec.text ? { text: spec.text } : {}) });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
     },
     async scroll(direction, target) {
+      briefCache = undefined;
       const { x, y } = target ? await pointOf(target) : await call<{ x: number; y: number }>('({ x: innerWidth / 2, y: innerHeight / 2 })');
       await mouse('mouseWheel', x, y, { button: 'none', clickCount: 0, deltaX: 0, deltaY: direction === 'down' ? 600 : -600 });
     },
@@ -161,8 +167,9 @@ export function createPage(cdp: Cdp): Page {
     has,
     async extract(spec) { return await call<Row[]>(`window.__evolutionCU.extract(${JSON.stringify(spec)})`); },
     async evaluate(script, args) {
+      briefCache = undefined;
       const result = await cdp.send<{ result: { value?: unknown }; exceptionDetails?: { text: string; exception?: { description?: string } } }>('Runtime.evaluate', {
-        expression: `Promise.race([(async (args) => {\n${script}\n})(${JSON.stringify(args)}), new Promise((_, reject) => setTimeout(() => reject(new Error('页面脚本超过十秒没有结束')), 10000))])`, returnByValue: true, awaitPromise: true, timeout: 10_000,
+        expression: `(() => { let t; return Promise.race([(async (args) => {\n${script}\n})(${JSON.stringify(args)}), new Promise((_, reject) => { t = setTimeout(() => reject(new Error('页面脚本超过十秒没有结束')), 10000); })]).finally(() => clearTimeout(t)); })()`, returnByValue: true, awaitPromise: true, timeout: 10_000,
       });
       if (result.exceptionDetails) throw new Error(`页面脚本出错：${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`);
       return result.result.value ?? null;

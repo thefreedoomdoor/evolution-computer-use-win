@@ -10,7 +10,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -206,7 +206,10 @@ export function createSessionLaunchPipe(options: SessionLaunchPipeOptions = {}):
       } catch {
         hello = undefined;
       }
-      if (hello !== helloKey) {
+      const expected = Buffer.from(helloKey, 'utf8');
+      const actual = typeof hello === 'string' ? Buffer.from(hello, 'utf8') : Buffer.alloc(0);
+      const valid = actual.length === expected.length && timingSafeEqual(actual, expected);
+      if (!valid) {
         socket.destroy();
         return;
       }
@@ -224,6 +227,7 @@ export function createSessionLaunchPipe(options: SessionLaunchPipeOptions = {}):
   server.on('error', (error: Error) => {
     if (!settled) {
       settled = true;
+      if (timer !== null) clearTimeout(timer);
       rejectHello?.(new Error(errorText(error)));
     }
   });
@@ -251,6 +255,10 @@ export function createSessionLaunchPipe(options: SessionLaunchPipeOptions = {}):
       if (closed) return;
       closed = true;
       if (timer !== null) clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        rejectHello?.(new Error('子会话命名管道已关闭。'));
+      }
       if (server.listening) server.close();
     },
   };
@@ -289,16 +297,18 @@ export interface SessionLauncherRun {
 }
 
 export interface SessionLauncherDeps {
-  runLauncher?: (args: string[], timeoutMs: number) => Promise<SessionLauncherRun>;
+  runLauncher?: (args: string[], timeoutMs: number, helloKey: string) => Promise<SessionLauncherRun>;
   createPipe?: () => SessionLaunchPipe;
   makeStageDir?: () => string;
   removeStageDir?: (stageDir: string) => void;
 }
 
+/**
+ * helloKey 不进命令行（命令行对同用户其它进程可见）：只传 -KeyStdin，key 走 stdin 第一行。
+ */
 export function buildSessionLaunchArgs(
   request: SessionHelperRequest,
   pipeName: string,
-  helloKey: string,
   stageDir: string,
 ): string[] {
   const args = [
@@ -312,8 +322,7 @@ export function buildSessionLaunchArgs(
     String(request.sessionId),
     '-Pipe',
     pipeName,
-    '-Key',
-    helloKey,
+    '-KeyStdin',
     '-HelperPath',
     request.helperPath,
     '-StageDir',
@@ -322,17 +331,20 @@ export function buildSessionLaunchArgs(
     String(Math.max(1, Math.ceil((request.timeoutMs ?? SESSION_LAUNCH_TIMEOUT_MS) / 1000))),
   ];
   if (request.workDir !== undefined && request.workDir.length > 0) args.push('-WorkDir', request.workDir);
-  if (request.helperArgs !== undefined && request.helperArgs.length > 0) args.push('-HelperArgs', request.helperArgs.join(' '));
+  if (request.helperArgs !== undefined && request.helperArgs.length > 0) {
+    const quotedHelperArgs = request.helperArgs.map(arg => /[\s"]/.test(arg) || arg.length === 0 ? '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"' : arg);
+    args.push('-HelperArgs', quotedHelperArgs.join(' '));
+  }
   return args;
 }
 
-function defaultRunLauncher(args: string[], timeoutMs: number): Promise<SessionLauncherRun> {
+function defaultRunLauncher(args: string[], timeoutMs: number, helloKey: string): Promise<SessionLauncherRun> {
   return new Promise<SessionLauncherRun>((resolve) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
     let timer: NodeJS.Timeout | null = null;
-    const child = spawn('powershell.exe', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn('powershell.exe', args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const finish = (run: SessionLauncherRun) => {
       if (settled) return;
       settled = true;
@@ -347,6 +359,10 @@ function defaultRunLauncher(args: string[], timeoutMs: number): Promise<SessionL
     child.stderr?.on('data', (chunk: string) => {
       stderr += chunk;
     });
+    child.stdin?.on('error', () => {
+      /* launcher may exit before reading stdin */
+    });
+    child.stdin?.end(helloKey + '\n');
     child.on('error', (error: Error) => finish({ exitCode: null, stdout, stderr: stderr + errorText(error) }));
     child.on('close', (code: number | null) => finish({ exitCode: code, stdout, stderr }));
     timer = setTimeout(() => {
@@ -376,6 +392,7 @@ export async function deliverSessionHelper(
   const makeStageDir = deps.makeStageDir ?? (() => mkdtempSync(join(tmpdir(), 'ecusl-')));
 
   let stageDir = request.stageDir ?? '';
+  let canCleanStage = false;
   let pipe: SessionLaunchPipe | null = null;
 
   const fail = (message: string, extra: Partial<SessionHelperDelivery> = {}): SessionHelperDelivery => ({
@@ -402,6 +419,7 @@ export async function deliverSessionHelper(
     }
     if (stageDir.length === 0) stageDir = makeStageDir();
     if (/\s/.test(stageDir)) return fail('StageDir 不能含空白字符：' + stageDir);
+    canCleanStage = true;
 
     pipe = createPipe();
     const helloPromise = pipe.waitForHello(helloTimeoutMs);
@@ -409,12 +427,16 @@ export async function deliverSessionHelper(
       /* handled at await below */
     });
 
-    const args = buildSessionLaunchArgs(request, pipe.pipeName, pipe.helloKey, stageDir);
+    const args = buildSessionLaunchArgs(request, pipe.pipeName, stageDir);
 
+    let raceTimer: NodeJS.Timeout | undefined;
     const raced = await Promise.race([
-      runLauncher(args, timeoutMs).then((value) => ({ kind: 'run' as const, value })),
-      new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs + 500)),
-    ]);
+      runLauncher(args, timeoutMs, pipe.helloKey).then((value) => ({ kind: 'run' as const, value })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        raceTimer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs + 500);
+        raceTimer.unref?.();
+      }),
+    ]).finally(() => { if (raceTimer !== undefined) clearTimeout(raceTimer); });
     if (raced.kind === 'timeout') return fail(SESSION_LAUNCH_TIMEOUT_MESSAGE);
     const run = raced.value;
     if (run.timedOut === true) return fail(SESSION_LAUNCH_TIMEOUT_MESSAGE);
@@ -465,7 +487,7 @@ export async function deliverSessionHelper(
     return fail(SESSION_LAUNCH_FAILED_MESSAGE + '：' + errorText(error));
   } finally {
     if (pipe !== null) pipe.close();
-    if (stageDir.length > 0) removeStageDir(stageDir);
+    if (canCleanStage && stageDir.length > 0) removeStageDir(stageDir);
   }
 }
 

@@ -18,7 +18,7 @@
  *
  * 环境变量：EVOCU_ACTIVITY_FILE（默认 ~/.evolution-computer-use/activity.json）
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -201,6 +201,8 @@ export type ThoughtOverlayOptions = {
   log?(text: string): void;
   /** 硬开关：返回 false 时隐藏浮窗（activity.json 里的软开关另行判断）。 */
   enabled?(): boolean;
+  /** 仅测试用：替换助手进程的启动方式，默认 spawn windows-takeover.ps1。 */
+  spawn?: (command: string, args: readonly string[], options: SpawnOptionsWithoutStdio) => ChildProcess;
 };
 
 /**
@@ -212,6 +214,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
   const lockFile = options.lockFile ?? join(dirname(activityFile), 'overlay.lock');
   const log = options.log ?? (() => { });
   const enabled = options.enabled ?? (() => true);
+  const spawnProcess = options.spawn ?? ((command: string, args: readonly string[], spawnOptions: SpawnOptionsWithoutStdio) => spawn(command, args, spawnOptions));
 
   let child: ChildProcess | undefined;
   let stderr = '';
@@ -225,12 +228,12 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
   const spawnHelper = () => {
     const eventName = 'Local\\EVO-CU-OVERLAY-' + Math.random().toString(16).slice(2);
-    const proc = spawn('powershell.exe', [
+    const proc = spawnProcess('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
       '-File', HELPER, '-CancelEvent', eventName,
     ], { cwd: dirname(HELPER), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     stderr = '';
-    proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    proc.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
     proc.on('error', (error) => log('[thought-overlay] 助手启动失败：' + error.message));
     proc.on('exit', () => {
       if (stopping || retired.has(proc)) return;
@@ -252,7 +255,14 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
     let nextId = 0;
     const pending = new Map<number, () => void>();
-    proc.stdout.on('data', (chunk) => {
+    // stdin 写入失败（助手已退出时常见 EPIPE）必须在这里接住：没有 error 监听会变成
+    // 未处理的流错误直接打崩宿主；同时把还在等回复的命令立刻结算，别让调用方白等 4 秒。
+    proc.stdin?.on('error', (error) => {
+      log('[thought-overlay] 助手 stdin 写入失败：' + error.message);
+      for (const settle of pending.values()) settle();
+      pending.clear();
+    });
+    proc.stdout?.on('data', (chunk) => {
       for (const line of chunk.toString().split(/\r?\n/)) {
         if (!line.trim()) continue;
         let reply: { id?: number };
@@ -270,7 +280,18 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
       const id = ++nextId;
       const timer = setTimeout(() => { pending.delete(id); resolve(); }, 4000);
       pending.set(id, () => { clearTimeout(timer); resolve(); });
-      stdin.write(JSON.stringify({ ...params, id, command: name }) + '\n');
+      try {
+        stdin.write(JSON.stringify({ ...params, id, command: name }) + '\n', (error) => {
+          if (!error) return;
+          const settle = pending.get(id);
+          if (!settle) return;
+          pending.delete(id);
+          settle();
+        });
+      } catch {
+        const settle = pending.get(id);
+        if (settle) { pending.delete(id); settle(); }
+      }
     });
     return { proc, command };
   };
@@ -298,7 +319,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
   };
 
   const tick = () => {
-    if (givingUp) return;
+    if (stopping || givingUp) return;
     if (!owner) {
       if (tryClaimOverlayLock(lockFile) !== 'claimed') {
         if (!saidWaiting) { saidWaiting = true; log('[thought-overlay] 浮窗已由另一个 evolution-computer-use-win 进程显示，本进程待命'); }
@@ -399,11 +420,13 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
   const timer = setInterval(tick, POLL_MS);
   timer.unref();
-  setTimeout(tick, 500).unref();
+  const initialTimer = setTimeout(tick, 500);
+  initialTimer.unref();
 
   const stop = () => {
     stopping = true;
     clearInterval(timer);
+    clearTimeout(initialTimer);
     const running = helper;
     helper = undefined;
     child = undefined;

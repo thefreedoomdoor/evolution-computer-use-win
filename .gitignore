@@ -9,14 +9,13 @@ artifacts/
 .tmp-*
 tools/
 reports/
-undefined/
-%SystemDrive%/
-%USERPROFILE%/
-NVIDIA Corporation/
 
 # local logs, test output and editor/OS junk (never commit these)
 *.log
 *.tap
+# 验收证据里的测试/构建日志是交付物，必须入库可核验。
+!docs/design/acceptance/evidence/**/*.log
+!docs/design/acceptance/evidence/**/*.tap
 *.tsbuildinfo
 *.bak
 *.orig
@@ -26,3 +25,21 @@ NVIDIA Corporation/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# secrets and local environment overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.npmrc
+*.p12
+*.pfx
+
+# Bundled Chromium binaries exceed GitHub's 100 MB single-file limit.
+# Track metadata only (manifest.json / LICENSE / NOTICE.md / SBOM.json);
+# download binaries with `npm run fetch:chromium` or the plugin settings page.
+vendor/chromium/win64-*/
+vendor/chromium/*.zip
