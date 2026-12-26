@@ -66,24 +66,35 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 
 ## Install
 
-### As a DSH plugin (recommended)
+### Option 1: Install the Release bundle via `dsh plugin` (recommended)
 
-Install the published package into a folder:
+The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no build step and no separate browser required:
 
 ```powershell
-npm install evolution-computer-use-win
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.5.0/evolution-computer-use-win-0.5.0.tgz"
 ```
 
-Then install `node_modules/evolution-computer-use-win` as a DSH plugin bundle: open **Settings → Plugins → Install from folder** and choose that folder. From an agent session, `plugin_manager` with `action: "install_bundle"` and the absolute folder does the same. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to the older `@deepseek-ai/dsh-mcp-client` bridge if the host has no manager), so it shows under Connectors → Custom MCP servers.
+(Replace `desktop` with `web` if you use the web profile.) **Fully restart DSH** after installing. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to `@deepseek-ai/dsh-mcp-client` if the host has no manager), so it shows under Connectors → Custom MCP servers.
 
-To work from source instead, build the checkout once and choose the checkout folder:
+### Option 2: Install directly from GitHub (builds `lib/` via `prepare`)
+
+```powershell
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.5.0"
+```
+
+After restarting DSH, open Settings → **状态检测** → **下载并安装专用浏览器** (or run `npm run fetch:chromium` inside the package folder) to fetch and verify the prebuilt Chromium headless shell. If pnpm blocks dependency build scripts in your profile, approve the build or use the Release tarball in Option 1.
+
+### Option 3: Local checkout / development
 
 ```powershell
 git clone https://github.com/thefreedoomdoor/evolution-computer-use-win
 cd evolution-computer-use-win
 npm install
 npm run build
+dsh plugin --profile desktop add "link:$PWD"
 ```
+
+You can also open **Settings → Plugins → Install from folder** and choose a local folder (or call `plugin_manager` with `action: "install_bundle"` from an agent session).
 
 If an older standalone `dsh-evolution-desktop-mode` plugin is still installed, remove it first: this package now contains that settings page, and the two use the same plugin id, so they cannot coexist.
 

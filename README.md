@@ -66,24 +66,35 @@
 
 ## 安装
 
-### 作为 DSH 插件（推荐）
+### 方式一：DSH 命令安装 Release 完整包（推荐）
 
-把已发布的包安装到一个目录：
+Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需编译、无需另装浏览器：
 
 ```powershell
-npm install evolution-computer-use-win
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.5.0/evolution-computer-use-win-0.5.0.tgz"
 ```
 
-然后把 `node_modules/evolution-computer-use-win` 作为 DSH 插件包装上：打开 **设置 → 插件 → 从文件夹安装**，选择这个目录。在 Agent 会话里，也可以用 `plugin_manager` 的 `action: "install_bundle"` 并传绝对路径。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
+（若使用 web profile，把 `desktop` 换成 `web`。）安装完成后**完整重启 DSH**。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
 
-如果想改源码，先编译一份 checkout，再选择 checkout 目录：
+### 方式二：从 GitHub 仓库直接安装（自动编译 `lib/`）
+
+```powershell
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.5.0"
+```
+
+此方式体积小，安装后 `prepare` 脚本会自动执行 `npm run build`；重启 DSH 后到插件设置页 **「状态检测」→「下载并安装专用浏览器」** 拉取并校验预编译 Chromium（也可在包目录手动运行 `npm run fetch:chromium`）。若宿主 pnpm 默认跳过构建脚本，请按提示放行构建或改用方式一的 Release `.tgz`。
+
+### 方式三：本地目录 / 开发联调
 
 ```powershell
 git clone https://github.com/thefreedoomdoor/evolution-computer-use-win
 cd evolution-computer-use-win
 npm install
 npm run build
+dsh plugin --profile desktop add "link:$PWD"
 ```
+
+也可以打开 **设置 → 插件 → 从文件夹安装** 选择本地目录（或在 Agent 会话里调 `plugin_manager` 的 `action: "install_bundle"`）。
 
 如果之前装过独立的 `dsh-evolution-desktop-mode` 插件，请先在插件管理里移除它：本包已经内置同一套设置页，两者使用相同的插件 id，不能并存。
 

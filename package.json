@@ -38,6 +38,7 @@
     "scripts/build-installer.ps1",
     "plugin",
     "vendor",
+    "!vendor/chromium/**/debug.log",
     "src/desktop/win32.ps1",
     "README.md",
     "README.en.md",
@@ -81,6 +82,7 @@
     "fetch:chromium": "node scripts/fetch-chromium.mjs",
     "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
     "cleanup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-cleanup.ps1 -DryRun",
+    "prepare": "npm run build",
     "prepack": "npm run typecheck && npm run build"
   },
   "devDependencies": {
