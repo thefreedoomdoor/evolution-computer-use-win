@@ -12,7 +12,7 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 - Browser control and, on Windows, background desktop control.
 - A software index built by `init`: where every program lives, stored encrypted, refreshed on every start, so "open WeChat" never needs a pasted path.
 - Learned procedures are plain JSON files: versioned, repairable, shareable between agents.
-- One DSH plugin installs both halves — the MCP server and the settings UI — on one Node process with zero third-party runtime dependencies; the MCP is declared through the official connector manager (`@deepseek-ai/dsh-mcp-manager/server`), so it appears under DSH Connectors → Custom MCP servers.
+- One DSH plugin installs both halves — the MCP server and the settings UI — with Node as the only main runtime: one Node process plus a managed bundled Chromium child process (pinned 159.0.8154.112, headless by default), with no separate browser to install; the MCP is declared through the official connector manager (`@deepseek-ai/dsh-mcp-manager/server`), so it appears under DSH Connectors → Custom MCP servers.
 
 ## Contents
 
@@ -40,13 +40,14 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 | Capability | What you get |
 | --- | --- |
 | **Learn once, replay forever** | A working session is saved as a procedure; the next run executes it directly, and a repair updates the same file in place. |
-| **Browser control** | Eleven `page_*` tools drive Edge or Chrome on a dedicated profile, so the agent's logins stay its own and your browser is never touched. |
-| **Background desktop control** | The agent sees one window's screenshots and posts input straight to that window. Your mouse pointer, focus and clipboard stay yours; a covered window can still be read and clicked. |
+| **Browser control** | Eleven `page_*` tools drive the bundled Chromium headless shell (pinned 159.0.8154.112, headless by default) on a dedicated profile over a fully built-in CDP stack, so the agent's logins stay its own and your browser is never touched. System Edge/Chrome is a fallback only when `EVOCU_BROWSER_ALLOW_SYSTEM=1` is set explicitly. |
+| **Background desktop control** | The agent sees one window's screenshots and posts input straight to that window. Your mouse pointer, focus and clipboard stay yours; a covered window can still be read and clicked. Background key presses use pure `PostMessage` (no `AttachThreadInput`/`SetKeyboardState`); modifier combinations are rejected with `MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND` plus actionable UIA/paste/L3/session hints. |
+| **Child-session container (`session` mode)** | Uses real input on a separate Windows child-session desktop, leaving the main mouse and keyboard alone. The settings page first probes the environment and offers a one-click repair after your confirmation; whether it can run is whatever `/session/status` reports. |
 | **Visible while it works** | A banner at the top of the screen says `DSH正在操作{app}` and carries a stop button for as long as the agent operates this computer. Wording, size, position, colors, fonts and spacing are yours to set. |
 | **Actions with reasons** | A second panel beside the thought panel lists every click, scroll, double or right click, key combination, program open or close and screenshot, each with the reason the agent gave. The same rows are kept in daily audit files. |
 | **Per-app foreground rules** | One program can be sent to foreground while everything else stays in background. A window picker fills the rule, and a background rule avoids whole-screen captures for that program. |
 | **Knows where your programs are** | `init` scans the Start menu, App Paths, uninstall entries and Program Files, keeps the result in an encrypted `apps-index.enc`, and refreshes it on every DSH start. `open WeChat` no longer needs a path from you. |
-| **Tested on first run** | The first start drives a local page through the browser tools, then runs a 13-action diagnostic on a sci-fi HUD: left click, double click, right click, scroll, drag, move without clicking, streaming and plain typing, a keyboard shortcut, opening and closing a program, and opening and closing a document. It writes `init-report.json` and a readable `.md` with the per-action matrix and screenshots. Run it again any time with `evolution-computer-use-win init`. |
+| **Tested on first run** | The first start drives a local page through the bundled Chromium browser tools (the browser flow must not skip; a missing bundled Chromium is a failure with a repair hint), then runs a 13-action diagnostic on a sci-fi HUD: left click, double click, right click, scroll, drag, move without clicking, streaming and plain typing, background single-key + modifier guard (`F9` delivered and `ctrl+s` refused with `MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND`), opening and closing a program, and opening and closing a document. A document with no default program only records a warning and falls back to the built-in viewer, not a failure. It writes `init-report.json` and a readable `.md` with the per-action matrix and screenshots. Run it again any time with `evolution-computer-use-win init`, or check the latest summary and run a quick isolated check from the Settings `状态检测` tab. |
 | **One install, both halves** | Installing the DSH bundle registers the stdio MCP server and the settings UI together; there is no separate companion plugin. The MCP is declared through `@deepseek-ai/dsh-mcp-manager/server`, so it appears under DSH Connectors → Custom MCP servers. |
 | **Everyday desktop primitives** | Besides screenshots, clicks and typing, background `desktop` offers `uia` (read controls; invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait), `inspect` / `inspect_window`, `clipboard` / `paste`, `displays` (monitor geometry), `registry` (read-only), `prockill` (end a process; system-critical ones refused), `notify` (system notification), `waitfor` (wait for a window), and `batch` (several steps in one call). |
 | **Tunable token use** | The shot long edge is configurable with `EVOCU_IMAGE_EDGE` (256–2048, default 1024); `uia list` returns up to 500 controls; `--lazy-tools` / `EVOCU_LAZY_TOOLS=1` lists only `computer_use` and `desktop_mode` first and expands the rest after loading (on by default in the DSH plugin). |
@@ -57,11 +58,11 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 
 | Requirement | Notes |
 | --- | --- |
-| **OS** | Windows 10 or 11. Both halves depend on it: browser discovery looks for `msedge.exe` / `chrome.exe` under the Windows install roots, and desktop control is Windows-only. |
-| **Node.js** | 22.16.0 or newer. No package is installed beyond this one. |
-| **Browser** | Microsoft Edge or Google Chrome, with a default Windows install. The agent starts its own instance on its own profile. |
+| **OS** | Windows 10 or 11. The bundled Chromium headless shell and desktop control ship for Windows only. |
+| **Node.js** | 22.16.0 or newer — the only main runtime. |
+| **Browser** | Nothing to install: the plugin bundles a pinned Chromium headless shell (159.0.8154.112) and uses its own profile. System Edge/Chrome is a fallback only when `EVOCU_BROWSER_ALLOW_SYSTEM=1` is set explicitly. |
 | **Host** | **DeepSeek Harness** with plugin support. This project is a DSH plugin bundle: the same install adds the settings page and registers its own MCP server. Not adapted for other agent apps. |
-| **Privileges** | None for background desktop control. Foreground mode needs administrator rights and raises a UAC prompt. |
+| **Privileges** | None for background desktop control. Foreground mode (L3) needs administrator rights, raises a UAC prompt, and asks for L3 authorization with a prompt tone + a non-focus-stealing notification. |
 
 ## Install
 
@@ -109,7 +110,7 @@ Next time the same request replays that file in one `procedure_run` call.
 ## Configuration
 
 ```text
-evolution-computer-use-win [init|serve|resume|routines|status] [options]
+evolution-computer-use-win [init|serve|resume|routines|status|trace <export|distill|visual>] [options]
 ```
 
 | Command | Purpose |
@@ -119,13 +120,16 @@ evolution-computer-use-win [init|serve|resume|routines|status] [options]
 | `resume` | Clears the emergency stop and lets desktop control work again. |
 | `routines` | Runs every `onAlarm` procedure once, for use from a scheduler. |
 | `status` | Lists learned procedures and categories. |
+| `trace export` | Restores one day's trace: audit jsonl (default) or a readable replay in md; reads `trace-*.trc` / `.trc.gz` as a stream, and also understands legacy `audit-YYYY-MM-DD.jsonl`. |
+| `trace distill` | Turns one day's compact trace into a procedure draft JSON (only from traces where every step succeeded and can be written without loss). |
+| `trace visual` | Builds and verifies a visual-diff timeline from an RGBA frame directory; `--step` rebuilds one frame, `--persist` stores keyframes/patches in the `shots/blobs` CAS. |
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--data <dir>` | `~/.evolution-computer-use` | Data folder: procedures, browser profile, message log. |
 | `--procedures <dir>` | `<data>/procedures` | Where learned procedures live; point several agents here to share them. |
 | `--profile <dir>` | `<data>/browser` | Browser profile, including its logins. |
-| `--desktop off\|background\|foreground` | `off` | Desktop control mode at startup. |
+| `--desktop off\|background\|session\|foreground` | `off` | Desktop control mode at startup; `session` uses the child-session container. |
 | `--name <text>` | `AI` | Companion name in the on-screen operation banner (`AI is operating`). The thought overlay never shows it. |
 | `--inbox-ignore <a,b>` | none | Program names never to report in the inbox. |
 | `--no-inbox` | off | Do not watch the taskbar or notifications. |
@@ -135,9 +139,19 @@ evolution-computer-use-win [init|serve|resume|routines|status] [options]
 | `--skip-selftest` | off | With `init`, scan only. |
 | `--network` | off | With `init`, let the self-test reach the internet; the default uses local pages only. |
 | `--json` | off | With `init`, print the report as JSON. |
+| `--date <date>` | day with a trace | Date for `trace export` / `trace distill`, YYYY-MM-DD. |
+| `--format <fmt>` | `jsonl` | `trace export` output: `jsonl` (same as `audit-YYYY-MM-DD.jsonl`) or `md`. |
+| `--where <mode>` | `desktop` | `where` of the `trace distill` draft: `desktop`, `screen` or `session`. |
+| `--session <id>` / `--tool <name>` | none | With `trace distill`, restrict to this session / tool name. |
+| `--frames <dir>` `--width <px>` `--height <px>` | none | RGBA frame directory for `trace visual` (`*.rgba`, sorted by name) and the frame size. |
+| `--interval <steps>` | 20 | Keyframe interval for `trace visual`. |
+| `--step <n>` `--out <file>` | none | `trace visual`: write the reconstructed frame as raw RGBA. |
+| `--persist` | off | `trace visual`: store keyframes/patches in the audit `shots/blobs` CAS. |
 | `-h`, `--help` | | Print usage. |
 
-`EVOLUTION_CU_NO_AUTO_INIT=1` skips the automatic scan and self-test on server start, for hosts that want to run `init` themselves. `EVOCU_IMAGE_EDGE` (256–2048) sets the full-shot long edge; `EVOCU_LAZY_TOOLS=1` equals `--lazy-tools`.
+`EVOLUTION_CU_NO_AUTO_INIT=1` skips the automatic scan and self-test on server start, for hosts that want to run `init` themselves. `EVOCU_IMAGE_EDGE` (256–2048) sets the full-shot long edge; `EVOCU_LAZY_TOOLS=1` equals `--lazy-tools`. Browser runtime: `EVOCU_CHROMIUM_ROOT` sets the bundled Chromium root (default `vendor/chromium`); `EVOCU_BROWSER_ALLOW_SYSTEM=1` allows system Edge/Chrome as a fallback; `EVOCU_BROWSER_HEADLESS=0` is reserved for a future headed `headedEntry` (this build ships only the headless shell); `EVOCU_BROWSER_PROXY` (or `HTTPS_PROXY` etc.) sets a proxy; `EVOCU_BROWSER_IGNORE_CERT_ERRORS=1` ignores certificate errors.
+
+**Native fast path.** The C# source of `src/desktop/win32.ps1` first tries `scripts/native/wcu-win32-netfx.dll`: `scripts/native/manifest.json` checks both the source `sourceHash` and the DLL SHA-256; a changed source or a missing DLL falls back to `Add-Type` compilation. `WCU_DISABLE_PRECOMPILED=1` forces source; with `WCU_BACKEND_TRACE=1` stderr prints a line like `precompiled=win32`. `scripts/build-native.ps1 -Check` verifies the same manifest. The sibling `wcu-session-netfx.dll` is wired in too: `scripts/child-session-host.ps1` and `scripts/child-session-launch.ps1` load it first through the same `scripts/native-loader.ps1` (`Import-PackagedHelper -Name session`), falling back to in-script `Add-Type` when the source hash or DLL SHA-256 does not match (or `WCU_DISABLE_PRECOMPILED=1`).
 
 The data folder after a first run:
 
@@ -153,12 +167,13 @@ The data folder after a first run:
 ├─ init-report.json          last full init report (plus init-report.md)
 ├─ startup-report.json       last startup scan/self-test result
 ├─ selftest/                 self-test screenshots
-├─ desktop-mode.json         written by the DSH plugin, read every 0.8 s
+├─ desktop-mode.json         written by the DSH plugin; settings switches apply instantly through the loopback control bridge, and startup follows this file
+├─ session-control.json      loopback control port + token while a child session runs
 ├─ activity.json             overlay content, written by the DSH plugin
 ├─ activity-settings.json    overlay position, size, opacity, lock
 ├─ appearance.json           banner, thought and audit panel appearance
 ├─ app-policies.json         per-program foreground/background rules
-├─ audit/                    audit-YYYY-MM-DD.jsonl, audit-live.tsv, shots/
+├─ audit/                    audit-YYYY-MM-DD.jsonl, audit-live.tsv, trace-*.trc(.gz), shots/
 ├─ fonts/                    uploaded fonts for the banner and panels
 └─ overlay.lock              single-instance lock held by the server process
 ```
@@ -181,11 +196,11 @@ The plugin-written paths — `desktop-mode.json`, `activity.json`, `activity-set
 | | `page_tabs` | Lists the browser's open tabs grouped by window, marking the active one. |
 | | `page_switch` | Switches the active tab; `index` is the number `page_tabs` returned (from 1). |
 | Desktop | `desktop` | Acts on the user's computer: `open` (app/url/path/file), `shot`, `click`, `drag`, `move`, `type`, `press`, `scroll`, `zoom`, `uia` (list/invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait), `inspect`, `clipboard`, `paste`, `close`, `offscreen` / `onscreen`, `finish`, `record` / `stop` / `review`; background mode also has `displays`, `registry` (read-only), `prockill`, `notify`, `waitfor`. Only while desktop control is on. An optional `reason` is what the audit panel and log show for the call. |
-| | `desktop_mode` | Switches between `off`, `background` and `foreground` at runtime. Always present, so it can turn control on; foreground needs `confirm: true`. |
+| | `desktop_mode` | Switches between `off`, `background`, `session` and `foreground` at runtime. Always present, so it can turn control on; foreground needs `confirm: true`. |
 | | `inspect_window` | Read-only check of which path fits a window: accessibility text (uia), screenshots, or web CDP; never clicks, moves or steals focus. |
 | | `batch` | Runs several desktop input steps in one call (up to 25: click/drag/move/type/press/scroll/uia/paste/wait), with one screenshot at the end. |
 | Procedures | `computer_use` | Names the program or site about to be used and returns its notes, procedure names and folder. Without arguments, lists modules, categories and faults. |
-| | `procedure_run` | Runs a learned procedure; `path` is `category/name`. A desktop/screen procedure with `outward` steps needs an explicit `confirm: true`. |
+| | `procedure_run` | Runs a learned procedure; `path` is `category/name`. A desktop/screen/session procedure with `outward` steps needs an explicit `confirm: true`. |
 | | `procedure_save` | Saves working steps as a procedure; without `json` it returns the full format description. |
 | | `procedure_note` | Writes a category's notes: the program or site, its addresses and aliases, caveats. |
 | | `procedure_routines` | Runs every `onAlarm` web procedure once, each in its own tab. |
@@ -203,7 +218,7 @@ A procedure is one JSON file. The agent learns by exploring (`computer_use` → 
 | `name`, `category` | File location: `<procedures>/<category>/<name>.json`. |
 | `description` | One line telling the agent when to use it. |
 | `params` | Optional parameters: a map from each parameter's name to `type` (`string`, `number` or `boolean`), `required` and `description`. An `onAlarm` procedure cannot declare required parameters. |
-| `where` | `"desktop"` or `"screen"` for a procedure that works the user's computer — background mode or foreground mode. Such a procedure cannot set `onAlarm`, `summary` or `messages`. A web procedure omits it. |
+| `where` | `"desktop"`, `"screen"` or `"session"` for a procedure that works the user's computer — background mode, foreground mode or the child-session container. Such a procedure cannot set `onAlarm`, `summary` or `messages`. A web procedure omits it. |
 | `steps` | The operations, executed in order; at most 40. |
 | `onAlarm` | Marks a routine for `procedure_routines` and scheduled runs. |
 | `summary` | Optional template used in routine reports, e.g. `私信 {{count}} 条`. |
@@ -264,12 +279,36 @@ A procedure with `where` set works the user's computer instead of a page, and it
 | `off` | Nothing; the `desktop` tool is not offered. | Unaffected. |
 | `background` | Screenshot one window and post input to it. | Unaffected. The agent works while you use the computer. |
 | `foreground` | The whole screen, with the real mouse and keyboard. | Follows the agent. Needs administrator rights (UAC). |
+| `session` | Uses real input on a Windows child-session desktop. | Unaffected (main mouse and keyboard untouched). |
+
+`desktop_mode = off` turns desktop control off and is not a capability level.
+
+### Capability levels (L0–L3)
+
+Ordered by increasing intrusion into the user's desktop. Start from L0 by default, and only step down with a stated reason when a level does not work:
+
+| Level | Name | What it can do | Limits |
+| --- | --- | --- | --- |
+| L0 | Dedicated & read-only | `page_*` operates web pages through the bundled headless Chromium (CDP); `desktop` `windows` / `shot` / `uia list` observe read-only | No input, no desktop change, no authorization; the read-only layer never clicks or types. |
+| L1 | Background input | `background` mode posts click/type/scroll/UIA actions to the target window through window messages (`PostMessage`); it does not steal focus, move the pointer or touch the clipboard | Only ordinary windows that accept window messages work; elevated programs (ELEVATED) and real-input-only toolkits (Java/AWT/Swing, Tk, Chromium/Electron/Edge, WebView2, Qt, JavaFX) do not. |
+| L2 | Control tree + child session | Accessible programs use the UIA control tree (invoke/setValue etc.); a fresh or stateless task can enter the `session` child-session container after the user confirms, using real input on a separate Windows child-session desktop (not the main mouse or keyboard) and can operate elevated programs | The child session needs a ready environment and cannot see windows already open on the main desktop; it does nothing when UIA has no controls. |
+| L3 | Foreground authorization | `foreground` mode: the whole screen with the real mouse and keyboard | Requires the user's confirmation to enter; each L3 action first asks for authorization with a prompt tone + a non-focus-stealing notification, 15 s timeout denies by default, bound to target/action/count/duration once or session; the scene is restored after execution; lock screen/UAC/secure desktop are always refused (`L3_SECURE_DESKTOP`). |
+
+**No claim that every program works in the background.** L1/L2 can both fail (elevated, real-input-only, no UIA controls, child-session environment not ready); state the reason for the downgrade, try the next level or ask the user, and never force it.
+
+### L3 foreground authorization
+
+Only when the background, the control tree, the dedicated browser and the child session all cannot finish a task that genuinely needs real foreground input, ask the user to agree to foreground mode (L3). Before entering, a prompt tone is played and a non-focus-stealing notification requests authorization; with no answer within 15 seconds the request is denied by default. A grant is bound to target, action, count and duration and can be once or session-wide. After execution the user's scene is restored (foreground window, focus, mouse, clipboard, IME, ...) and everything is audited. A user denial fails only the current step and leaves the global mode unchanged; lock screen, UAC and secure desktop are always refused.
+
+**Child-session container (`session` mode).** This path needs a ready local environment. The session card in the settings page calls `GET /session/status` first and shows the diagnosis (`ready` / `needs-repair` / `needs-restart` / `blocked`) and every finding. "One-click repair" posts `POST /session/repair` only after you confirm in the page (`confirm: true`; it may raise UAC or require a Windows restart, and a cancelled or failed UAC is reported exactly as the API returns it — nothing restarts by itself). The preview switch calls `POST /session/preview` (`visible`), preview frame rate can be 0 / 30 / 60 / 120 (0 = no preview; 30 / 60 / 120 ride the repair request's `frameRate`), and "stop now" calls `POST /session/stop` (`confirm: true`). Do not treat the path as usable unless the diagnosis is `ready`. The host no longer installs a global `WH_MOUSE_LL` hook (it uses local rising-edge polling only while preview is visible). On startup DSH never auto-launches `session` or `foreground` mode — it safely falls back to `background` without overwriting `desktop-mode.json`, and displays a runtime-vs-saved banner in settings so you can sync on demand. Preview uses the shared-memory frame buffer (`Global\evocu_<id>_frames`; the bridge falls back to `Local\` — not visible across sessions — without `SeCreateGlobalPrivilege`): it maps only while preview is on, 0 fps means no preview and no mapping, and turning preview off or losing the child session unmaps the memory immediately.
+
+**Status check & diagnostics (`状态检测` tab).** The settings page includes a diagnostics tab to inspect Node, `lib/`, the 3 precompiled native DLLs, the bundled Chromium runtime and desktop mode; verify or download/repair the prebuilt Chromium headless shell (not compiled from C++ source); view the latest self-test summary; and trigger an isolated, non-focus-stealing quick self-check (`POST /quick-selftest`).
 
 Background mode in detail:
 
 1. The agent sees the screenshot of one window. Input is posted directly to that window, so it works even when the window is covered by others.
 2. `open` finds the program in this order: an open window (a minimized one is restored in place), then a tray icon, then the Start menu. A program running with neither a window nor a tray icon is not launched again, so WeChat 4.x does not get a second copy.
-3. Pages are the exception: Chromium discards posted `WM_CHAR`/`WM_KEYDOWN`, so typing into an address bar or clicking inside a page does nothing. Use `open` with a `url` instead; the agent's own browser is opened behind every other window over CDP.
+3. Pages are the exception: Chromium discards posted `WM_CHAR`/`WM_KEYDOWN`, so typing into an address bar or clicking inside a page does nothing. Use `open` with a `url` instead; the agent's own bundled browser is opened behind every other window over CDP (headless, without taking focus).
 4. Windows of programs running as administrator cannot be reached from background mode. Switch to foreground if a program needs it.
 
 Foreground mode takes the real mouse and keyboard for the whole session and brings the program it works in to the front; that window stays in front afterwards. It is meant for programs that refuse anything else.
@@ -280,7 +319,7 @@ Foreground mode takes the real mouse and keyboard for the whole session and brin
 
 ### Per-app policies
 
-The three modes above are the global setting. `app-policies.json` — edited under "Per-app" in the plugin settings — adds rules for single programs. A rule matches one of:
+The four modes above are the global setting. `app-policies.json` — edited under "Per-app" in the plugin settings — adds rules for single programs. A rule matches one of:
 
 | `match` | Matches |
 | --- | --- |
@@ -288,17 +327,21 @@ The three modes above are the global setting. `app-policies.json` — edited und
 | `app:微信` | The program name the agent passes to `open`. |
 | `title:无标题 - Notepad` | The window title, for documents that share one executable. |
 
-The first matching rule wins; programs without a rule follow the global mode. `mode: "foreground"` starts the administrator helper (UAC) before that program is touched — refusing the prompt fails that operation, and the global mode stays where you put it. `mode: "background"` keeps that program's operations in background even when the global mode is foreground, so only its own window is captured instead of the whole screen. Leaving a program that borrowed the foreground helper stops the helper again.
+The first matching rule wins; programs without a rule follow the global mode. `mode: "foreground"` starts the administrator helper (UAC) before that program is touched — refusing the prompt fails that operation, and the global mode stays where you put it. `mode: "background"` keeps that program's operations in background even when the global mode is foreground, so only its own window is captured instead of the whole screen. `mode: "session"` routes that program through the child-session container (the only child-session path, not the main desktop session); it also leaves the main mouse and keyboard alone. Leaving a program that borrowed the foreground helper stops the helper again.
 
 The settings page lists visible windows with thumbnails, OBS-style: pick one and the rule is filled with its `exe:` name (or `title:` for a document window).
 
-A saved procedure replays in the mode it was recorded with (`where: "desktop"` is background, `"screen"` is foreground); per-app rules do not reroute procedure runs.
+A saved procedure replays in the mode it was recorded with (`where: "desktop"` is background, `"screen"` is foreground, `"session"` is the child-session container); per-app rules do not reroute procedure runs.
 
-**Replay guards.** A `where`-desktop/screen procedure that contains `outward` steps needs `confirm: true` on `procedure_run`; otherwise it is refused and the steps that would send or click are listed. When such a procedure is saved and its first `open` matches the currently bound program, `window: {exe, title}` is recorded; a replay verifies it right after the `open` step and refuses to continue if a different program is in front. `app-policies.json` also accepts an optional `perception` (`uia`, `screen` or `browser`), which `inspect_window` surfaces as advice for that program.
+**Replay guards.** A `where`-desktop/screen/session procedure that contains `outward` steps needs `confirm: true` on `procedure_run`; otherwise it is refused and the steps that would send or click are listed. When such a procedure is saved and its first `open` matches the currently bound program, `window: {exe, title}` is recorded; a replay verifies it right after the `open` step and refuses to continue if a different program is in front. `app-policies.json` also accepts an optional `perception` (`uia`, `screen` or `browser`), which `inspect_window` surfaces as advice for that program.
 
 ## Overlays and appearance
 
 Three windows can appear while the agent works on this machine: a banner at the top, a thought panel in the top right and an audit panel to its left. All three are drawn by a small WinForms helper and are click-through unless unlocked. While background input is used, the same helper also draws a DSH pointer at each mouse action; it sits above the target window but below any app covering that window. Windows is asked to keep the overlays out of captures (`SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE`): a window screenshot never contains them, though a full-screen capture may still include them on some systems. Configure them on the DSH plugin settings page or by hand in `~/.evolution-computer-use/appearance.json`; every field falls back to its default, so a missing or broken file changes nothing.
+
+### Foreground-request sound
+
+When the agent's reply or a desktop tool error explicitly asks the user to switch to foreground mode (for example, when background mode cannot reach an elevated app or an app that only accepts real input), the settings page plays a cue so the user notices. The "Sound" tab toggles it, picks one of three built-in tones (chime / soft / alert), sets the volume, or uploads a custom WAV (up to 2 MB, 8–96 kHz, 0.05–15 s, mono or stereo). Settings live in `~/.evolution-computer-use/foreground-sound.json` and the uploaded file in `~/.evolution-computer-use/foreground-sound/custom.wav`. Detection filters negations ("no foreground needed" stays silent) and applies a 4 s global and 15 s per-session cooldown so one request rings once.
 
 ### Banner
 
@@ -323,6 +366,8 @@ Settings: on/off; position (`left-of-thought` by default, four corners or custom
 ### Audit log
 
 Every desktop action appends one JSON line to `~/.evolution-computer-use/audit/audit-YYYY-MM-DD.jsonl`: `at`, `session`, `turn`, `tool`, `action`, `app`, `exe`, `title`, coordinates, flags, key and modifiers, text, direction, seconds, `ok` and result, the reason, and the relative screenshot path. **Typed text is never stored in clear**: `text` holds only `‹已隐去 N 字›`, and `page_read`, `page_eval`, `inbox_read` and desktop `clipboard` results hold only `‹内容已隐去 N 字，不入审计›`. The reason is the `reason` parameter of the tool call or procedure step; without one, the last paragraph of the agent's thinking in `activity.json` is used, cut at 500 characters.
+
+The same action also writes a compact trace to `audit/trace-YYYY-MM-DD.<seq>.trc` (NDJSON, segmented at 512 KB or 2048 steps; old segments are cold-stored as `.trc.gz`; `trace export` streams them back and restores the same-shaped jsonl, or a readable `--format md`). `trace distill` turns a fully successful trace into an editable procedure draft; `trace visual` builds and verifies a visual-diff timeline from an RGBA frame directory, with keyframes and patches in `audit/shots/blobs/<sha256-16>.rgba`.
 
 Retention defaults: 7 days, 500 MB of screenshots, 5,000 entries. Screenshots can be switched off. The folder can be deleted at any time while the server is stopped.
 
@@ -354,12 +399,12 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 | `<data>/init-report.json` / `.md` | The last full `init` report. |
 | `<data>/startup-report.json` | The last automatic startup scan and self-test result. |
 | `<data>/selftest/` | Screenshots taken by the self-test. |
-| `<data>/desktop-mode.json` | Written by the DSH plugin at the fixed path `~/.evolution-computer-use/desktop-mode.json`, so `--data` does not move it; the server reads it every 0.8 s. |
+| `<data>/desktop-mode.json` | Written by the DSH plugin at the fixed path `~/.evolution-computer-use/desktop-mode.json`, so `--data` does not move it; a settings switch applies instantly through the loopback control bridge (`POST /desktop-mode` on the port in `session-preview-control.json`) and writes the file, and startup follows the saved file. |
 | `<data>/activity.json` | What the overlay shows; the plugin writes it at that fixed path. Set `EVOCU_ACTIVITY_FILE` if the server must read another file. |
 | `<data>/activity-settings.json` | Overlay position, size, opacity and lock; written and read by the plugin at the fixed path. |
 | `<data>/appearance.json` | Banner, thought panel and audit panel appearance; plugin-written at the fixed path. Missing keys fall back to defaults. |
 | `<data>/app-policies.json` | Per-program foreground/background rules; plugin-written at the fixed path. |
-| `<data>/audit/` | `audit-YYYY-MM-DD.jsonl`, `audit-live.tsv` and `shots/`; at the fixed path `~/.evolution-computer-use/audit/`. |
+| `<data>/audit/` | `audit-YYYY-MM-DD.jsonl`, `audit-live.tsv`, `trace-YYYY-MM-DD.<seq>.trc(.gz)` and `shots/` (including the `shots/blobs/` visual-diff CAS); at the fixed path `~/.evolution-computer-use/audit/`. |
 | `<data>/fonts/` | Uploaded `.ttf`/`.otf` fonts used by the banner and the panels. |
 | `<data>/overlay.lock` | Single-instance lock held by the server process; the file holds its PID. |
 | `<data>/desktop-stopped` | Present only while the emergency stop is engaged. |
@@ -377,6 +422,7 @@ When a procedure declares a `messages` mapping, every extracted row becomes one 
 - **The new primitives have real effects.** `registry` is read-only; `prockill` really ends processes (system-critical ones are refused); `notify` shows a notification; `waitfor` only watches windows. All run inside the desktop stop/audit channel.
 - **The browser debug-port file is only removed once stale.** `DevToolsActivePort` is deleted only when it has gone unanswered for more than 30 seconds, so a freshly started browser's file is not mistaken for a dead one.
 - **The browser profile is a credential store.** Any local program that can read `<data>/browser/DevToolsActivePort` can drive the signed-in browser. Do not run untrusted programs as the same Windows user.
+- **The bundled browser runtime is verified.** The bundled Chromium manifest, entry SHA-256 and archive SHA-256 are checked; a missing or mismatching runtime fails with a clear error and repair hint instead of silently falling back to a system browser (system Edge/Chrome is allowed only with explicit `EVOCU_BROWSER_ALLOW_SYSTEM=1`).
 - **A procedure is code-adjacent.** `script` steps run in the page's origin with the agent's session. Read a shared procedure before running it.
 
 ## Multiple agents
@@ -395,11 +441,13 @@ npm test             # node --test
 npm run build        # emit lib/
 ```
 
-The test suite has 402 cases (400 pass, 2 skipped) and covers the MCP protocol and lazy tools, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, and the desktop driver against a fake helper. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
+The test suite has 1,004 cases (1,002 pass, 2 env-gated live tests skipped) and covers the MCP protocol and lazy tools, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, background modifier guards and safe boot fallback, the desktop driver against a fake helper, the session container, trace codec, visual diff, and the foreground-request sound. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
 
 ## Update notes
 
-**0.5.0**: new background desktop primitives `displays` / `registry` / `prockill` / `notify` / `waitfor`; `uia list` cap 500 and text-first `uia`; `EVOCU_IMAGE_EDGE` to tune the shot long edge; lazy tool schema (`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`, on by default in the DSH plugin); replay guards (`outward` needs `confirm: true`, `window` fingerprint check); privacy hardening (audit redaction for typed/page/inbox/clipboard content, encrypted and rotated `messages.jsonl`); cross-site guard on the settings API; stale-only removal of the browser port file; MCP registered via `@deepseek-ai/dsh-mcp-manager/server` (visible in DSH Connectors); `peerDependencies` cover prerelease versions.
+See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
+
+**0.5.0**: browser control now uses a bundled, pinned Chromium headless shell (159.0.8154.112, own profile, headless by default, fully built-in CDP) with system Edge/Chrome only as an explicit `EVOCU_BROWSER_ALLOW_SYSTEM=1` fallback; L3 foreground authorization; child-session container (`session` mode) with the global `WH_MOUSE_LL` hook removed; pure background `PostMessage` `Desk.Key` guard (`MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND` with zero-focus hints); `resolveBootDesktopMode` safe boot fallback (never auto-starts `session`/`foreground`); Settings `状态检测` diagnostics tab (prebuilt Chromium hash check/download, latest selftest summary, isolated quick self-check) and runtime-vs-saved fallback banner; background primitives `displays` / `registry` / `prockill` / `notify` / `waitfor`, `trace` / visual diff CAS, precompiled native DLL fast path, and foreground-request sound.
 
 ## Design notes
 

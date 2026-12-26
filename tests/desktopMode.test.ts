@@ -1,10 +1,12 @@
-// The three states the user's computer can be in, and the switch between them, without ever starting a real helper.
+// The four states the user's computer can be in, and the switch between them, without ever starting a real helper.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
+import { DESKTOP_MODES, isDesktopMode } from '../src/desktop/mode.ts';
+import { readSavedDesktopMode, startupDesktopMode } from '../src/desktop/modeFile.ts';
 
 const browser = () => ({
   run: async () => '', scratch: async () => '', show: async () => {},
@@ -33,10 +35,19 @@ function harness(t: test.TestContext, options: { refuseForeground?: string } = {
     },
   });
   t.after(() => computer.stop());
-  return { computer, counters, changes: () => changes };
+  return { computer, counters, changes: () => changes, dataDir };
 }
 
 const tool = (computer: ReturnType<typeof createComputerUse>, name: string) => computer.tools().find(entry => entry.name === name);
+const savedMode = (dataDir: string) => (JSON.parse(readFileSync(join(dataDir, 'desktop-mode.json'), 'utf8')) as { desktopMode?: string }).desktopMode;
+
+test('the four desktop modes are exactly off, background, session, foreground', () => {
+  assert.deepEqual([...DESKTOP_MODES], ['off', 'background', 'session', 'foreground']);
+  for (const mode of DESKTOP_MODES) assert.equal(isDesktopMode(mode), true);
+  assert.equal(isDesktopMode('session'), true);
+  assert.equal(isDesktopMode('screen'), false);
+  assert.equal(isDesktopMode(undefined), false);
+});
 
 test('off is where it starts: no helper, the switch offered, nothing to act with', async t => {
   const { computer, counters } = harness(t);
@@ -132,6 +143,61 @@ test('through the tool, foreground needs the user: no confirm, no UAC prompt', a
 test('through the tool, an unknown mode is refused and changes nothing', async t => {
   const { computer } = harness(t);
   await computer.setDesktopMode('background');
-  await assert.rejects(computer.call('desktop_mode', { mode: 'screen' }), /mode 只能是 off、background、foreground/);
+  await assert.rejects(computer.call('desktop_mode', { mode: 'screen' }), (error: unknown) => {
+    assert.equal((error as Error).message, 'mode 只能是 off、background、session、foreground');
+    return true;
+  });
   assert.equal(computer.desktopMode(), 'background');
+});
+
+test('a mode switched through the tool is written where the settings page and the poller read it', async t => {
+  const { computer, dataDir } = harness(t);
+  await computer.call('desktop_mode', { mode: 'background' });
+  assert.equal(savedMode(dataDir), 'background', 'the settings page reads the same file');
+  await computer.call('desktop_mode', { mode: 'off' });
+  assert.equal(savedMode(dataDir), 'off', 'turning it off is remembered too');
+});
+
+test('a refused foreground switch records background, the mode that is actually on', async t => {
+  const { computer, dataDir } = harness(t, { refuseForeground: '用户拒绝了管理员权限' });
+  await computer.setDesktopMode('background');
+  assert.equal(await computer.setDesktopMode('foreground'), '用户拒绝了管理员权限');
+  assert.equal(computer.desktopMode(), 'background');
+  assert.equal(savedMode(dataDir), 'background', 'the file never claims a mode the user refused');
+});
+
+test('a startup apply that falls back to background keeps the saved choice on disk', async t => {
+  const { computer, dataDir } = harness(t, { refuseForeground: '用户拒绝了管理员权限' });
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(await computer.setDesktopMode('foreground', { remember: false }), '用户拒绝了管理员权限');
+  assert.equal(computer.desktopMode(), 'background');
+  assert.equal(savedMode(dataDir), 'foreground', 'the saved choice survives a failed startup apply');
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'foreground');
+});
+
+test('a startup apply that succeeds leaves the saved choice untouched', async t => {
+  const { computer, dataDir } = harness(t);
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(await computer.setDesktopMode('foreground', { remember: false }), undefined);
+  assert.equal(computer.desktopMode(), 'foreground');
+  assert.equal(savedMode(dataDir), 'foreground');
+});
+
+test('at startup the settings page saved mode wins over the --desktop flag and a missing or broken file falls back to it', t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'computer-mode-saved-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'background', 'no file: the --desktop flag is the default');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'session' }));
+  assert.equal(readSavedDesktopMode(dataDir), 'session');
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'session', 'the saved choice wins over --desktop background');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), '\uFEFF' + JSON.stringify({ desktopMode: 'foreground' }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'foreground', 'a BOM is tolerated');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'off' }));
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'off', 'a saved off is not overwritten by the flag');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), JSON.stringify({ desktopMode: 'bogus' }));
+  assert.equal(readSavedDesktopMode(dataDir), undefined);
+  assert.equal(startupDesktopMode(dataDir, 'background'), 'background');
+  writeFileSync(join(dataDir, 'desktop-mode.json'), '{');
+  assert.equal(readSavedDesktopMode(dataDir), undefined);
+  assert.equal(startupDesktopMode(dataDir, 'foreground'), 'foreground');
 });

@@ -24,6 +24,10 @@ export interface BannerFonts { main: FontSpec; hint: FontSpec; stop: FontSpec }
 export interface BannerLayout { align: 'left' | 'center' | 'right'; offsetX: number; offsetY: number; gap: number; padding: number }
 export interface BannerAppearance {
   text: string; hint: string; stop: string; stopped: string;
+  /** 子会话模式（G4）横幅：主桌面显示「DSH 正在子会话中操作 {app}」。缺省取默认文案。 */
+  sessionText: string;
+  /** 子会话里只知道任务、不知道程序时用「DSH 正在子会话中完成 {task}」。缺省取默认文案。 */
+  sessionTaskText: string;
   width: number; height: number; opacity: number; position: BannerPosition;
   x: number | null; y: number | null;
   colors: BannerColors; fonts: BannerFonts; layout: BannerLayout;
@@ -67,6 +71,8 @@ export const DEFAULT_APPEARANCE: Appearance = {
     hint: '连按两下 Esc 停下',
     stop: '停下',
     stopped: '已停下',
+    sessionText: 'DSH 正在子会话中操作 {app}',
+    sessionTaskText: 'DSH 正在子会话中完成 {task}',
     width: 0,
     height: 38,
     opacity: 100,
@@ -155,6 +161,8 @@ function banner(value: unknown): BannerAppearance {
     hint: text(raw.hint, base.hint, 120),
     stop: text(raw.stop, base.stop, 40),
     stopped: text(raw.stopped, base.stopped, 40),
+    sessionText: text(raw.sessionText, base.sessionText, 120),
+    sessionTaskText: text(raw.sessionTaskText, base.sessionTaskText, 120),
     width: int(raw.width, base.width, 0, 1600),
     height: int(raw.height, base.height, 28, 120),
     opacity: int(raw.opacity, base.opacity, 20, 100),
@@ -310,9 +318,29 @@ export function readAppearance(): Appearance {
   return value;
 }
 
-/** The banner's words with `{app}` filled in; trailing space from an empty name goes away. */
-export function bannerText(app?: string): string {
-  const filled = readAppearance().banner.text.replaceAll('{app}', app?.trim() ?? '');
+export interface BannerTextOptions {
+  /** `session`：子会话横幅（G4），用 appearance.banner.sessionText / sessionTaskText 这两句。 */
+  mode?: 'plain' | 'session';
+  /** 只知道任务、不知道程序名时填 `{task}`。 */
+  task?: string;
+}
+
+/** The banner's words with `{app}` (and `{task}` in session mode) filled in; trailing space from an empty name goes away. */
+export function bannerText(app?: string, options: BannerTextOptions = {}): string {
+  const banner = readAppearance().banner;
+  const name = app?.trim() ?? '';
+  const task = options.task?.trim() ?? '';
+  if (options.mode === 'session') {
+    // 子会话存续期间主桌面一直挂着这条横幅：知道在操作哪个程序用「操作 {app}」；只知道任务时用「完成 {task}」。
+    // 两者都还不知道（刚进子会话、还没碰任何窗口）时仍用 sessionText，空出 {app}，不能写成「正在完成」。
+    if (!name && task) {
+      const filled = banner.sessionTaskText.replaceAll('{task}', task).replaceAll('{app}', name);
+      return filled.trim() || 'DSH正在子会话中操作';
+    }
+    const filled = banner.sessionText.replaceAll('{app}', name).replaceAll('{task}', task);
+    return filled.trim() || 'DSH正在子会话中操作';
+  }
+  const filled = banner.text.replaceAll('{app}', name);
   return filled.trim() || 'DSH正在操作';
 }
 

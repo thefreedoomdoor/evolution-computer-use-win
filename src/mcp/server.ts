@@ -60,7 +60,12 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
     running.set(id, controller);
     try {
       const result = await server.call(name, params?.arguments ?? {}, controller.signal);
-      if (!controller.signal.aborted) { expandFor(name); reply(id, { content: toContent(result) }); }
+      if (!controller.signal.aborted) {
+        // 先回本次结果再通知工具表变了：客户端刷新列表时，不能让紧接着的 bootstrap 调用
+        // （比如 desktop_mode）落进刷新窗口里被当成未知工具。
+        reply(id, { content: toContent(result) });
+        expandFor(name);
+      }
     } catch (error) {
       // A cancelled request gets no answer; any other failure is the agent's to read, as a tool error.
       if (!controller.signal.aborted) reply(id, { content: [{ type: 'text', text: errorText(error) }], isError: true });
@@ -106,7 +111,10 @@ export function serveMcp(server: McpTools, io: { input: Readable; output: Writab
   const closed = new Promise<void>(resolve => lines.once('close', () => { for (const controller of running.values()) controller.abort(); resolve(); }));
   return {
     /** Tells the client to list the tools again; before it finished initializing there is nothing to tell. */
-    toolsChanged(): void { if (initialized) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); },
+    toolsChanged(): void {
+      // 未展开时客户端手上的就是 bootstrap 那一份，再让它重新列举只会把完整表降级，什么也没变。
+      if (initialized && (!lazy || expanded)) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    },
     /** Resolves when the client closed the input. */
     closed,
   };

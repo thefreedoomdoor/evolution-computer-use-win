@@ -38,8 +38,8 @@ export type DesktopStep =
   | { wait: { seconds: number }; reason?: string };
 interface Common { name: string; category: string; description: string; params: Record<string, Param> }
 export interface PageProcedure extends Common { where?: undefined; steps: Step[]; onAlarm?: boolean; summary?: string; messages?: MessageMap }
-/** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input). */
-export type Computer = 'desktop' | 'screen';
+/** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input), `session` in a child session container (a full session desktop). */
+export type Computer = 'desktop' | 'screen' | 'session';
 export interface DesktopProcedure extends Common { where: Computer; steps: DesktopStep[]; onAlarm?: undefined; summary?: undefined; messages?: undefined; window?: { exe?: string; title?: string } }
 export type Procedure = PageProcedure | DesktopProcedure;
 
@@ -294,9 +294,9 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   const declared = params(input.params);
   const known = new Set(Object.keys(declared));
   if (!Array.isArray(input.steps) || !input.steps.length || input.steps.length > MAX_STEPS) fail('steps', `要有 1 到 ${MAX_STEPS} 步`);
-  if (input.where !== undefined && input.where !== 'desktop' && input.where !== 'screen') fail('where', '只能是 desktop（后台模式走通的）或 screen（前台模式走通的）；网页上的不写');
-  if (input.window !== undefined && input.where !== 'desktop' && input.where !== 'screen') fail('window', '只有桌面操作能写 window（保存时用于回放前校验是不是同一个程序）');
-  if (input.where === 'desktop' || input.where === 'screen') {
+  if (input.where !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session') fail('where', '只能是 desktop（后台模式走通的）、screen（前台模式走通的）或 session（会话容器里走通的）；网页上的不写');
+  if (input.window !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session') fail('window', '只有桌面操作能写 window（保存时用于回放前校验是不是同一个程序）');
+  if (input.where === 'desktop' || input.where === 'screen' || input.where === 'session') {
     // Nothing on the desktop can be read back, and nothing there may run unseen as a routine.
     for (const key of ['onAlarm', 'summary', 'messages']) if (input[key] !== undefined) fail(key, '桌面上的操作不能用');
     const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known));

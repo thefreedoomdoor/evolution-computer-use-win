@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Faults } from '../src/shared/faults.ts';
@@ -144,4 +144,22 @@ test('a stop pressed between steps reaches the agent with its next result; relea
   computer.release();
   assert.equal(computer.halted(), false);
   assert.match((await computer.call('desktop', { action: 'open' })).text, /开着的窗口/);
+});
+
+
+test('audit files follow dataDir so --data export and distill read the same directory', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'computer-module-audit-')); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const previousAppearance = process.env.EVOCU_APPEARANCE_FILE;
+  const previousActivity = process.env.EVOCU_ACTIVITY_FILE;
+  process.env.EVOCU_APPEARANCE_FILE = join(dataDir, 'appearance.json');
+  process.env.EVOCU_ACTIVITY_FILE = join(dataDir, 'activity.json');
+  t.after(() => {
+    if (previousAppearance === undefined) delete process.env.EVOCU_APPEARANCE_FILE; else process.env.EVOCU_APPEARANCE_FILE = previousAppearance;
+    if (previousActivity === undefined) delete process.env.EVOCU_ACTIVITY_FILE; else process.env.EVOCU_ACTIVITY_FILE = previousActivity;
+  });
+  const computer = createComputerUse({ dataDir, browser: browser() as never, inbox: false });
+  t.after(() => computer.stop());
+  await computer.call('procedure_save', { json: JSON.stringify({ name: '审计目录', category: 'web', description: '审计目录', params: {}, steps: [{ open: 'https://example.com/' }] }) });
+  const files = readdirSync(join(dataDir, 'audit'));
+  assert.ok(files.some(name => /^audit-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)), 'audit JSONL lands under <dataDir>/audit');
 });

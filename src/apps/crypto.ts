@@ -37,21 +37,27 @@ function machineGuid(): string | null {
   }
 }
 
-/** hostname / 用户名 / MachineGuid 拼出的派生种子；每一步失败都退化为空串。 */
-function identitySeed(): string {
+/** hostname / 用户名 / MachineGuid 拼出的派生种子；返回 guidOk 避免 reg.exe 瞬时失败被永久缓存。 */
+function identitySeed(): { seed: string; complete: boolean } {
   let host = '';
   let user = '';
   try { host = hostname(); } catch { host = ''; }
   try { user = userInfo().username; } catch { user = ''; }
   const guid = machineGuid();
-  return guid ? `${host}\u0000${user}\u0000${guid}` : `${host}\u0000${user}`;
+  return {
+    seed: guid ? `${host}\u0000${user}\u0000${guid}` : `${host}\u0000${user}`,
+    complete: Boolean(guid),
+  };
 }
 
 let cachedKey: Buffer | null = null;
-/** 本进程内缓存的 32 字节密钥（scrypt 偏慢，避免每次读写都重算）。 */
+/** 本进程内缓存的 32 字节密钥（scrypt 偏慢，避免每次读写都重算）；仅在完整拿到 MachineGuid 时才永久缓存。 */
 function key(): Buffer {
-  if (!cachedKey) cachedKey = scryptSync(identitySeed(), SALT, KEY_LENGTH);
-  return cachedKey;
+  if (cachedKey) return cachedKey;
+  const { seed, complete } = identitySeed();
+  const derived = scryptSync(seed, SALT, KEY_LENGTH);
+  if (complete) cachedKey = derived;
+  return derived;
 }
 
 /** 仅供测试：清掉缓存的密钥（模拟换机器 / 换身份）。 */

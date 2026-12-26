@@ -1,0 +1,1209 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const CLIENT_PATH = join(ROOT, 'plugin', 'lib', 'client.js');
+const CLIENT_SOURCE = readFileSync(CLIENT_PATH, 'utf8');
+const API = '/api/dsh-evolution-desktop-mode';
+const STATUS_PAYLOAD = {
+  ok: true,
+  value: { diagnosis: { status: 'ready', summary: '子会话就绪', findings: [], guidance: [] } },
+  running: true,
+};
+
+const STATUS_IDLE_PAYLOAD = {
+  ok: true,
+  value: { diagnosis: { status: 'ready', summary: '子会话就绪', findings: [], guidance: [] } },
+  running: false,
+};
+
+type Json = any;
+type Responder = (url: string, init: Json) => Promise<Json>;
+type FetchCall = { url: string; init: Json };
+type FakeAudioRecord = { src: string; volume: number; paused: boolean; playCount: number; pauseCount: number };
+type FakeTimer = { fn: () => void; cleared: boolean };
+type FakeStorage = { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void };
+type Component = (props: Json) => Json;
+type HookSlot =
+  | { kind: 'state'; value: Json }
+  | { kind: 'ref'; ref: { current: Json } }
+  | { kind: 'effect'; deps: Json[] | undefined; cleanup: (() => void) | undefined }
+  | { kind: 'memo'; deps: Json[] | undefined; value: Json };
+
+function jsonResponse(payload: Json): Promise<Json> {
+  return Promise.resolve({ json: () => Promise.resolve(payload) });
+}
+
+function depsChanged(prev: Json[] | undefined, next: Json[] | undefined): boolean {
+  if (prev === undefined || next === undefined) return true;
+  if (prev.length !== next.length) return true;
+  return next.some((value, index) => !Object.is(value, prev[index]));
+}
+
+// 极简 React hooks 运行时：只实现 client.js 用到的 createElement / useState / useRef / useEffect。
+function createReactRuntime() {
+  class HookScope {
+    hooks: HookSlot[] = [];
+    index = 0;
+    dirty = false;
+    pendingEffects: Array<() => void> = [];
+    component: Component;
+    props: Json;
+
+    constructor(component: Component, props: Json) {
+      this.component = component;
+      this.props = props;
+    }
+
+    render(): Json {
+      this.index = 0;
+      this.pendingEffects = [];
+      return this.component(this.props);
+    }
+
+    runPendingEffects(): void {
+      const pending = this.pendingEffects.splice(0);
+      for (const effect of pending) effect();
+    }
+  }
+
+  let activeScope: HookScope | null = null;
+
+  function useState(initial: Json): [Json, (next: Json) => void] {
+    const scope = activeScope;
+    if (!scope) throw new Error('useState 只能在组件渲染期间调用');
+    const index = scope.index++;
+    let slot = scope.hooks[index];
+    if (!slot) {
+      slot = { kind: 'state', value: typeof initial === 'function' ? initial() : initial };
+      scope.hooks[index] = slot;
+    }
+    if (slot.kind !== 'state') throw new Error('hook 顺序不一致（useState）');
+    const stateSlot = slot;
+    const setState = (next: Json) => {
+      const value = typeof next === 'function' ? next(stateSlot.value) : next;
+      if (!Object.is(value, stateSlot.value)) {
+        stateSlot.value = value;
+        scope.dirty = true;
+      }
+    };
+    return [stateSlot.value, setState];
+  }
+
+  function useRef(initial: Json): { current: Json } {
+    const scope = activeScope;
+    if (!scope) throw new Error('useRef 只能在组件渲染期间调用');
+    const index = scope.index++;
+    let slot = scope.hooks[index];
+    if (!slot) {
+      slot = { kind: 'ref', ref: { current: initial } };
+      scope.hooks[index] = slot;
+    }
+    if (slot.kind !== 'ref') throw new Error('hook 顺序不一致（useRef）');
+    return slot.ref;
+  }
+
+  function useEffect(effect: () => void | (() => void), deps?: Json[]): void {
+    const scope = activeScope;
+    if (!scope) throw new Error('useEffect 只能在组件渲染期间调用');
+    const index = scope.index++;
+    const slot = scope.hooks[index];
+    if (slot && slot.kind !== 'effect') throw new Error('hook 顺序不一致（useEffect）');
+    if (slot && !depsChanged(slot.deps, deps)) return;
+    scope.pendingEffects.push(() => {
+      if (slot && typeof slot.cleanup === 'function') slot.cleanup();
+      const cleanup = effect();
+      scope.hooks[index] = { kind: 'effect', deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+    });
+  }
+
+  function useMemo(factory: () => Json, deps?: Json[]): Json {
+    const scope = activeScope;
+    if (!scope) throw new Error('useMemo 只能在组件渲染期间调用');
+    const index = scope.index++;
+    const slot = scope.hooks[index];
+    if (slot && slot.kind !== 'memo') throw new Error('hook 顺序不一致（useMemo）');
+    if (slot && !depsChanged(slot.deps, deps)) return slot.value;
+    const value = factory();
+    scope.hooks[index] = { kind: 'memo', deps, value };
+    return value;
+  }
+
+  function useCallback(callback: Json, deps?: Json[]): Json {
+    return useMemo(() => callback, deps);
+  }
+
+  function createElement(type: Json, props: Json, ...children: Json[]): Json {
+    const merged: Json = { ...(props || {}) };
+    if (children.length === 1) merged.children = children[0];
+    else if (children.length > 1) merged.children = children;
+    return { type, props: merged };
+  }
+
+  const react = { createElement, useState, useRef, useEffect, useMemo, useCallback };
+
+  function renderOnce(component: Component, props: Json): Json {
+    const scope = new HookScope(component, props);
+    const previous = activeScope;
+    activeScope = scope;
+    try {
+      return scope.render();
+    } finally {
+      activeScope = previous;
+    }
+  }
+
+  function createRoot(component: Component, props: Json = {}) {
+    const scope = new HookScope(component, props);
+    let tree: Json = null;
+    const render = () => {
+      const previous = activeScope;
+      activeScope = scope;
+      try {
+        tree = scope.render();
+      } finally {
+        activeScope = previous;
+      }
+      scope.runPendingEffects();
+      return tree;
+    };
+    render();
+    return {
+      get tree() { return tree; },
+      rerender() {
+        scope.dirty = false;
+        render();
+      },
+      setProps(next: Json) {
+        scope.props = { ...scope.props, ...next };
+        scope.dirty = true;
+      },
+      async settle(): Promise<void> {
+        for (let i = 0; i < 20; i++) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (scope.dirty) {
+            scope.dirty = false;
+            render();
+          } else if (i > 0) {
+            return;
+          }
+        }
+        throw new Error('组件状态没有稳定下来');
+      },
+      unmount(): void {
+        for (const hook of scope.hooks) {
+          if (hook && hook.kind === 'effect' && typeof hook.cleanup === 'function') hook.cleanup();
+        }
+      },
+    };
+  }
+
+  // 展开 Card / CardTitle / ErrorLine 这类无 hooks 的展示组件，保留宿主元素。
+  function expand(node: Json): Json {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((item) => expand(item));
+    if (typeof node !== 'object' || !('type' in node)) return node;
+    if (typeof node.type === 'function') {
+      const out = renderOnce(node.type, node.props || {});
+      return expand(out);
+    }
+    const props = node.props || {};
+    const expandedProps = { ...props };
+    if (props.children !== undefined) expandedProps.children = expand(props.children);
+    return { type: node.type, props: expandedProps };
+  }
+
+  return { react, renderOnce, createRoot, expand };
+}
+
+function findComponent(node: Json, name: string, seen = new Set<Json>()): Json {
+  if (node === null || typeof node !== 'object') return null;
+  if (seen.has(node)) return null;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findComponent(item, name, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof node.type === 'function' && node.type.name === name) return node;
+  if (node.props) {
+    for (const value of Object.values(node.props)) {
+      const found = findComponent(value, name, seen);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function textOf(node: Json): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map((item) => textOf(item)).join('');
+  if (typeof node === 'object' && node.props) return textOf(node.props.children);
+  return '';
+}
+
+function findAll(node: Json, predicate: (element: Json) => boolean, out: Json[] = []): Json[] {
+  if (node === null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const item of node) findAll(item, predicate, out);
+    return out;
+  }
+  if (predicate(node)) out.push(node);
+  if (node.props && node.props.children !== undefined) findAll(node.props.children, predicate, out);
+  return out;
+}
+
+function createClientHarness(options: { audios?: FakeAudioRecord[]; timers?: FakeTimer[]; storage?: FakeStorage; navigator?: Json; playFailures?: number } = {}) {
+  const runtime = createReactRuntime();
+  const calls: FetchCall[] = [];
+  let playFailures = options.playFailures ?? 0;
+  let respond: Responder = () => jsonResponse({ ok: false, message: 'unexpected fetch' });
+  const loaded: Array<{ factory: (require: (name: string) => Json) => Json }> = [];
+  const sandbox: Record<string, Json> = {
+    window: {
+      __ModuleLoader__: {
+        load(config: Json) {
+          loaded.push(config);
+        },
+      },
+    },
+    fetch: (url: string, init?: Json) => {
+      const normalized = init === undefined ? null : init;
+      calls.push({ url, init: normalized });
+      return respond(url, normalized);
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  if (options.storage) sandbox.localStorage = options.storage;
+  if (options.navigator) sandbox.navigator = options.navigator;
+  if (options.timers) {
+    const timers = options.timers;
+    sandbox.setInterval = (fn: () => void) => {
+      const timer: FakeTimer = { fn, cleared: false };
+      timers.push(timer);
+      return timer;
+    };
+    sandbox.clearInterval = (timer: FakeTimer) => {
+      if (timer) timer.cleared = true;
+    };
+  }
+  if (options.audios) {
+    const audios = options.audios;
+    sandbox.Audio = class {
+      src: string;
+      volume = 1;
+      paused = true;
+      playCount = 0;
+      pauseCount = 0;
+      constructor(src: string) {
+        this.src = src;
+        audios.push(this);
+      }
+      play(): Promise<void> {
+        this.playCount += 1;
+        if (playFailures > 0) {
+          playFailures -= 1;
+          return Promise.reject(new Error('play blocked'));
+        }
+        this.paused = false;
+        return Promise.resolve();
+      }
+      pause(): void {
+        this.pauseCount += 1;
+        this.paused = true;
+      }
+    };
+  }
+  runInNewContext(CLIENT_SOURCE, sandbox, { filename: CLIENT_PATH });
+  assert.equal(loaded.length, 1, 'client.js 应只向 __ModuleLoader__ 注册一个模块');
+  const exports = loaded[0].factory((name: string) => {
+    if (name === 'react') return runtime.react;
+    throw new Error('意外的 require：' + name);
+  });
+  const element = findComponent(runtime.renderOnce(exports.DesktopModeControl as Component, {}), 'SessionPanel');
+  assert.ok(element, 'DesktopModeControl 的渲染树里应能找到 SessionPanel');
+  const SessionPanel = element.type as Component;
+  return {
+    runtime,
+    exports,
+    calls,
+    setResponder(next: Responder) { respond = next; },
+    mount(props: Json = {}): Json { return runtime.createRoot(SessionPanel, props); },
+    view(root: Json): Json { return runtime.expand(root.tree); },
+  };
+}
+
+// 模拟浏览器 Web Locks：同名锁的 callback 按调用顺序串行执行。
+function createFakeLocks(): { request: (name: string, callback: () => Promise<Json>) => Promise<Json>; calls: number } {
+  const chains = new Map<string, Promise<unknown>>();
+  const locks = {
+    calls: 0,
+    request(name: string, callback: () => Promise<Json>) {
+      locks.calls += 1;
+      const previous = chains.get(name) || Promise.resolve();
+      const run = previous.then(() => callback());
+      chains.set(name, run.then(() => undefined, () => undefined));
+      return run;
+    },
+  };
+  return locks;
+}
+
+type Harness = ReturnType<typeof createClientHarness>;
+
+function startSoundWatcher(harness: Harness): () => void {
+  const cleanups: Array<() => void> = [];
+  harness.exports.apply({
+    effect(fn: () => (() => void) | void) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    },
+    slots: {
+      inject() {},
+      register() { return () => {}; },
+    },
+  });
+  assert.equal(cleanups.length, 1, 'apply 应通过 ctx.effect 启动一个提示音监听');
+  return () => { for (const cleanup of cleanups) cleanup(); };
+}
+
+async function flushImmediate(rounds = 4): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function buttonByText(harness: Harness, root: Json, label: string): Json {
+  const matches = findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === label);
+  assert.equal(matches.length, 1, '应恰好有一个按钮「' + label + '」');
+  return matches[0];
+}
+
+function selectFps(harness: Harness, root: Json, value: number): void {
+  const selects = findAll(harness.view(root), (el) => el.type === 'select');
+  assert.equal(selects.length, 1, '应恰好有一个预览帧率下拉框');
+  selects[0].props.onChange({ target: { value: String(value) } });
+}
+
+function clickButton(harness: Harness, root: Json, label: string): void {
+  const button = buttonByText(harness, root, label);
+  button.props.onClick({ stopPropagation() {}, preventDefault() {} });
+}
+
+function textsByRole(harness: Harness, root: Json, role: string): string[] {
+  return findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === role).map((el) => textOf(el));
+}
+
+function previewCalls(calls: FetchCall[]): FetchCall[] {
+  return calls.filter((call) => call.url === API + '/session/preview');
+}
+
+test('帧率为 0 时点「打开预览」只提示、不发 /session/preview 请求', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  selectFps(harness, root, 0);
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  assert.equal(previewCalls(harness.calls).length, 0);
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['当前帧率为 0（不预览），请先选择 30/60/120 fps']);
+  assert.deepEqual(textsByRole(harness, root, 'alert'), []);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '关闭预览').length, 0);
+});
+
+test('预览帧率与共享下拉的选项都显式带主题背景和文字色，不再白底白字', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  const previewOptions = findAll(harness.view(root), (el) => el.type === 'option');
+  assert.deepEqual(previewOptions.map((option) => option.props.value), ['0', '30', '60', '120']);
+  for (const option of previewOptions) {
+    assert.equal(option.props.style.backgroundColor, 'var(--dsw-alias-bg-layer-2, #2c2c2e)');
+    assert.equal(option.props.style.color, 'var(--dsw-alias-label-primary, #f9fafb)');
+  }
+
+  const SelectField = harness.exports.SelectField as Component;
+  assert.equal(typeof SelectField, 'function', 'client.js 应导出共享 SelectField 供测试');
+  const sharedTree = harness.runtime.expand(harness.runtime.renderOnce(SelectField, {
+    label: '电脑操作模式',
+    value: 'background',
+    options: [
+      { value: 'off', label: '关闭' },
+      { value: 'background', label: '后台' },
+      { value: 'session', label: '子会话' },
+      { value: 'foreground', label: '前台' },
+    ],
+  }));
+  const sharedSelect = findAll(sharedTree, (el) => el.type === 'select');
+  assert.equal(sharedSelect.length, 1, '共享 SelectField 应渲染一个下拉框');
+  const sharedOptions = findAll(sharedSelect[0], (el) => el.type === 'option');
+  assert.deepEqual(sharedOptions.map((option) => option.props.value), ['off', 'background', 'session', 'foreground']);
+  for (const option of sharedOptions) {
+    assert.equal(option.props.style.backgroundColor, 'var(--dsw-alias-bg-layer-2, #2c2c2e)');
+    assert.equal(option.props.style.color, 'var(--dsw-alias-label-primary, #f9fafb)');
+  }
+});
+
+test('帧率为 30 时点「打开预览」正常发请求并同步按钮与提示', async () => {
+  const harness = createClientHarness();
+  const bodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return jsonResponse({ ok: true, value: { visible: body.visible } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+
+  selectFps(harness, root, 30);
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  const opened = previewCalls(harness.calls);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, API + '/session/preview');
+  assert.equal(opened[0].init.method, 'POST');
+  assert.equal(opened[0].init.headers['content-type'], 'application/json');
+  assert.deepEqual(bodies, [{ visible: true, fps: 30 }]);
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已打开子会话预览（30 fps）。']);
+  assert.deepEqual(textsByRole(harness, root, 'alert'), []);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+
+  clickButton(harness, root, '关闭预览');
+  await root.settle();
+  assert.deepEqual(bodies, [{ visible: true, fps: 30 }, { visible: false, fps: 30 }]);
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已关闭子会话预览。']);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('预览收到 not-running 时复位为「打开预览」并保留错误提示', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') return jsonResponse({ ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  assert.equal(previewCalls(harness.calls).length, 1);
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['当前没有正在运行的子会话。']);
+  assert.deepEqual(textsByRole(harness, root, 'status'), []);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '关闭预览').length, 0);
+});
+
+test('预览已打开后点「关闭预览」收到 not-running 也不卡在「关闭预览」', async () => {
+  const harness = createClientHarness();
+  let previewCount = 0;
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') {
+      previewCount += 1;
+      if (previewCount === 1) return jsonResponse({ ok: true, value: { visible: true } });
+      return jsonResponse({ ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  selectFps(harness, root, 30);
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+
+  clickButton(harness, root, '关闭预览');
+  await root.settle();
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['当前没有正在运行的子会话。']);
+  assert.deepEqual(textsByRole(harness, root, 'status'), []);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('not-running 缺少 message 时回退到通用错误文案', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') return jsonResponse({ ok: false, status: 'not-running' });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['切换子会话预览失败']);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('预览请求网络失败时保留错误提示且按钮不变成「关闭预览」', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') return Promise.reject(new Error('offline'));
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['切换子会话预览失败：本机接口没有响应']);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('没有运行中的子会话时点「打开预览」先弹确认框，点「否」只关闭消息框、不发请求', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_IDLE_PAYLOAD);
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+
+  const dialogs = findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog');
+  assert.equal(dialogs.length, 1, '应弹出无运行中子会话的确认框');
+  assert.equal(textOf(dialogs[0].props.children[0]), '当前没有运行中的子会话，是否要打开新预览会话？');
+  assert.equal(previewCalls(harness.calls).length, 0, '未确认前不能发 /session/preview 请求');
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  clickButton(harness, root, '否');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 0);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+});
+
+test('没有运行中的子会话时确认「是」才请求预览，之后关闭预览会通知服务端关闭预览会话', async () => {
+  const harness = createClientHarness();
+  const bodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_IDLE_PAYLOAD);
+    if (url === API + '/session/preview') {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return jsonResponse({ ok: true, value: { visible: body.visible, running: body.visible } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  clickButton(harness, root, '是');
+  await root.settle();
+
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }]);
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已打开子会话预览（60 fps）。']);
+
+  clickButton(harness, root, '关闭预览');
+  await root.settle();
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }, { visible: false, fps: 60 }]);
+  assert.equal(buttonByText(harness, root, '打开预览').type, 'button');
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已关闭子会话预览。']);
+});
+
+test('从后台切到子会话模式时重新查询状态，预览不再误弹确认框', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  const bodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(statusCount === 1 ? STATUS_IDLE_PAYLOAD : STATUS_PAYLOAD);
+    }
+    if (url === API + '/session/preview') {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return jsonResponse({ ok: true, value: { visible: body.visible } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount({ mode: 'background' });
+  await root.settle();
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  root.setProps({ mode: 'session' });
+  await root.settle();
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status', API + '/session/status']);
+
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.deepEqual(bodies, [{ visible: true, fps: 60 }]);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('切到子会话模式后仍没有运行中的子会话时，打开预览仍先弹确认框', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(STATUS_IDLE_PAYLOAD);
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount({ mode: 'background' });
+  await root.settle();
+  root.setProps({ mode: 'session' });
+  await root.settle();
+  assert.equal(statusCount, 2);
+
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  const dialogs = findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog');
+  assert.equal(dialogs.length, 1);
+  assert.equal(previewCalls(harness.calls).length, 0);
+});
+
+test('首次环境检查还在进行时「打开预览」禁用、不弹确认框，检查到运行中后可直接打开预览', async () => {
+  const harness = createClientHarness();
+  let releaseStatus: (payload: Json) => void = () => {};
+  const gate = new Promise<Json>((resolve) => { releaseStatus = resolve; });
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return gate.then((payload) => ({ json: () => Promise.resolve(payload) }));
+    if (url === API + '/session/preview') return jsonResponse({ ok: true, value: { visible: true, running: true } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+
+  const pending = buttonByText(harness, root, '打开预览');
+  assert.equal(pending.props.disabled, true);
+  pending.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 0);
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/session/status']);
+
+  releaseStatus(STATUS_PAYLOAD);
+  await root.settle();
+  assert.equal(buttonByText(harness, root, '打开预览').props.disabled, false);
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(previewCalls(harness.calls).length, 1);
+  assert.deepEqual(JSON.parse(previewCalls(harness.calls)[0].init.body), { visible: true, fps: 60 });
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('确认框弹出后才查清有运行中的子会话：自动收起确认框并直接打开预览', async () => {
+  const harness = createClientHarness();
+  let statusCount = 0;
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') {
+      statusCount += 1;
+      return jsonResponse(statusCount === 1 ? STATUS_IDLE_PAYLOAD : STATUS_PAYLOAD);
+    }
+    if (url === API + '/session/preview') return jsonResponse({ ok: true, value: { visible: true, running: true } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 1);
+  assert.equal(previewCalls(harness.calls).length, 0);
+
+  clickButton(harness, root, '检查环境');
+  await root.settle();
+  assert.equal(statusCount, 2);
+  assert.equal(findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alertdialog').length, 0);
+  assert.equal(previewCalls(harness.calls).length, 1);
+  assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
+});
+
+test('提示音监听：首次拉取只建立基线，不重放已有 cue，之后只播新 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = { id: 7 };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true, volume: 0.5 }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(timers.length, 1);
+  assert.deepEqual(harness.calls.map((call) => call.url), [API + '/foreground-sound']);
+  assert.equal(audios.length, 0, '首次拉取只取基线，不能重放当前宿主进程里的旧 cue');
+
+  // 首次基线记下 cue.id；同一 cue 再被返回（或页面保留旧 lastId）不能重播。
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=7');
+  assert.equal(audios.length, 0);
+
+  cue = { id: 8 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=7');
+  assert.equal(audios.length, 1);
+  assert.ok(audios[0].src.startsWith(API + '/foreground-sound/audio?t='), audios[0].src);
+  assert.equal(audios[0].volume, 0.5);
+  assert.equal(audios[0].playCount, 1);
+
+  // 同一个新 cue 被再次返回时不重复播放。
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[3].url, API + '/foreground-sound?since=8');
+  assert.equal(audios.length, 1);
+
+  stop();
+  assert.equal(timers[0].cleared, true);
+  assert.equal(audios[0].paused, true);
+  const callsBefore = harness.calls.length;
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls.length, callsBefore, '停止后定时器回调不应再拉取');
+});
+
+test('提示音监听：首次没有 cue 时基线为 0，之后出现的新 cue 正常播放', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = null;
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(audios.length, 0);
+
+  cue = { id: 1 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=0');
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].volume, 0.8);
+  assert.equal(audios[0].playCount, 1);
+  stop();
+});
+
+test('提示音监听：多标签页共享 localStorage 时同一个 cue 只播放一次，同 id 的新 cue 不被旧 ack 吞掉', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const timersC: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  let cue: Json = { id: 1, at: '2026-12-20T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  const tabA = createClientHarness({ audios, timers: timersA, storage });
+  const tabB = createClientHarness({ audios, timers: timersB, storage });
+  const tabC = createClientHarness({ audios, timers: timersC, storage });
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  tabC.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  const stopC = startSoundWatcher(tabC);
+  await flushImmediate();
+  assert.equal(audios.length, 0, '基线不播旧 cue');
+
+  cue = { id: 2, at: '2026-12-20T00:00:02.000Z' };
+  timersA[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 1, '第一个看到 cue 的标签页播放');
+
+  timersB[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 1, '另一个标签页看到同一个 cue 不应重复播放');
+  assert.equal(audios[0].playCount, 1);
+
+  // 服务端序号文件丢失、id 从 1 重新开始时，新 cue 的 at 不同，不能被上一个同 id cue 的 ack 吞掉。
+  cue = { id: 2, at: '2026-12-20T00:00:03.000Z' };
+  timersC[0].fn();
+  await flushImmediate();
+  assert.equal(audios.length, 2, '同 id 但 at 不同的新 cue 应正常播放');
+  stopA();
+  stopB();
+  stopC();
+});
+
+test('提示音监听：play 失败不消耗 ack，下一次轮询重试并最终播放，成功后写入 done', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const harness = createClientHarness({ audios, timers, storage, playFailures: 1 });
+  let cue: Json = null;
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate(8);
+  cue = { id: 5, at: '2026-12-21T00:00:05.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].playCount, 1);
+  const afterFailure = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.notEqual(afterFailure.state, 'done', '播放失败不能写 done ack');
+  assert.notEqual(afterFailure.cue, '5|2026-12-21T00:00:05.000Z');
+
+  // 服务端因为 since 没推进，仍会返回同一个 cue；下一次轮询重试。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=0', '失败后不推进 since');
+  assert.equal(audios.length, 2);
+  assert.equal(audios[1].playCount, 1);
+  const afterSuccess = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(afterSuccess.state, 'done');
+  assert.equal(afterSuccess.cue, '5|2026-12-21T00:00:05.000Z');
+
+  // 成功后同一个 cue 再次返回不重播，since 推进到 5。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[3].url, API + '/foreground-sound?since=5');
+  assert.equal(audios.length, 2);
+  stop();
+});
+
+test('提示音监听：已打开页面 lastId 较大时仍接受服务端回退序号的新 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let cue: Json = { id: 10, at: '2026-12-21T00:00:01.000Z' };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate(8);
+  assert.equal(audios.length, 0, '首次只建立 lastId=10 的基线');
+
+  // 服务端序号文件丢失后重新发号：新 cue 的 id=2 小于页面保留的 lastId=10。
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=10');
+  assert.equal(audios.length, 1, 'id 小于 lastId 的回退 cue 也必须播放');
+  assert.equal(audios[0].playCount, 1);
+
+  // 同一个回退 cue 再次返回不重播；基线对齐到 2。
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=2');
+  assert.equal(audios.length, 1);
+
+  cue = { id: 3, at: '2026-12-21T00:00:03.000Z' };
+  timers[0].fn();
+  await flushImmediate(8);
+  assert.equal(audios.length, 2);
+  stop();
+});
+
+test('提示音监听：多标签页用 navigator.locks 串行化 ack，同时看到同一个 cue 只播放一次', async () => {
+  const audiosA: FakeAudioRecord[] = [];
+  const audiosB: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const locks = createFakeLocks();
+  const navigator = { locks };
+  const tabA = createClientHarness({ audios: audiosA, timers: timersA, storage, navigator });
+  const tabB = createClientHarness({ audios: audiosB, timers: timersB, storage, navigator });
+  let cue: Json = { id: 1, at: '2026-12-21T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  await flushImmediate(8);
+
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timersA[0].fn();
+  timersB[0].fn();
+  await flushImmediate(12);
+  assert.equal(audiosA.length + audiosB.length, 1, 'Web Locks 下两个标签同时只播一次');
+  assert.ok(locks.calls >= 2, '应通过 navigator.locks 串行化 get+set');
+  const ack = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(ack.state, 'done');
+  assert.equal(ack.cue, '2|2026-12-21T00:00:02.000Z');
+  stopA();
+  stopB();
+});
+
+test('提示音监听：一个标签页 play 失败释放占位，另一个标签页下一次轮询能补播', async () => {
+  const audiosA: FakeAudioRecord[] = [];
+  const audiosB: FakeAudioRecord[] = [];
+  const timersA: FakeTimer[] = [];
+  const timersB: FakeTimer[] = [];
+  const stored = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem(key) { return stored.has(key) ? stored.get(key)! : null; },
+    setItem(key, value) { stored.set(key, value); },
+  };
+  const locks = createFakeLocks();
+  const navigator = { locks };
+  const tabA = createClientHarness({ audios: audiosA, timers: timersA, storage, navigator, playFailures: 1 });
+  const tabB = createClientHarness({ audios: audiosB, timers: timersB, storage, navigator });
+  let cue: Json = { id: 1, at: '2026-12-21T00:00:01.000Z' };
+  const responder = (url: string) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled: true }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  tabA.setResponder(responder);
+  tabB.setResponder(responder);
+  const stopA = startSoundWatcher(tabA);
+  const stopB = startSoundWatcher(tabB);
+  await flushImmediate(8);
+
+  cue = { id: 2, at: '2026-12-21T00:00:02.000Z' };
+  timersA[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosA.length, 1);
+  assert.equal(audiosA[0].playCount, 1);
+
+  timersB[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosB.length, 1, 'A 播放失败后 B 应能补播同一个 cue');
+  assert.equal(audiosB[0].playCount, 1);
+  const ack = JSON.parse(stored.get('evolution-computer-use:foreground-sound-ack') || '{}');
+  assert.equal(ack.state, 'done');
+
+  // A 下一次轮询看到 done，只对齐基线，不再播放。
+  timersA[0].fn();
+  await flushImmediate(10);
+  assert.equal(audiosA.length, 1);
+  timersA[0].fn();
+  await flushImmediate(8);
+  assert.equal(tabA.calls[tabA.calls.length - 1].url, API + '/foreground-sound?since=2');
+  assert.equal(audiosA.length, 1);
+  stopA();
+  stopB();
+});
+
+test('提示音监听：静音时只推进基线不播放，重新开启后只播更新的 cue', async () => {
+  const audios: FakeAudioRecord[] = [];
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ audios, timers });
+  let enabled = true;
+  let volume = 0.25;
+  let cue: Json = { id: 3 };
+  harness.setResponder((url) => {
+    if (url.startsWith(API + '/foreground-sound')) {
+      return jsonResponse({ ok: true, value: { settings: { enabled, volume }, cue } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const stop = startSoundWatcher(harness);
+  await flushImmediate();
+  assert.equal(audios.length, 0);
+
+  enabled = false;
+  cue = { id: 4 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[1].url, API + '/foreground-sound?since=3');
+  assert.equal(audios.length, 0, 'enabled=false 时不能播放');
+
+  enabled = true;
+  cue = { id: 5 };
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls[2].url, API + '/foreground-sound?since=4');
+  assert.equal(audios.length, 1);
+  assert.equal(audios[0].volume, 0.25);
+  stop();
+});
+
+test('电脑操作模式：/read 的 runtimeMode 与保存值不同时提示「已保存，下次启动生效」', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'foreground' } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  const statuses = textsByRole(harness, root, 'status');
+  assert.ok(statuses.includes('已保存，下次启动生效'), 'status=' + JSON.stringify(statuses));
+  const hints = findAll(harness.view(root), (el) => el.type === 'div' && textOf(el).startsWith('关闭＝'));
+  assert.equal(hints.length, 1);
+  const hintText = textOf(hints[0]);
+  assert.ok(hintText.includes('没有可用的运行中服务器或切换超时时会先保存，下次启动生效'), hintText);
+  assert.ok(!hintText.includes('无需重启'), hintText);
+});
+
+test('电脑操作模式：/set 返回 transport=saved-only 时提示已保存与超时原因，同模式可再次点击重试', async () => {
+  const harness = createClientHarness();
+  const setBodies: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'background' } });
+    if (url === API + '/set') {
+      setBodies.push(JSON.parse(init.body));
+      return jsonResponse({ ok: true, value: { desktopMode: 'session', transport: 'saved-only', message: '切换桌面模式超时，请求已中止，真实结果未知；请稍后在设置页查看实际模式。' } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  assert.ok(!textsByRole(harness, root, 'status').some((text) => text.includes('已保存')), 'runtimeMode 一致时不应提示待生效');
+
+  clickButton(harness, root, '子会话');
+  await root.settle();
+  assert.deepEqual(setBodies, [{ desktopMode: 'session' }]);
+  const statuses = textsByRole(harness, root, 'status');
+  assert.ok(statuses.includes('已保存，下次启动生效：切换桌面模式超时，请求已中止，真实结果未知；请稍后在设置页查看实际模式。'), 'status=' + JSON.stringify(statuses));
+  assert.equal(buttonByText(harness, root, '子会话').props['aria-checked'], 'true');
+
+  // 保存的选择还没生效：再点同一个模式应重新尝试切换，而不是被当成无变化忽略。
+  clickButton(harness, root, '子会话');
+  await root.settle();
+  assert.equal(setBodies.length, 2);
+  assert.deepEqual(setBodies[1], { desktopMode: 'session' });
+});
+
+test('电脑操作模式：transport=control 切换成功后清除待生效提示并选中新模式', async () => {
+  const harness = createClientHarness();
+  const setCalls: FetchCall[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'background', runtimeMode: 'background' } });
+    if (url === API + '/set') {
+      setCalls.push({ url, init });
+      return jsonResponse({ ok: true, value: { desktopMode: 'foreground', transport: 'control' } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  clickButton(harness, root, '前台');
+  await root.settle();
+  assert.equal(setCalls.length, 1);
+  assert.deepEqual(JSON.parse(setCalls[0].init.body), { desktopMode: 'foreground' });
+  assert.equal(buttonByText(harness, root, '前台').props['aria-checked'], 'true');
+  assert.ok(!textsByRole(harness, root, 'status').some((text) => text.includes('已保存')), '立即生效后不应再显示待生效提示');
+});
+
+test('设置页选中态文字取页面底色，浅色主题下不会黑底黑字', () => {
+  const match = /const onBrandText = '([^']+)';/.exec(CLIENT_SOURCE);
+  assert.ok(match, 'client.js 应有 onBrandText 常量');
+  assert.equal(match[1], 'var(--dsw-alias-bg-base, #ffffff)');
+  assert.ok(!CLIENT_SOURCE.includes('var(--dsw-alias-brand-foreground'), '选中态文字不能再用浅色主题下同为深色的 brand-foreground');
+  const uses = CLIENT_SOURCE.split('\n').filter((line) => line.includes('onBrandText') && !line.includes('const onBrandText'));
+  assert.equal(uses.length, 6, '应有 6 处选中态/主按钮使用 onBrandText');
+  for (const line of uses) assert.ok(/color\s*:/.test(line), 'onBrandText 只能用于文字颜色：' + line.trim());
+});
+
+test('电脑操作模式：runtimeMode 与保存值不一致时显示回落提示条并可一键同步', async () => {
+  const harness = createClientHarness();
+  const setCalls: FetchCall[] = [];
+  harness.setResponder((url, init) => {
+    if (url === API + '/read') return jsonResponse({ ok: true, value: { desktopMode: 'session', runtimeMode: 'background' } });
+    if (url === API + '/set') {
+      setCalls.push({ url, init });
+      return jsonResponse({ ok: true, value: { desktopMode: 'background', transport: 'control' } });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.DesktopModeControl, { view: 'full' });
+  await root.settle();
+  const allText = textOf(harness.view(root));
+  assert.ok(allText.includes('当前运行时：后台（已保存：子会话）'), '应显示运行时与已保存模式差异');
+  clickButton(harness, root, '改为 后台');
+  await root.settle();
+  assert.equal(setCalls.length, 1);
+  assert.deepEqual(JSON.parse(setCalls[0].init.body), { desktopMode: 'background' });
+});
+
+test('状态检测面板：展示最近自测摘要并可触发快速自检', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') {
+      return jsonResponse({
+        ok: true,
+        value: {
+          ok: true,
+          checkedAt: '2026-12-26T12:00:00.000Z',
+          checks: [{ id: 'node', label: 'Node.js 运行时', status: 'ok', detail: 'v24.21.0' }],
+          browser: { ready: true, version: '159.0.8154.112' },
+          lastSelftest: { source: 'init-report.json', ok: true, finishedAt: '2026-12-26T11:50:00.000Z', passed: 6, failed: 0, skipped: 1, warnings: 0, failedNames: [] },
+          canInstallBrowser: true,
+        },
+      });
+    }
+    if (url === API + '/quick-selftest') {
+      return jsonResponse({
+        ok: true,
+        message: '快速自检通过（3 通过 / 0 跳过）。',
+        summary: { source: 'quick-selftest', ok: true, finishedAt: '2026-12-26T12:01:00.000Z', passed: 3, failed: 0, skipped: 0, warnings: 0, failedNames: [] },
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('6 通过 / 0 失败 / 1 跳过'));
+  clickButton(harness, root, '运行快速自检');
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('快速自检通过（3 通过 / 0 跳过）。'));
+  assert.ok(textOf(harness.view(root)).includes('3 通过 / 0 失败 / 0 跳过'));
+});

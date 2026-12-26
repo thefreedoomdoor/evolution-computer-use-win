@@ -16,6 +16,8 @@ export const DEFAULT_APPEARANCE = {
     hint: '连按两下 Esc 停下',
     stop: '停下',
     stopped: '已停下',
+    sessionText: 'DSH 正在子会话中操作 {app}',
+    sessionTaskText: 'DSH 正在子会话中完成 {task}',
     width: 0,
     height: 38,
     opacity: 100,
@@ -60,7 +62,7 @@ export const DEFAULT_APPEARANCE = {
       title: { family: 'Microsoft YaHei UI', size: 13, bold: true },
       body: { family: 'Microsoft YaHei UI', size: 12.5, bold: false },
     },
-    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, padding: 12, gap: 6 },
+    layout: { rows: 12, showTime: true, showReason: true, showThumb: false, liveThumb: false, padding: 12, gap: 6 },
   },
   thought: {
     width: 360,
@@ -128,6 +130,8 @@ function banner(value) {
     hint: text(raw.hint, base.hint, 120),
     stop: text(raw.stop, base.stop, 40),
     stopped: text(raw.stopped, base.stopped, 40),
+    sessionText: text(raw.sessionText, base.sessionText, 120),
+    sessionTaskText: text(raw.sessionTaskText, base.sessionTaskText, 120),
     width: int(raw.width, base.width, 0, 1600),
     height: int(raw.height, base.height, 28, 120),
     opacity: int(raw.opacity, base.opacity, 20, 100),
@@ -192,6 +196,7 @@ function audit(value) {
       showTime: flag(layout.showTime, base.layout.showTime),
       showReason: flag(layout.showReason, base.layout.showReason),
       showThumb: flag(layout.showThumb, base.layout.showThumb),
+      liveThumb: flag(layout.liveThumb, base.layout.liveThumb),
       padding: int(layout.padding, base.layout.padding, 0, 60),
       gap: int(layout.gap, base.layout.gap, 0, 40),
     },
@@ -330,7 +335,7 @@ export function appearanceFromLegacyOverlay(appearance, overlay) {
 // ---------------------------------------------------------------------------
 
 export const POLICY_KINDS = ['exe', 'app', 'title'];
-export const POLICY_MODES = ['foreground', 'background'];
+export const POLICY_MODES = ['foreground', 'background', 'session'];
 export const POLICY_PERCEPTIONS = ['uia', 'screen', 'browser'];
 
 /** 与服务器 src/policies.ts 的 parsePolicies 一致：先匹配先赢、按 kind:value 去重。 */
@@ -347,7 +352,7 @@ export function parsePolicies(value) {
     const kind = match.slice(0, slash).toLowerCase();
     const target = match.slice(slash + 1).trim();
     if (slash <= 0 || !target || !POLICY_KINDS.includes(kind)) continue;
-    if (item.mode !== 'foreground' && item.mode !== 'background') continue;
+    if (item.mode !== 'foreground' && item.mode !== 'background' && item.mode !== 'session') continue;
     const key = kind + ':' + target.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -388,7 +393,7 @@ export function validatePoliciesPayload(body) {
     const target = match.slice(slash + 1).trim();
     if (slash <= 0 || !target) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 需要 exe:/app:/title: 前缀' };
     if (!POLICY_KINDS.includes(kind)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 前缀只能是 exe:/app:/title:' };
-    if (!POLICY_MODES.includes(item.mode)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 mode 只能是 foreground 或 background' };
+    if (!POLICY_MODES.includes(item.mode)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 mode 只能是 foreground、background 或 session' };
     if (item.perception !== undefined && item.perception !== null && !POLICY_PERCEPTIONS.includes(item.perception)) {
       return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 perception 只能是 uia/screen/browser（或留空）' };
     }

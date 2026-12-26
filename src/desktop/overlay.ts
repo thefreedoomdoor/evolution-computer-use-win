@@ -18,7 +18,7 @@
  *
  * 环境变量：EVOCU_ACTIVITY_FILE（默认 ~/.evolution-computer-use/activity.json）
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -30,6 +30,13 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, '..', '..', 'scripts', 'windows-takeover.ps1');
 const DEFAULT_ACTIVITY = join(homedir(), '.evolution-computer-use', 'activity.json');
 const POLL_MS = 1000;
+/**
+ * 写侧（plugin/lib/activity.mjs）一秒刷一次 activity.json，回合结束后还留 LINGER_MS=20s 的收尾。
+ * 读侧按同样的阈值兜底：回合结束后最多再显示 20s 收尾状态；超过 30s 没有任何刷新就当成
+ * 写侧已经不在了，自动收起浮窗，免得进程挂掉后浮窗永远留在屏幕上。
+ */
+export const ACTIVITY_LINGER_MS = 20_000;
+export const ACTIVITY_IDLE_MS = 30_000;
 /** 锁文件超过这么久没被持有者刷新，就算它已经不在了。 */
 const LOCK_STALE_MS = 5000;
 /** 助手反复起不来时最多重试几次，免得无限刷进程。 */
@@ -47,6 +54,10 @@ type Activity = {
   height?: number;
   opacity?: number;
   locked?: boolean;
+  /** 写侧最近一次 publish 的时间；旧版写侧没有，用文件 mtime 兜底。 */
+  updatedAt?: number;
+  /** 回合结束后写侧允许继续显示收尾状态的截止时间（约 now + 20s）。 */
+  lingerUntil?: number;
   progress?: {
     status?: string;
     step?: number;
@@ -92,6 +103,23 @@ const readJson = (file: string): Activity | undefined => {
     return undefined;
   }
 };
+
+/**
+ * 浮窗此刻该不该显示。纯函数，方便单测用假时钟验证 20s/30s 阈值：
+ * - 超过 ACTIVITY_IDLE_MS 没有刷新（updatedAt 优先，没有就退回文件 mtime）→ 自动禁用；
+ * - active 不为 false → 显示；
+ * - 回合结束（active=false）→ 只在 lingerUntil 之前继续显示收尾状态，且最多到
+ *   最后一次刷新后 ACTIVITY_LINGER_MS，防止异常的超大 lingerUntil 让浮窗一直挂着。
+ */
+export function activityVisible(activity: Activity | undefined, now: number, modifiedAt = 0): boolean {
+  if (!activity) return false;
+  const stamp = typeof activity.updatedAt === 'number' && Number.isFinite(activity.updatedAt) ? activity.updatedAt : modifiedAt;
+  if (stamp > 0 && now - stamp >= ACTIVITY_IDLE_MS) return false;
+  if (activity.active !== false) return true;
+  const until = typeof activity.lingerUntil === 'number' && Number.isFinite(activity.lingerUntil) ? activity.lingerUntil : 0;
+  if (until <= now) return false;
+  return stamp <= 0 || now < stamp + ACTIVITY_LINGER_MS;
+}
 
 /** 进程还在不在。signal 0 只用来探测存在，Windows 上 EPERM 也算在。 */
 const pidAlive = (pid: number): boolean => {
@@ -173,6 +201,8 @@ export type ThoughtOverlayOptions = {
   log?(text: string): void;
   /** 硬开关：返回 false 时隐藏浮窗（activity.json 里的软开关另行判断）。 */
   enabled?(): boolean;
+  /** 仅测试用：替换助手进程的启动方式，默认 spawn windows-takeover.ps1。 */
+  spawn?: (command: string, args: readonly string[], options: SpawnOptionsWithoutStdio) => ChildProcess;
 };
 
 /**
@@ -184,6 +214,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
   const lockFile = options.lockFile ?? join(dirname(activityFile), 'overlay.lock');
   const log = options.log ?? (() => { });
   const enabled = options.enabled ?? (() => true);
+  const spawnProcess = options.spawn ?? ((command: string, args: readonly string[], spawnOptions: SpawnOptionsWithoutStdio) => spawn(command, args, spawnOptions));
 
   let child: ChildProcess | undefined;
   let stderr = '';
@@ -197,12 +228,12 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
   const spawnHelper = () => {
     const eventName = 'Local\\EVO-CU-OVERLAY-' + Math.random().toString(16).slice(2);
-    const proc = spawn('powershell.exe', [
+    const proc = spawnProcess('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
       '-File', HELPER, '-CancelEvent', eventName,
     ], { cwd: dirname(HELPER), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     stderr = '';
-    proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    proc.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
     proc.on('error', (error) => log('[thought-overlay] 助手启动失败：' + error.message));
     proc.on('exit', () => {
       if (stopping || retired.has(proc)) return;
@@ -224,7 +255,14 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
     let nextId = 0;
     const pending = new Map<number, () => void>();
-    proc.stdout.on('data', (chunk) => {
+    // stdin 写入失败（助手已退出时常见 EPIPE）必须在这里接住：没有 error 监听会变成
+    // 未处理的流错误直接打崩宿主；同时把还在等回复的命令立刻结算，别让调用方白等 4 秒。
+    proc.stdin?.on('error', (error) => {
+      log('[thought-overlay] 助手 stdin 写入失败：' + error.message);
+      for (const settle of pending.values()) settle();
+      pending.clear();
+    });
+    proc.stdout?.on('data', (chunk) => {
       for (const line of chunk.toString().split(/\r?\n/)) {
         if (!line.trim()) continue;
         let reply: { id?: number };
@@ -242,7 +280,18 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
       const id = ++nextId;
       const timer = setTimeout(() => { pending.delete(id); resolve(); }, 4000);
       pending.set(id, () => { clearTimeout(timer); resolve(); });
-      stdin.write(JSON.stringify({ ...params, id, command: name }) + '\n');
+      try {
+        stdin.write(JSON.stringify({ ...params, id, command: name }) + '\n', (error) => {
+          if (!error) return;
+          const settle = pending.get(id);
+          if (!settle) return;
+          pending.delete(id);
+          settle();
+        });
+      } catch {
+        const settle = pending.get(id);
+        if (settle) { pending.delete(id); settle(); }
+      }
     });
     return { proc, command };
   };
@@ -270,7 +319,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
   };
 
   const tick = () => {
-    if (givingUp) return;
+    if (stopping || givingUp) return;
     if (!owner) {
       if (tryClaimOverlayLock(lockFile) !== 'claimed') {
         if (!saidWaiting) { saidWaiting = true; log('[thought-overlay] 浮窗已由另一个 evolution-computer-use-win 进程显示，本进程待命'); }
@@ -290,8 +339,12 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
     if (!enabled()) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
     const activity = readJson(activityFile);
+    let modifiedAt = 0;
+    try { modifiedAt = statSync(activityFile).mtimeMs; } catch { /* 文件不在了就按没有时间戳处理 */ }
     // DSH 插件设置里的总开关：overlayEnabled 为 false 时浮窗隐藏（助手留着，随时可再开）。
-    if (!activity || activity.overlayEnabled === false) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
+    // 没有活动文件、超过 30s 没刷新（写侧进程没了）或收尾窗口已过：收起浮窗，等下一次有活动再显示。
+    const visible = activityVisible(activity, Date.now(), modifiedAt);
+    if (!activity || activity.overlayEnabled === false || !visible) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
     // 外观来自 appearance.json（appearance 优先）；文件里还没写 thought 段时用
     // activity.json 的旧字段回退。审计窗没有旧版字段，始终跟随 appearance.audit。
     const appearance = readAppearance();
@@ -299,7 +352,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
     const audit = appearance.audit;
     const legacy = appearanceHasThought() ? undefined : activity;
     const payload = {
-      enabled: activity.active !== false,
+      enabled: visible,
       turnKey: (activity.sessionId ?? '') + ':' + (activity.turn ?? ''),
       settings: {
         progressOverlayEnabled: true,
@@ -367,11 +420,13 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
   const timer = setInterval(tick, POLL_MS);
   timer.unref();
-  setTimeout(tick, 500).unref();
+  const initialTimer = setTimeout(tick, 500);
+  initialTimer.unref();
 
   const stop = () => {
     stopping = true;
     clearInterval(timer);
+    clearTimeout(initialTimer);
     const running = helper;
     helper = undefined;
     child = undefined;

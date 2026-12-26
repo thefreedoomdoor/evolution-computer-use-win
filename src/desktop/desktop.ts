@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { bannerText, readAppearance } from '../appearance.ts';
 import type { AppEntry } from '../apps/index.ts';
 import type { AuditSink } from '../audit.ts';
@@ -11,11 +12,14 @@ import { createRecording } from './recording.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { inspectWindow } from './inspect.ts';
 import { policyPerception } from '../policies.ts';
+import { errorText } from '../shared/faults.ts';
 import { watching } from './watching.ts';
 
 export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 
 export type Desktop = ReturnType<typeof createDesktop>;
+/** Shipped with the plugin: opens a document in a managed WinForms window when Windows has no default program. */
+export const DOCUMENT_VIEWER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'document-viewer.ps1');
 
 /**
  * A window that went away between steps (closed, minimized, into the tray): still named by the tools, but there is
@@ -61,7 +65,7 @@ const KEY_ALIASES: Record<string, string> = { enter: 'return', esc: 'escape', pg
 export const DESKTOP_KEYS = 'return、tab、escape、space、backspace、delete、home、end、pageup、pagedown、方向键 up/down/left/right、f1–f12、单个字母或数字，可加 ctrl+、shift+、alt+';
 
 /** `owner` is the window it belongs to (0 for a main window): dialogs and panels such as WeChat's Moments composer. */
-export interface Listed { hwnd: number; owner: number; pid: number; exe: string; title: string; minimized: boolean; width: number; height: number }
+export interface Listed { hwnd: number; owner: number; pid: number; exe: string; title: string; minimized: boolean; width: number; height: number; elevated?: boolean }
 interface Window { hwnd: number; pid: number; app: string; exe?: string; title?: string }
 /** The last picture of the current window: how many window pixels one picture pixel is, and its size. */
 interface View { scale: number; width: number; height: number }
@@ -79,6 +83,20 @@ export function desktopKey(text: string): { vk: number; modifiers: number[] } {
   const vk = VK[last] ?? (/^f([1-9]|1[0-2])$/.test(last) ? 0x6f + Number(last.slice(1)) : /^[a-z0-9]$/.test(last) ? last.toUpperCase().charCodeAt(0) : undefined);
   if (vk === undefined || !parts.every(part => part in MODIFIER_VK)) throw new Error(`不认识按键 ${text}，可用：${DESKTOP_KEYS}`);
   return { vk, modifiers: parts.map(part => MODIFIER_VK[part]!) };
+}
+
+/** Actionable zero-focus guidance for common modifier shortcuts refused in background mode. */
+export function backgroundModifierHint(rawKey: string): string | undefined {
+  const normalized = rawKey.toLowerCase().split('+').map(part => KEY_ALIASES[part.trim()] ?? part.trim()).join('+');
+  switch (normalized) {
+    case 'ctrl+a': return '替代建议：改用 desktop uia op=setValue 直接重写文本，或先读控件文本。';
+    case 'ctrl+c': return '替代建议：改用 desktop uia op=getText 或 desktop clipboard op=get 读取内容。';
+    case 'ctrl+v': return '替代建议：改用 desktop paste、desktop type 或 desktop uia op=setValue 填入内容。';
+    case 'ctrl+x': return '替代建议：先用 desktop uia op=getText 读取，再用 desktop uia op=setValue 置空。';
+    case 'ctrl+s': return '替代建议：先用 desktop uia op=list 查找「保存」按钮/菜单并 invoke，或申请 L3 前台单次授权 / 切到子会话。';
+    case 'ctrl+z': return '替代建议：先用 desktop uia op=list 查找「撤销」按钮/菜单并 invoke，或申请 L3 前台单次授权 / 切到子会话。';
+    default: return undefined;
+  }
 }
 
 /** The longest the agent can hold a button or a key: the helper does nothing else meanwhile, and cannot be stopped mid-press. */
@@ -134,6 +152,8 @@ export function createDesktop(deps: {
   driver: Pick<DesktopDriver, 'call'>; running?(executable: string): Promise<boolean>; settleMs?: number; appearMs?: number; secondMs?: number;
   /** The agent's name on the banner the user sees while the agent acts; without it there is no banner. */
   companion?(): string;
+  /** 当前桌面模式（inspect_window 的 session 路由建议用）。 */
+  desktopMode?(): string;
   /** A banner that could not be drawn: said in the host's health, never a failed action of the agent's. */
   signFault?(text: string | undefined): void;
   /** 审计：agent 在用户电脑上的每一步都记一条，给用户看的那个窗口读。 */
@@ -165,11 +185,17 @@ export function createDesktop(deps: {
    * only a mapping for reading; `click`/`type` always take FULL-image pixels, so the frame never shifts their target.
    */
   let zoomCursor: { Fx: number; Fy: number; Fw: number; Fh: number; width: number; height: number; level: number } | undefined;
+  /** 报过 ELEVATED 的窗口（管理员权限）；inspect_window 据此给 session 路由建议。 */
+  const elevatedWindows = new Set<number>();
 
   const call = (op: string, args: Record<string, unknown> = {}) => deps.driver.call(op, args).catch((error: unknown) => {
     const why = error instanceof Error ? error.message : String(error);
     // Windows keeps an ordinary program away from an administrator's windows; background mode has no way round that.
-    if (/ELEVATED/.test(why)) throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请用户切到前台模式。`);
+    if (/ELEVATED/.test(why)) {
+      const hwnd = typeof args.hwnd === 'number' ? args.hwnd : window?.hwnd;
+      if (hwnd !== undefined) elevatedWindows.add(hwnd);
+      throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请先问用户同不同意切到 session 模式：desktop_mode(mode="session", confirm=true) 或把该应用策略设为 “session”（不占主桌面键鼠）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式。`);
+    }
     if (/CLIPBOARD_BUSY/.test(why)) throw new Error('剪贴板被别的程序占着，这次没写进去；等一下再试。');
     throw new Error(`没做成：${why}`);
   });
@@ -251,12 +277,12 @@ export function createDesktop(deps: {
     const what = [appeared.length ? `出现了${appeared.join('、')}` : '', gone.length ? `关掉了${gone.join('、')}` : ''].filter(Boolean).join('，');
     return `\n窗口变了：${what}（在上一次${acted.what}之后 ${((Date.now() - acted.at) / 1000).toFixed(1)} 秒内）。窗口是过一会儿才变的；存成操作时，用到它的那一步前面要加 wait，回放时步与步之间不停。`;
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string }> {
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string; covered: boolean; foreground: boolean }> {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
       const shot = await call('shot', { hwnd, file, edge: region ? ZOOM_EDGE : IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen) };
+      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen), covered: shot.covered === true, foreground: shot.foreground === true };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
@@ -269,12 +295,20 @@ export function createDesktop(deps: {
     const hash = createHash('sha1').update(taken.data).digest('hex');
     const unchanged = expectChange && lastHash !== undefined && hash === lastHash;
     lastHash = hash; expectChange = false;
+    // A covered window may stop repainting (browsers do), so its picture can be older than this moment. Say so: an
+    // agent that trusts a stale frame clicks at the wrong place and reports the screen as unchanged when it is not.
+    const doubt = taken.covered && !taken.foreground
+      ? `（注意：这个窗口现在被别的窗口挡着、也不是最前面的，有些程序被挡住会停止刷新，这张图可能不是最新的；要确认最新，先 desktop open 它或者让用户切到前台再看。）`
+      : '';
+    const tiny = taken.width < 240 && taken.height < 160
+      ? `（这个窗口只有 ${taken.width}×${taken.height}，很小：程序常留着同名的辅助窗口，这里可能不是主窗口；要主窗口就 desktop open 它真正的窗口名。）`
+      : '';
     // 省时间/省 token：画面和上一步一模一样时，不再重复发同一张图——文字已说明没变，要看再 desktop shot。
     if (unchanged) {
-      return { text: `${said}（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）${taken.also}` };
+      return { text: `${said}（画面和上一步操作前一模一样，没再附图：可能没生效、点偏了，或界面还没刷新；要看就用 desktop shot。）${doubt}${taken.also}` };
     }
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
-    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${tiny}${doubt}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   /**
    * After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. With `quiet` the
@@ -369,19 +403,34 @@ export function createDesktop(deps: {
   async function launchPath(path: string): Promise<DesktopResult> {
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
     ensureBaselineFrom(before);
+    const front = (await list()).foreground;
     const exe = path.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
     await call('launch', { path });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`启动了 ${path}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+    await giveBack(front);
     return adopt(entry, exe || path, `已启动 ${path}（窗口：${entry.title}）；看截图确认。`);
   }
   async function openDocument(file: string): Promise<DesktopResult> {
     if (!existsSync(file)) throw new Error(`要打开的文档不存在：${file}`);
-    const before = new Set((await list()).windows.map(entry => entry.hwnd));
+    const snapshot = await list();
+    const before = new Set(snapshot.windows.map(entry => entry.hwnd));
+    const front = snapshot.foreground;
     ensureBaselineFrom(before);
+    let executable = '';
+    try { executable = String((await call('assoc', { file })).executable ?? ''); } catch { executable = ''; }
+    if (!executable) {
+      await call('viewer', { file, script: DOCUMENT_VIEWER_SCRIPT, title: `Evolution CU Viewer - ${file}` });
+      const entry = await waitFresh(before);
+      if (!entry) throw new Error(`用内置查看器打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+      await giveBack(front);
+      const adopted = await adopt(entry, '文档', `系统没有为 ${file} 关联默认程序（warning），已用插件内置查看器打开（窗口：${entry.title}）；看截图确认。`);
+      return { ...adopted, warning: `系统没有为 ${file} 关联默认程序；已用插件内置查看器完成打开/关闭。` };
+    }
     await call('openfile', { file });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`用默认程序打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
+    await giveBack(front);
     return adopt(entry, '文档', `已用默认程序打开 ${file}（窗口：${entry.title}）；看截图确认。`);
   }
   async function closeWindow(): Promise<DesktopResult> {
@@ -402,7 +451,7 @@ export function createDesktop(deps: {
     if (path?.trim()) return launchPath(path.trim());
     if (file?.trim()) return openDocument(file.trim());
     // 用户自己的 Edge/Chrome 无法从后台窗口输入（Chromium 丢弃投递的按键），ShellExecute 又会把它带到前台。
-    // 所以网址交给 agent 自己的浏览器（CDP 驱动）：窗口留在后面，用户不动鼠标、不丢焦点，截图仍是该后台窗口的 PrintWindow。
+    // 所以网址交给插件内置的 Chromium 无头浏览器（CDP 驱动）：默认没有桌面窗口，用户不动鼠标、不丢焦点。
     if (url?.trim()) {
       const target = url.trim();
       if (!/^https?:\/\//i.test(target)) throw new Error('url 要是 http:// 或 https:// 开头的网址');
@@ -425,7 +474,7 @@ export function createDesktop(deps: {
           const steady = now.foreground === before.foreground ? '，前台窗口没有变' : '';
           return shot(`已在后台浏览器打开 ${target}（标题：${title ?? '未知'}）${steady}；看截图确认。`);
         }
-        return { text: `已在后台浏览器打开 ${target}，但没找到它的窗口来截图。` };
+        return { text: `已在内置 Chromium 无头浏览器打开 ${target}；该运行时默认不创建桌面窗口，用 page_read/page_shot 查看页面。` };
       }
       if (app?.trim()) await open(app.trim());
       if (!baseline) ensureBaselineFrom(new Set((await list()).windows.map(entry => entry.hwnd)));
@@ -445,7 +494,9 @@ export function createDesktop(deps: {
     if (!mine.length) ({ windows: mine, told } = await fromTray(name, foreground, before));
     if (!mine.length) ({ windows: mine, told } = await launch(name, foreground, before));
     // The agent's name may be one window's own title (a panel such as 朋友圈); otherwise the program's main window.
-    const titled = mine.find(entry => entry.title.toLowerCase() === name.toLowerCase() && !entry.minimized);
+    // Among exact title matches the largest wins: programs leave small helper windows carrying the same title, and the
+    // first one in enumeration order is often a 160x28 panel rather than the window a person means.
+    const titled = largest(mine.filter(entry => entry.title.toLowerCase() === name.toLowerCase() && !entry.minimized));
     let chosen = titled ?? largest(mine.filter(entry => !entry.minimized && !entry.owner)) ?? largest(mine.filter(entry => !entry.minimized));
     if (!chosen) {
       const minimized = largest(mine)!;
@@ -506,9 +557,9 @@ export function createDesktop(deps: {
     // 浏览器内核（Chromium/Electron/Edge）里是网页：UIA 只看得到外壳，别让 agent 去 uia list 白费时间——
     // 网页交给 agent 自己的专用浏览器（CDP）用 page_* 做；只有真要动用户已开的那扇页面才谈前台。
     if (hit[1] === 'Chromium/Electron/Edge') {
-      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，登录在专用浏览器里让用户扫码。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。不要改用命令行，也不要自行切前台。`);
+      throw new Error(`这个程序（Chromium/Electron/Edge）是浏览器内核，后台模式的消息注入动不了它；UIA 也只列得出浏览器外壳（标签、菜单），列不出网页内容。网页任务不要对它 uia list：改用 agent 自己的专用浏览器（CDP）——desktop action=open 带 url，或直接 page_open 打开这个网址，再用 page_read/page_click/page_type/page_eval 操作，需要登录时用 page_shot 把登录页/二维码截给用户扫。不要改用命令行，也不要自行切前台。只有确实要操作用户「已经打开的」这扇 Edge 页面时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。若是新开、无状态的网页任务而 page_* 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠）。`);
     }
-    throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，再请用户同意切到前台模式，或把该应用策略设为“只能前台”。`);
+    throw new Error(`这个程序（${hit[1]}）不处理后台模拟的${what}，后台模式的消息注入动不了它。不要改用命令行，也不要自行切到前台。先试 uia：desktop action=uia op=list 看它的控件和编号，再按 ref 用 invoke/setValue 等操作；uia 也不行，优先请用户同意切到 session 模式：desktop_mode(mode="session", confirm=true)，或把该应用策略设为 “session”（不占主桌面键鼠，适合新开/无状态任务）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式（或把该应用策略设为“只能前台”）。`);
   }
   const run: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = {
     record: input => watch.record(input),
@@ -520,6 +571,8 @@ export function createDesktop(deps: {
       call: (op, args = {}) => call(op, args),
       current: () => window ? { hwnd: window.hwnd, app: window.app } : undefined,
       perception: entry => policyPerception({ exe: entry.exe, title: entry.title, app: input.app }),
+      mode: () => deps.desktopMode?.(),
+      elevated: entry => elevatedWindows.has(entry.hwnd) || entry.elevated === true,
     }) }),
     open: input => open(input.app, input.url, input.path, input.file),
     // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。
@@ -670,10 +723,22 @@ export function createDesktop(deps: {
     },
     press: async input => {
       await refuseRealInputOnly(current().hwnd, '按键');
-      await call('key', { hwnd: current().hwnd, ...desktopKey(String(input.key ?? '')), hold: holdMs(input.hold) });
-      return after(pressed(`按 ${input.key}`, input.hold), undefined, input.quiet === true);
+      const rawKey = String(input.key ?? '');
+      const parsed = desktopKey(rawKey);
+      try {
+        await call('key', { hwnd: current().hwnd, ...parsed, hold: holdMs(input.hold) });
+      } catch (error) {
+        const message = errorText(error);
+        if (parsed.modifiers.length > 0 && message.includes('MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND')) {
+          const hint = backgroundModifierHint(rawKey);
+          throw new Error(hint ? `${message}（${hint}）` : message, { cause: error });
+        }
+        throw error;
+      }
+      return after(pressed(`按 ${rawKey}`, input.hold), undefined, input.quiet === true);
     },
     scroll: async input => {
+      await refuseRealInputOnly(current().hwnd, '滚动');
       const step = { up: [NOTCHES, 0], down: [-NOTCHES, 0], left: [0, -NOTCHES], right: [0, NOTCHES] }[String(input.direction)];
       if (!step) throw new Error('direction 只能是 up、down、left 或 right');
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
@@ -789,6 +854,10 @@ export function createDesktop(deps: {
     about: () => window ? { app: window.app, exe: window.exe, title: window.title } : undefined,
     /** Every window on the desktop, as the user's policies may name one by its executable. */
     windows: async () => (await list()).windows,
+    /** Snapshot of the user's foreground environment (foreground/focus/cursor/clipboard/IME/display/audio) without changing it. */
+    environment: async () => await call('envstate'),
+    /** Best-effort restore of an environment snapshot after an L3 foreground action. */
+    restoreEnvironment: async (state: Record<string, unknown>) => await call('restorestate', { state }),
     /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
     endTask: (): Promise<string> => endTask(),
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */

@@ -26,7 +26,7 @@ test('init 成功：扫描与自测都跑，写 init-report.json 和 .md', async
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const lines: string[] = [];
   const report = await runInit({
-    dataDir, browser: {} as never, report: 'init', log: line => lines.push(line),
+    dataDir, browser: {} as never, sessionEnv: false, report: 'init', log: line => lines.push(line),
     scan: async () => index(4), selftestRun: async () => passingSelftest,
   });
   assert.equal(report.ok, true);
@@ -46,7 +46,7 @@ test('扫描失败也继续自测，报告里写明原因且 ok=false', async t 
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   let tested = false;
   const report = await runInit({
-    dataDir, browser: {} as never, report: 'init',
+    dataDir, browser: {} as never, sessionEnv: false, report: 'init',
     scan: async () => { throw new Error('扫描炸了'); },
     selftestRun: async () => { tested = true; return passingSelftest; },
   });
@@ -60,7 +60,7 @@ test('扫描失败也继续自测，报告里写明原因且 ok=false', async t 
 test('自测框架自己抛错也收敛成 failed 项，而不是让 init 抛出', async t => {
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const report = await runInit({
-    dataDir, browser: {} as never, report: 'init',
+    dataDir, browser: {} as never, sessionEnv: false, report: 'init',
     scan: async () => index(1), selftestRun: async () => { throw new Error('框架坏了'); },
   });
   assert.equal(report.ok, false);
@@ -71,7 +71,7 @@ test('自测框架自己抛错也收敛成 failed 项，而不是让 init 抛出
 
 test('startup 报告写到 startup-report.json，不动 init-report.json', async t => {
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  await runInit({ dataDir, browser: {} as never, report: 'startup', scan: async () => index(2, 'incremental'), selftestRun: async () => passingSelftest });
+  await runInit({ dataDir, browser: {} as never, sessionEnv: false, report: 'startup', scan: async () => index(2, 'incremental'), selftestRun: async () => passingSelftest });
   assert.equal(existsSync(join(dataDir, STARTUP_REPORT)), true);
   assert.equal(existsSync(join(dataDir, INIT_REPORT)), false);
   assert.equal(hasInitReport(dataDir), false);
@@ -79,7 +79,7 @@ test('startup 报告写到 startup-report.json，不动 init-report.json', async
 
 test('第一次启动检查同时写 init-report，后续启动不再算第一次', async t => {
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  await runInit({ dataDir, browser: {} as never, report: 'startup', alsoInitReport: true, scan: async () => index(2, 'full'), selftestRun: async () => passingSelftest });
+  await runInit({ dataDir, browser: {} as never, sessionEnv: false, report: 'startup', alsoInitReport: true, scan: async () => index(2, 'full'), selftestRun: async () => passingSelftest });
   assert.equal(existsSync(join(dataDir, STARTUP_REPORT)), true);
   assert.equal(existsSync(join(dataDir, INIT_REPORT)), true);
   assert.equal(hasInitReport(dataDir), true);
@@ -87,7 +87,7 @@ test('第一次启动检查同时写 init-report，后续启动不再算第一�
 
 test('report=none 不写文件，但结果照常返回', async t => {
   const dataDir = temp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const report = await runInit({ dataDir, browser: {} as never, report: 'none', scan: async () => index(3), selftestRun: async () => passingSelftest });
+  const report = await runInit({ dataDir, browser: {} as never, sessionEnv: false, report: 'none', scan: async () => index(3), selftestRun: async () => passingSelftest });
   assert.equal(report.ok, true);
   assert.equal(report.reportJson, undefined);
   assert.equal(existsSync(join(dataDir, INIT_REPORT)), false);
@@ -100,6 +100,6 @@ test('indexMissing 与 hasInitReport 按实际文件判断', async t => {
   saveIndex(dataDir, index(1));
   assert.equal(indexMissing(dataDir), false);
   assert.equal(hasInitReport(dataDir), false);
-  await runInit({ dataDir, browser: {} as never, report: 'init', scan: async () => index(1), selftestRun: async () => passingSelftest });
+  await runInit({ dataDir, browser: {} as never, sessionEnv: false, report: 'init', scan: async () => index(1), selftestRun: async () => passingSelftest });
   assert.equal(hasInitReport(dataDir), true);
 });

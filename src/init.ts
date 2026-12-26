@@ -6,6 +6,7 @@ import { createBrowser, type Browser } from './browser/browser.ts';
 import { killBrowser } from './browser/edge.ts';
 import { Faults } from './shared/faults.ts';
 import type { Desktop } from './desktop/desktop.ts';
+import { probeSessionEnv, type SessionEnvFinding, type SessionEnvReport, type SessionEnvStatus } from './desktop/sessionEnv.ts';
 
 /** 第一次启动或用户主动 init 时做的事：扫软件、跑自测、留一份人看得懂的报告。 */
 export interface InitOptions {
@@ -25,6 +26,22 @@ export interface InitOptions {
   /** 仅供测试注入：默认就是 scanApps / runSelftest。 */
   scan?: (options: { dataDir: string; full?: boolean; log?: (line: string) => void }) => Promise<import('./apps/index.ts').AppIndex>;
   selftestRun?: (options: { dataDir: string; browser: Browser; desktop?: Desktop; allowNetwork?: boolean; log?: (line: string) => void }) => Promise<SelftestReport>;
+  /** 默认跑：只读检查子会话环境（不改系统）；false 跳过。 */
+  sessionEnv?: boolean;
+  /** 仅供测试注入：默认 probeSessionEnv（只读，不触发修复）。 */
+  sessionEnvProbe?: () => Promise<SessionEnvReport>;
+}
+
+/** init 报告里的只读子会话环境检查项：只报告状态，不修任何东西。 */
+export interface InitSessionEnvCheck {
+  ok: boolean;
+  status: SessionEnvStatus;
+  ready: boolean;
+  summary: string;
+  guidance: string[];
+  findings: SessionEnvFinding[];
+  checkedAt: string;
+  error?: string;
 }
 
 export interface InitReport {
@@ -43,6 +60,8 @@ export interface InitReport {
     error?: string;
   };
   selftest?: SelftestReport;
+  /** 只读子会话环境检查（会话容器的 Phase 1 就绪度）。 */
+  sessionEnv?: InitSessionEnvCheck;
   reportJson?: string;
   reportMarkdown?: string;
 }
@@ -50,6 +69,19 @@ export interface InitReport {
 export const INIT_REPORT = 'init-report.json';
 export const STARTUP_REPORT = 'startup-report.json';
 export const initReportFile = (dataDir: string) => join(dataDir, INIT_REPORT);
+
+function sessionEnvCheckOf(report: SessionEnvReport): InitSessionEnvCheck {
+  return {
+    ok: report.ok,
+    status: report.diagnosis.status,
+    ready: report.diagnosis.ready,
+    summary: report.diagnosis.summary,
+    guidance: report.diagnosis.guidance,
+    findings: report.diagnosis.findings,
+    checkedAt: report.checkedAt,
+    ...(report.error === undefined ? {} : { error: report.error }),
+  };
+}
 
 function markdown(report: InitReport): string {
   const lines = [
@@ -74,6 +106,11 @@ function markdown(report: InitReport): string {
       const status = item.status === 'passed' ? '通过' : item.status === 'failed' ? '失败' : '跳过';
       lines.push(`| ${item.name} | ${status} | ${item.detail.replace(/\|/g, '\\|')} | ${(item.ms / 1000).toFixed(1)}s |`);
     }
+    const warnings = (report.selftest as unknown as { warnings?: Array<{ id?: string; text?: string } | string> }).warnings ?? [];
+    if (warnings.length) {
+      lines.push('', '### 警告（不判失败）');
+      for (const warning of warnings) lines.push(`- ${typeof warning === 'string' ? warning : (warning.text ?? warning.id ?? '')}`);
+    }
     const detailed = report.selftest.items.filter(item => item.subchecks?.length);
     if (detailed.length) {
       lines.push('', '### 桌面动作矩阵（HOLO DIAGNOSTIC）');
@@ -87,6 +124,11 @@ function markdown(report: InitReport): string {
     }
     const shots = report.selftest.items.flatMap(item => item.screenshots ?? []);
     if (shots.length) lines.push('', '截图：', '', ...shots.map(file => `- \`${file}\``));
+  }
+  if (report.sessionEnv) {
+    lines.push('', '## 子会话环境（只读）', '', `- 状态：${report.sessionEnv.status}`, `- 就绪：${report.sessionEnv.ready ? '是' : '否'}`, `- 说明：${report.sessionEnv.summary}`);
+    for (const line of report.sessionEnv.guidance) lines.push(`- 建议：${line}`);
+    if (report.sessionEnv.error) lines.push(`- 错误：${report.sessionEnv.error}`);
   }
   lines.push('', '重新运行：`evolution-computer-use-win init`', '');
   return lines.join('\n');
@@ -151,15 +193,34 @@ export async function runInit(options: InitOptions): Promise<InitReport> {
     } finally {
       if (temp) {
         try { temp.stop(); } catch { /* 尽力而为 */ }
+        try { temp.cleanup(); } catch { /* 尽力而为 */ }
         try { killBrowser(profileDir); } catch { /* 尽力而为 */ }
         try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* 尽力而为 */ }
       }
     }
   }
 
+  let sessionEnv: InitSessionEnvCheck | undefined;
+  if (options.sessionEnv !== false) {
+    log('只读检查子会话环境…');
+    try {
+      const checked = await (options.sessionEnvProbe ?? probeSessionEnv)();
+      sessionEnv = sessionEnvCheckOf(checked);
+      log(`子会话环境：${sessionEnv.summary}`);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      sessionEnv = {
+        ok: false, status: 'blocked', ready: false, summary: `子会话环境检查失败：${text}`,
+        guidance: [], findings: [], checkedAt: new Date().toISOString(), error: text,
+      };
+      log(`子会话环境检查失败：${text}`);
+    }
+  }
+
   const report: InitReport = {
     startedAt, finishedAt: new Date().toISOString(), ok: scan.ok && (!selftest || selftest.ok),
     full: Boolean(options.full), scan, ...(selftest ? { selftest } : {}),
+    ...(sessionEnv ? { sessionEnv } : {}),
   };
   if (options.report !== 'none') {
     mkdirSync(options.dataDir, { recursive: true });

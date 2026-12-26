@@ -8,7 +8,7 @@ import { Faults } from '../src/shared/faults.ts';
 import { createProcedureLibrary } from '../src/procedures/library.ts';
 
 const tool = (description: string, extra: object = {}) => JSON.stringify({ name: '发送消息', category: 'wechat', description, params: {}, steps: [{ open: 'https://example.com/' }], ...extra });
-const scratch = (t: test.TestContext) => { const dir = join(mkdtempSync(join(tmpdir(), 'computer-lib-')), 'procedures'); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const scratch = (t: test.TestContext) => { const root = mkdtempSync(join(tmpdir(), 'computer-lib-')); const dir = join(root, 'procedures'); t.after(() => rmSync(root, { recursive: true, force: true })); return dir; };
 
 test('saving puts an operation in its category folder and keeps what it replaces', t => {
   const dir = scratch(t);

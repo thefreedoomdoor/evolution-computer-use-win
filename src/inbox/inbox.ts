@@ -99,33 +99,47 @@ export function createInbox(deps: {
       waiting.set(app, later ? { since: entry.since, notes: entry.notes + later.notes, flashed: entry.flashed || later.flashed, ...(last ? { last } : {}) } : entry);
     }
   }
-  async function tellIfQuiet(): Promise<void> {
-    if (!waiting.size || clock().getTime() - latest < quietMs) return;
+  async function tellIfQuiet(gen: number): Promise<void> {
+    if (stopped || gen !== generation || !waiting.size || clock().getTime() - latest < quietMs) return;
     const taken = new Map(waiting);
     waiting.clear();
     try {
-      if (!await deps.tell(word(taken))) putBack(taken);
+      const ok = await deps.tell(word(taken));
+      if (stopped || gen !== generation) return;
+      if (!ok) putBack(taken);
       deps.faults.clear('inbox-tell');
-    } catch (error) { putBack(taken); deps.faults.set('inbox-tell', `信箱的话没送进家：${errorText(error)}`); }
+    } catch (error) {
+      if (stopped || gen !== generation) return;
+      putBack(taken);
+      deps.faults.set('inbox-tell', `信箱的话没送进家：${errorText(error)}`);
+    }
   }
 
-  async function look(): Promise<void> {
+  let generation = 0;
+  async function look(gen = generation): Promise<void> {
     await lookAtNotifications();
+    if (stopped || gen !== generation) return;
     await lookAtTaskbar();
-    await tellIfQuiet();
+    if (stopped || gen !== generation) return;
+    await tellIfQuiet(gen);
   }
   // One look at a time: the next is set only once this one is done, so a slow helper never piles them up.
-  function arm(): void {
-    handle = timers.set(() => { handle = undefined; void look().finally(() => { if (!stopped) arm(); }); }, pollMs);
+  function arm(gen: number): void {
+    handle = timers.set(() => {
+      handle = undefined;
+      void look(gen).finally(() => { if (!stopped && gen === generation) arm(gen); });
+    }, pollMs);
   }
   return {
     start(): void {
       if (!stopped) return;
       stopped = false;
-      arm();
+      generation += 1;
+      arm(generation);
     },
     stop(): void {
       stopped = true;
+      generation += 1;
       if (handle !== undefined) { timers.clear(handle); handle = undefined; }
       waiting.clear(); seen = undefined;
       deps.faults.clear('inbox-notifications', 'inbox-taskbar', 'inbox-tell');

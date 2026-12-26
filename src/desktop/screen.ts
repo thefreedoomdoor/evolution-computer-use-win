@@ -9,6 +9,7 @@ import { createRecording } from './recording.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { inspectWindow } from './inspect.ts';
 import { watching } from './watching.ts';
+import type { L3Authorizer, L3Target } from './l3.ts';
 
 export type Screen = ReturnType<typeof createScreen>;
 const SETTLE_MS = 400, APPEAR_MS = 10_000, WINDOWS_SHOWN = 30;
@@ -31,6 +32,10 @@ export function createScreen(deps: {
   companion?(): string; signFault?(text: string | undefined): void;
   /** 审计：agent 在用户电脑上的每一步都记一条，给用户看的那个窗口读。 */
   audit?: AuditSink;
+  /** L3: every real foreground input is authorized through this gate (sound + non-activating prompt + restore). */
+  l3?: L3Authorizer;
+  /** Optional target resolver; by default the foreground window is resolved from the helper. */
+  l3Target?: () => Promise<L3Target> | L3Target;
   settleMs?: number; appearMs?: number; secondMs?: number; lingerMs?: number;
 }) {
   const settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
@@ -46,7 +51,7 @@ export function createScreen(deps: {
   function onScreen(x: unknown, y: unknown): { x: number; y: number; local: { x: number; y: number } } {
     if (!view) throw new Error('还没看过屏幕：先 desktop shot');
     if (typeof x !== 'number' || typeof y !== 'number') throw new Error('要给 x、y（截图上的像素）');
-    if (x < 0 || y < 0 || x > view.width || y > view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
+    if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
     const local = { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
     return { x: local.x + view.left, y: local.y + view.top, local };
   }
@@ -136,6 +141,7 @@ export function createScreen(deps: {
     if ((await hands('refocus', { hwnd: chosen.hwnd })).refocused !== true) told += '没能把它放到最前面，看截图确认。\n';
     front = name;
     frontInfo = { exe: chosen.exe, title: chosen.title };
+    frontHwnd = chosen.hwnd;
     return after(told);
   }
   async function appear(name: string, before: Set<number>): Promise<Listed[]> {
@@ -174,7 +180,7 @@ export function createScreen(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     // 只读：看窗口该用哪条路；前台模式下同样走眼睛助手枚举窗口/class/uia，不点不动。
-    inspect: async input => ({ text: await inspectWindow({ app: input.app }, { windows, call: (op, args = {}) => eyes(op, args) }) }),
+    inspect: async input => ({ text: await inspectWindow({ app: input.app }, { windows, call: (op, args = {}) => eyes(op, args), mode: () => 'foreground' }) }),
     open: input => open(input.app, input.url, input.path, input.file),
     // 自动关窗只在后台模式的任务里做；前台模式动的是用户的整个屏幕，不在这里自动关闭任何窗口。
     finish: async () => ({ text: '前台模式不做自动关窗（自动关闭本任务新开的窗口只在后台模式生效）。' }),
@@ -222,7 +228,28 @@ export function createScreen(deps: {
       return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
     },
   };
-  const turns = createTurns<DesktopInput>({ run, sign, recording, app: () => front, about: () => frontInfo, ...(deps.audit ? { audit: deps.audit } : {}), lingerMs: deps.lingerMs ?? SCREEN_LINGER_MS });
+  const L3_ACTIONS = new Set(['open', 'close', 'click', 'drag', 'move', 'type', 'press', 'scroll', 'record', 'stop']);
+  async function l3TargetNow(): Promise<L3Target> {
+    if (deps.l3Target) return await deps.l3Target();
+    try {
+      const data = await eyes('windows');
+      const list = (data.windows ?? []) as Listed[];
+      const fg = Number(data.foreground ?? 0);
+      const hit = list.find(entry => Number(entry.hwnd) === fg);
+      if (hit) return { hwnd: hit.hwnd, pid: hit.pid, exe: hit.exe, title: hit.title };
+    } catch { /* fall through to screen */ }
+    return { screen: true };
+  }
+  const gatedRun: Record<string, (input: DesktopInput) => Promise<DesktopResult>> = deps.l3
+    ? Object.fromEntries(Object.entries(run).map(([name, fn]) => [name, async (input: DesktopInput) => {
+        if (!L3_ACTIONS.has(name)) return fn(input);
+        const target = await l3TargetNow();
+        const out = await deps.l3!.execute({ target, action: name, scope: 'session', ...(input.reason ? { reason: input.reason } : {}) }, () => fn(input));
+        if (out.restore && !out.restore.ok) return { ...out.result, text: `${out.result.text}（现场恢复不完整：${out.restore.detail}）`, warning: out.restore.detail };
+        return out.result;
+      }]))
+    : run;
+  const turns = createTurns<DesktopInput>({ run: gatedRun, sign, recording, app: () => front, about: () => frontInfo, ...(deps.audit ? { audit: deps.audit } : {}), lingerMs: deps.lingerMs ?? SCREEN_LINGER_MS });
   return {
     actions: turns.actions, act: turns.act, recent: turns.recent, halt: turns.halt, release: turns.release, halted: turns.halted,
     /** The program in front, for the per-app policies and the audit window. */
@@ -230,6 +257,6 @@ export function createScreen(deps: {
     /** Every window on the desktop, so a policy can name one by its executable. */
     windows: async () => windows(),
     /** When foreground mode is turned off: what the agent saw and recorded goes with it. */
-    reset(): void { view = undefined; front = undefined; frontInfo = undefined; recording.clear(); turns.reset(); },
+    reset(): void { view = undefined; front = undefined; frontInfo = undefined; frontHwnd = undefined; recording.clear(); turns.reset(); },
   };
 }

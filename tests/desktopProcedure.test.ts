@@ -110,6 +110,13 @@ const DAILY = {
   steps: [{ open: '崩坏：星穹铁道' }, { click: { x: 640, y: 752, hold: 1 } }, { drag: { x: 300, y: 500, x2: 700, y2: 500, hold: 0.5 } }, { press: 'w', hold: 2 }, { press: 'escape' }],
 };
 
+// A session container has its own whole virtual desktop, so its procedure replays like a whole-screen one.
+const SESSION = {
+  name: '会话发消息', category: 'wechat', description: '在会话容器里打开微信发一条文字', where: 'session', params: { text: { type: 'string', required: true } },
+  window: { exe: 'Weixin.exe', title: '微信' },
+  steps: [{ open: '微信' }, { type: { text: '{{text}}', x: 300, y: 150 }, outward: true }, { click: { x: 253, y: 878 }, outward: true }],
+};
+
 test('an operation found on the whole screen is saved with long presses and drags, and replays on a fresh picture of the screen', async () => {
   const procedure = parseProcedure(DAILY);
   assert.equal(procedure.where, 'screen');
@@ -121,7 +128,7 @@ test('an operation found on the whole screen is saved with long presses and drag
   ], 'measured on a picture of this screen first');
   assert.throws(() => parseProcedure({ ...DAILY, steps: [{ press: 'w', hold: 30 }] }), /steps\[0\]\.hold.*最多 10/);
   assert.throws(() => parseProcedure({ ...DAILY, steps: [{ drag: { x: 1, y: 1 } }] }), /steps\[0\]\.drag\.x2/);
-  assert.throws(() => parseProcedure({ ...DAILY, where: 'phone' }), /只能是 desktop（后台模式走通的）或 screen（前台模式走通的）/);
+  assert.throws(() => parseProcedure({ ...DAILY, where: 'phone' }), /只能是 desktop（后台模式走通的）、screen（前台模式走通的）或 session（会话容器里走通的）/);
 });
 
 test('procedure_run replays a whole-screen operation only in foreground mode, and says how to get there', async t => {
@@ -153,6 +160,42 @@ test('a replay stops when the bound program is not the one the operation was sav
   assert.deepEqual(wrong.done.map(step => step.action), ['open'], '它第一步 open 之后就停下了，没有乱点');
   const right = { done: [] as DesktopInput[], act: async (input: DesktopInput) => { right.done.push(input); return { text: 'ok', image: picture }; }, about: () => ({ exe: 'Weixin.exe', title: '微信' }) };
   assert.equal((await runProcedure(proc, { text: '扒' }, right)).ok, true);
+});
+
+test('a session operation is saved, replays on a fresh picture of the session desktop, and its outward steps still need confirm:true', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-procedure-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parsed = parseProcedure(SESSION);
+  assert.equal(parsed.where, 'session');
+  assert.deepEqual(parsed.where === 'session' ? parsed.window : null, { exe: 'Weixin.exe', title: '微信' });
+  const h = hands();
+  const ok = await runProcedure(parsed, { text: '扒' }, h);
+  assert.deepEqual(ok, { ok: true, rows: [], values: {} });
+  assert.deepEqual(h.done, [
+    { action: 'shot' }, { action: 'open', app: '微信' }, { action: 'type', text: '扒', x: 300, y: 150 },
+    { action: 'click', x: 253, y: 878 },
+  ], 'session takes a fresh picture of its desktop first, exactly like a whole-screen operation');
+  const library = createProcedureLibrary(dir);
+  library.save(JSON.stringify(SESSION));
+  const blocked = hands();
+  await assert.rejects(
+    tool(library, 'procedure_run', { session: blocked, desktop: hands() }).execute({ path: 'wechat/会话发消息', args: { text: '扒' } }, { signal }),
+    (error: Error) => {
+      assert.equal(error.message, 'wechat/会话发消息 回放会把东西真的点下去/发出去（第 2 步 输入；第 3 步 点击）。回放照着存下来的像素坐标盲点，窗口位置或大小变了就可能点到别处；确认现在还是那个界面、就是要这么做，带 confirm:true 再跑一次。');
+      return true;
+    },
+  );
+  assert.equal(blocked.done.length, 0, '没有 confirm:true 就一步都没跑，即使会话容器提供整屏桌面');
+});
+
+test('a session replay stops when the bound program is not the one the operation was saved on', async () => {
+  const proc = parseProcedure(SESSION);
+  const wrong = { done: [] as DesktopInput[], act: async (input: DesktopInput) => { wrong.done.push(input); return { text: 'ok', image: picture }; }, about: () => ({ exe: 'Other.exe', title: '别的窗口' }) };
+  const bad = await runProcedure(proc, { text: '扒' }, wrong);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.ok ? '' : bad.error, '现在前台不是保存这个操作时的程序（保存时 Weixin.exe「微信」，现在是 Other.exe「别的窗口」）；照旧回放会点到别处，先把那个窗口切回来，或重新跑一遍再保存。');
+  assert.deepEqual(wrong.done.map(step => step.action), ['shot', 'open'], '取过会话桌面画面、open 完就停下，没有在错误的窗口里输入或点击');
+  const right = { done: [] as DesktopInput[], act: async (input: DesktopInput) => { right.done.push(input); return { text: 'ok', image: picture }; }, about: () => ({ exe: 'weixin.exe', title: '微信' }) };
+  assert.equal((await runProcedure(proc, { text: '扒' }, right)).ok, true, 'exe 比较大小写不敏感，同一程序允许回放');
 });
 
 test('saving a desktop operation records the window it was made on, when the first step opens it', async t => {

@@ -86,16 +86,29 @@ function runScanScript(): Promise<string> {
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH],
       { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const MAX_OUT = 16 * 1024 * 1024;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       child.kill();
       reject(new Error('scan-apps.ps1 超时'));
     }, SCRIPT_TIMEOUT_MS);
-    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
-    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdoutBytes >= MAX_OUT) return;
+      const take = chunk.subarray(0, MAX_OUT - stdoutBytes);
+      stdoutChunks.push(take);
+      stdoutBytes += take.length;
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBytes >= 65536) return;
+      const take = chunk.subarray(0, 65536 - stderrBytes);
+      stderrChunks.push(take);
+      stderrBytes += take.length;
+    });
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
@@ -106,6 +119,8 @@ function runScanScript(): Promise<string> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code === 0) resolve(stdout);
       else reject(new Error('scan-apps.ps1 退出码 ' + code + ': ' + stderr.slice(0, 500)));
     });
@@ -232,15 +247,19 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
 
   // 无 exe 的条目（UWP/Store 应用只有 appId）没法验活，旧代码把它们当成永远存在。现在 L1 成功时，用这次
   // 开始菜单/Store 的真实结果复核：这次没再出现、且已超过 TTL 没被看到的 appId 条目视为已卸载，丢弃。
+  const seenAppIds = new Set(l1Candidates.filter(c => c.appId).map(c => c.appId!.toLowerCase()));
+  const previousLastSeen = new Map<string, string>();
+  for (const entry of previous?.apps ?? []) {
+    if (!entry.exe && entry.appId) previousLastSeen.set(entry.appId.toLowerCase(), entry.lastSeen);
+  }
   if (l1Ok) {
-    const seenIds = new Set(l1Candidates.filter(c => c.appId).map(c => c.appId!.toLowerCase()));
     const cutoff = Date.now() - APPID_TTL_MS;
     const kept: Candidate[] = [];
     let expired = 0;
     for (const candidate of carriedCandidates) {
-      if (!candidate.exe && candidate.appId && !seenIds.has(candidate.appId.toLowerCase())) {
-        const entry = previous?.apps.find(e => e.appId && e.appId.toLowerCase() === candidate.appId!.toLowerCase());
-        const seenAt = entry ? Date.parse(entry.lastSeen) : NaN;
+      if (!candidate.exe && candidate.appId && !seenAppIds.has(candidate.appId.toLowerCase())) {
+        const prev = previousLastSeen.get(candidate.appId.toLowerCase());
+        const seenAt = prev ? Date.parse(prev) : NaN;
         if (Number.isFinite(seenAt) && seenAt < cutoff) { expired += 1; continue; }
       }
       kept.push(candidate);
@@ -250,9 +269,10 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
     carriedCandidates.push(...kept);
   }
 
-  // L2：增量 Program Files。
+  // L2：增量 Program Files（共享全局时间预算，避免多根目录叠加阻塞）。
   const roots = options.programRoots ?? defaultProgramRoots();
   const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
+  const globalDeadline = Date.now() + budgetMs;
   const maxExe = options.maxExe ?? DEFAULT_MAX_EXE;
   const full = options.full === true;
   const dirs: Record<string, { mtimeMs: number; scannedAt: string }> = { ...(previous?.dirs ?? {}) };
@@ -273,7 +293,9 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
       log(`L2 ${root} 目录 mtime 未变，跳过`);
       continue;
     }
-    const scanned = scanProgramRoot(root, budgetMs, maxExe);
+    const remainingMs = Math.max(0, globalDeadline - Date.now());
+    if (remainingMs === 0) { truncated = true; break; }
+    const scanned = scanProgramRoot(root, remainingMs, maxExe);
     dirsScanned += scanned.dirsScanned;
     exeFound += scanned.exeFound;
     truncated = truncated || scanned.truncated;
@@ -288,9 +310,12 @@ export async function scanApps(options: ScanOptions): Promise<AppIndex> {
   // 合并去重（L1 优先，Program Files 补缺，缓存条目兜底）。
   const merged = dedupeCandidates([...l1Candidates, ...pfCandidates, ...carriedCandidates]);
   const finishedAt = new Date().toISOString();
-  const apps = merged.map((candidate) =>
-    toEntry(candidate, candidate.exe ? safeExists(candidate.exe) : true, finishedAt),
-  );
+  const apps = merged.map((candidate) => {
+    const appIdKey = !candidate.exe && candidate.appId ? candidate.appId.toLowerCase() : undefined;
+    // 这次 L1 没看到的 appId 保留旧的 lastSeen，否则 TTL 永不触发。
+    const lastSeen = appIdKey && !seenAppIds.has(appIdKey) ? (previousLastSeen.get(appIdKey) ?? finishedAt) : finishedAt;
+    return toEntry(candidate, candidate.exe ? safeExists(candidate.exe) : true, lastSeen);
+  });
 
   const index: AppIndex = {
     version: 1,

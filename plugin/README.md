@@ -8,7 +8,7 @@
 - `background`：后台模式，只向目标窗口投递输入，不动用户的鼠标、不抢焦点。
 - `foreground`：前台模式，使用真实鼠标键盘；切换时会弹出管理员授权。
 
-设置项写入 `~/.evolution-computer-use/desktop-mode.json`，运行中的 evolution-computer-use MCP 服务器每 0.8 秒同步一次，选择后立即生效，无需重启。
+设置项写入 `~/.evolution-computer-use/desktop-mode.json`，同时设置页经回环控制桥（`session-preview-control.json` 的 `POST /desktop-mode`）立即通知运行中的 evolution-computer-use MCP 服务器切换，无需重启；控制桥不可达时只保存文件，下次启动采用。
 
 ## 思考浮窗
 

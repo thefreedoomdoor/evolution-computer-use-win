@@ -16,6 +16,35 @@ export interface Driver {
   evaluate(script: string, args: Record<string, unknown>): Promise<unknown>;
   brief(): Promise<string>;
 }
+/** One step's compatibility warning when replaying a desktop procedure in a given mode. */
+export interface PreflightWarning {
+  step: number;
+  action: string;
+  code: 'MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND';
+  message: string;
+}
+
+/**
+ * Checks a desktop procedure before replay so modifier-key steps are flagged early in background mode
+ * instead of failing halfway through after prior actions have already fired.
+ */
+export function preflightDesktopProcedure(procedure: DesktopProcedure, mode: 'background' | 'foreground' | 'session' = 'background'): PreflightWarning[] {
+  if (mode !== 'background') return [];
+  const warnings: PreflightWarning[] = [];
+  for (const [index, step] of procedure.steps.entries()) {
+    if (!('press' in step)) continue;
+    const key = String(step.press ?? '');
+    if (!key.includes('+')) continue;
+    warnings.push({
+      step: index + 1,
+      action: describeStep(step),
+      code: 'MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND',
+      message: `第 ${index + 1} 步（${describeStep(step)}）含修饰键，后台模式无法投递；请改用 UIA / paste / setValue，或在 L3 前台授权 / 子会话模式下运行。`,
+    });
+  }
+  return warnings;
+}
+
 /** What replaying a desktop operation needs: the agent's `desktop` hands, each action answered with a fresh picture. */
 export interface Hands { act(input: DesktopInput): Promise<DesktopResult>; about?(): { exe?: string; title?: string } | undefined }
 export type Args = Record<string, string | number | boolean>;
@@ -33,7 +62,7 @@ export const MAX_FALLBACK = 2;
 
 export function checkArgs(procedure: Procedure, input: Record<string, unknown>): Args {
   const out: Args = {};
-  for (const key of Object.keys(input)) if (!(key in procedure.params)) throw new Error(`不认识的参数 ${key}`);
+  for (const key of Object.keys(input)) if (!Object.hasOwn(procedure.params, key)) throw new Error(`不认识的参数 ${key}`);
   for (const [name, param] of Object.entries(procedure.params)) {
     const value = input[name];
     if (value === undefined) { if (param.required) throw new Error(`缺少参数 ${name}`); continue; }
@@ -158,8 +187,10 @@ function checkWindow(procedure: DesktopProcedure, hands: Hands): void {
   }
 }
 
-const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const onAbort = () => { clearTimeout(timer); reject(signal?.reason); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
 });
 
 /**
@@ -168,14 +199,21 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
  */
 async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal): Promise<RunResult> {
   let outwardDone = false;
-  // On the whole screen the agent's positions are pixels of a picture of it: one is taken first, so they are measured on this screen.
-  if (procedure.where === 'screen') await hands.act({ action: 'shot' });
+  let windowChecked = false;
+  // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
+  // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
+  if (procedure.where === 'screen' || procedure.where === 'session') await hands.act({ action: 'shot' });
+  const hasOpen = procedure.steps.some(step => 'open' in step);
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
     const outward = 'outward' in step && step.outward === true;
     try {
       if ('wait' in step) await sleep(step.wait.seconds * 1000, signal);
-      else { await hands.act(desktopInput(step, args)); if ('open' in step) checkWindow(procedure, hands); }
+      else {
+        if (!hasOpen && !windowChecked) { checkWindow(procedure, hands); windowChecked = true; }
+        await hands.act(desktopInput(step, args));
+        if ('open' in step) { checkWindow(procedure, hands); windowChecked = true; }
+      }
       if (outward) outwardDone = true;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -199,7 +237,7 @@ export async function runVersions(newest: Procedure, kept: KeptVersion[], input:
     try { args = checkArgs(procedure, input); } catch { continue; }
     const older = await runProcedure(procedure, args, driver, signal);
     if (older.ok) return { result: older, ran: procedure, fallback: { version, newest: result } };
-    if (older.outwardDone) break; // something may have gone out: no other version gets a turn
+    if (older.outwardDone) return { result: older, ran: procedure }; // something may have gone out: report outwardDone accurately
   }
   return { result, ran: newest };
 }

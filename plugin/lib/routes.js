@@ -6,10 +6,26 @@
  * 所有写盘都走 settings.js 的原子写，任何错误都回 { ok:false, message }，不往外抛。
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  FOREGROUND_SOUND_PRESETS,
+  FOREGROUND_SOUND_UPLOAD_MAX_CHARS,
+  customForegroundSoundPath,
+  decodeCustomSoundUpload,
+  foregroundSoundSettingsPath,
+  hasCustomForegroundSound,
+  latestForegroundCue,
+  normalizeForegroundSoundSettings,
+  readForegroundSoundSettings,
+  resolveForegroundSoundFile,
+  saveCustomForegroundSound,
+  sniffWav,
+  writeForegroundSoundSettings,
+} from './foreground-sound.mjs';
 import {
   FONT_EXTENSIONS,
   FONT_MAX_BYTES,
@@ -31,7 +47,7 @@ import {
   validatePoliciesPayload,
 } from './settings.js';
 
-const MODES = ['off', 'background', 'foreground'];
+const MODES = ['off', 'background', 'session', 'foreground'];
 const SCRIPT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const WINDOWS_SCRIPT = join(SCRIPT_DIR, 'window-picker.ps1');
 const FONTS_SCRIPT = join(SCRIPT_DIR, 'fonts.ps1');
@@ -69,8 +85,21 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
  *  - Origin 存在但与本机 Host 不一致，或为不透明来源 "null"（沙箱 iframe / file://）。
  * 没有这两个头（命令行、同源以外的非浏览器客户端）不算跨站证据，放行——威胁模型是「用户浏览器里的页面发起的 CSRF」。
  */
+function isLoopbackHost(rawHost) {
+  if (typeof rawHost !== 'string' || !rawHost) return false;
+  try {
+    const parsed = new URL('http://' + rawHost);
+    const h = parsed.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
 function sameOrigin(req) {
   const headers = req.headers || {};
+  const hostHeader = typeof headers.host === 'string' ? headers.host : '';
+  if (hostHeader && !isLoopbackHost(hostHeader)) return false;
   const site = headers['sec-fetch-site'];
   if (typeof site === 'string') {
     const value = site.toLowerCase();
@@ -81,8 +110,7 @@ function sameOrigin(req) {
     if (origin === 'null') return false;
     let host;
     try { host = new URL(origin).host; } catch { return false; }
-    const target = typeof headers.host === 'string' ? headers.host : '';
-    if (!target || host !== target) return false;
+    if (!hostHeader || host !== hostHeader) return false;
   }
   return true;
 }
@@ -182,6 +210,8 @@ function atomicWriteFile(file, buffer) {
  * options.config：插件 Config 的值（文件缺失时的兜底默认）；
  * options.dataDir：覆盖数据目录（测试用）；
  * options.onOverlayChanged：浮窗设置写完后的回调（activity.mjs 需要 publish）。
+ * options.sessionEnv：测试注入子会话环境模块（默认懒加载 build 产物 lib/desktop/sessionEnv.js）。
+   * options.sessionControl：宿主注入的活动子会话控制（preview(visible), stop()）；没有子会话时不要传。
  */
 export function createSettingsApi(options) {
   const opts = options || {};
@@ -193,6 +223,7 @@ export function createSettingsApi(options) {
   const policiesFile = join(dataDir, 'app-policies.json');
   const fontsDir = join(dataDir, 'fonts');
   const activityFile = join(dataDir, 'activity.json');
+  const foregroundSoundFile = foregroundSoundSettingsPath(dataDir);
 
   let notify = typeof opts.onOverlayChanged === 'function' ? opts.onOverlayChanged : () => {};
 
@@ -253,6 +284,18 @@ export function createSettingsApi(options) {
     atomicWriteJson(modeFile, { desktopMode: mode });
   }
 
+  /** 写不了模式文件就如实回 500，不能把“没保存”说成 saved-only。 */
+  function replySavedOnly(res, mode, message) {
+    try {
+      writeMode(mode);
+    } catch (error) {
+      console.error('[evolution-desktop-mode] 写模式文件失败：', error);
+      writeJson(res, 500, { ok: false, message: '写入模式文件失败' });
+      return;
+    }
+    writeJson(res, 200, { ok: true, value: { desktopMode: mode, overlay: currentOverlay(), transport: 'saved-only', ...(message === undefined ? {} : { message }) } });
+  }
+
   /** 首次运行：补文件。已有文件绝不覆盖用户的选择。 */
   function init() {
     ensureDir(dataDir);
@@ -306,21 +349,16 @@ export function createSettingsApi(options) {
     });
   }
 
-  /** uploaded：[{ file, family }]，一次 PowerShell 读全部，读不到就用文件名。 */
+  /** uploaded：[{ file, family }]，逐个调用 -Mode family，避免 PowerShell -File 数组绑定丢弃第 2 个及以后的参数。 */
   async function uploadedFamilies() {
     const files = uploadedFiles();
     if (!files.length) return [];
-    const result = await runPowerShell([FONTS_SCRIPT, '-Mode', 'list', '-Files'].concat(files.map((item) => item.path)), 30000);
-    const seen = new Map();
-    if (result.ok) {
-      const parsed = parseScriptJson(result.text);
-      const entries = parsed && Array.isArray(parsed.fonts) ? parsed.fonts : [];
-      for (const entry of entries) {
-        if (!entry || typeof entry.file !== 'string') continue;
-        seen.set(basename(entry.file), typeof entry.family === 'string' ? entry.family : '');
-      }
+    const results = [];
+    for (const item of files) {
+      const family = await readFontFamily(item.path);
+      results.push({ file: item.file, family: family || fallbackFamily(item.file) });
     }
-    return files.map((item) => ({ file: item.file, family: seen.get(item.file) || fallbackFamily(item.file) }));
+    return results;
   }
 
   // --- 窗口捕捉 -----------------------------------------------------------
@@ -360,12 +398,17 @@ export function createSettingsApi(options) {
 
   // --- 路由 ---------------------------------------------------------------
 
-  function readRoute(req, res) {
+  async function readRoute(req, res) {
     if ((req.method || 'GET').toUpperCase() !== 'GET') {
       writeJson(res, 405, { ok: false, message: 'method not allowed' });
       return;
     }
-    writeJson(res, 200, { ok: true, value: { desktopMode: currentMode(), overlay: currentOverlay() } });
+    let runtimeMode;
+    try {
+      const control = await desktopModeControlOf('get');
+      if (control && typeof control.getDesktopMode === 'function') runtimeMode = await control.getDesktopMode();
+    } catch { /* runtime mode is optional; the saved mode still answers the settings page */ }
+    writeJson(res, 200, { ok: true, value: { desktopMode: currentMode(), overlay: currentOverlay(), ...(runtimeMode === undefined ? {} : { runtimeMode }) } });
   }
 
   async function setRoute(req, res) {
@@ -378,8 +421,12 @@ export function createSettingsApi(options) {
       writeJson(res, body.status || 400, { ok: false, message: body.message });
       return;
     }
-    const payload = body.value;
-    const mode = payload && payload.desktopMode;
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : null;
+    if (!payload) {
+      writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' });
+      return;
+    }
+    const mode = payload.desktopMode;
     if (payload && payload.overlay !== undefined && (typeof payload.overlay !== 'object' || payload.overlay === null)) {
       writeJson(res, 400, { ok: false, message: 'overlay 必须是个对象' });
       return;
@@ -408,17 +455,59 @@ export function createSettingsApi(options) {
       return;
     }
     if (!MODES.includes(mode)) {
-      writeJson(res, 400, { ok: false, message: 'mode 只能是 off、background、foreground' });
+      writeJson(res, 400, { ok: false, message: 'mode 只能是 off、background、session、foreground' });
       return;
     }
-    try {
-      writeMode(mode);
-    } catch (error) {
-      console.error('[evolution-desktop-mode] 写模式文件失败：', error);
-      writeJson(res, 500, { ok: false, message: '写入模式文件失败' });
+    let control;
+    try { control = await desktopModeControlOf('set'); } catch { control = undefined; }
+    if (control && typeof control.setDesktopMode === 'function') {
+      let result;
+      const timeoutMs = typeof opts.desktopModeTimeoutMs === 'number' && opts.desktopModeTimeoutMs > 0 ? opts.desktopModeTimeoutMs : 15_000;
+      const abort = new AbortController();
+      let timer;
+      try {
+        result = await Promise.race([
+          Promise.resolve().then(() => control.setDesktopMode(mode, { signal: abort.signal, timeoutMs })),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              abort.abort();
+              reject(Object.assign(new Error('切换桌面模式超时。'), { code: 'ETIMEDOUT' }));
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (error) {
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        const status = error && typeof error === 'object' ? error.statusCode : undefined;
+        const bridgeGone = code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENOENT' || code === 'ENOSYS'
+          || code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED'
+          || status === 404 || status === 405 || status === 501;
+        if (bridgeGone) {
+          replySavedOnly(res, mode);
+          return;
+        }
+        if (status === 409) {
+          replySavedOnly(res, mode, '上一次切换还没结束，请稍后再试。');
+          return;
+        }
+        if (code === 'ETIMEDOUT') {
+          replySavedOnly(res, mode, '切换桌面模式超时，请求已中止，真实结果未知；请稍后在设置页查看实际模式。');
+          return;
+        }
+        writeJson(res, 502, { ok: false, message: '切换桌面模式失败：' + messageOf(error) });
+        return;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!result || result.ok !== true) {
+        writeJson(res, 502, { ok: false, message: (result && result.message) || '切换桌面模式失败。', ...(result && result.desktopMode ? { desktopMode: result.desktopMode } : {}) });
+        return;
+      }
+      try { writeMode(mode); } catch (error) { console.error('[evolution-desktop-mode] 写模式文件失败：', error); }
+      writeJson(res, 200, { ok: true, value: { desktopMode: result.desktopMode || mode, overlay: currentOverlay(), transport: 'control' } });
       return;
     }
-    writeJson(res, 200, { ok: true, value: { desktopMode: mode, overlay: currentOverlay() } });
+    replySavedOnly(res, mode);
   }
 
   async function appearanceRoute(req, res) {
@@ -585,6 +674,10 @@ export function createSettingsApi(options) {
       writeJson(res, 405, { ok: false, message: 'method not allowed' });
       return;
     }
+    if (!sameOrigin(req)) {
+      writeJson(res, 403, { ok: false, message: 'forbidden' });
+      return;
+    }
     const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
     const force = url.searchParams.get('refresh') === '1';
     const windows = await listWindows(force);
@@ -624,6 +717,592 @@ export function createSettingsApi(options) {
     writeJson(res, 200, { ok: true, value: checked.value });
   }
 
+  /** 子会话环境模块：默认懒加载 build 产物；测试用 options.sessionEnv 注入，不跑真实探测/修复。 */
+  async function sessionEnvModule() {
+    const injected = opts.sessionEnvModule || opts.sessionEnv;
+    if (injected) return injected;
+    return import('../../lib/desktop/sessionEnv.js');
+  }
+
+  async function sessionStatusRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      writeJson(res, 405, { ok: false, message: 'method not allowed' });
+      return;
+    }
+    // GET 不在 guarded 的写方法跨站检查里，这里自己补上：sub-session 状态也只在同源下可读。
+    if (!sameOrigin(req)) {
+      writeJson(res, 403, { ok: false, message: '拒绝跨站请求' });
+      return;
+    }
+    try {
+      const mod = await sessionEnvModule();
+      const report = await mod.probeSessionEnv();
+      // running 只认活动子会话自己的控制桥；常驻预览控制桥不算「运行中的子会话」。
+      const active = await sessionControlOf(false);
+      writeJson(res, 200, { ok: true, value: report, running: Boolean(active) });
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境检查失败：' + messageOf(error) });
+    }
+  }
+
+  async function sessionRepairRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') {
+      writeJson(res, 405, { ok: false, message: 'method not allowed' });
+      return;
+    }
+    if (!sameOrigin(req)) {
+      writeJson(res, 403, { ok: false, message: '拒绝跨站请求' });
+      return;
+    }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) {
+      writeJson(res, body.status || 400, { ok: false, message: body.message });
+      return;
+    }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' });
+      return;
+    }
+    let mod;
+    try {
+      mod = await sessionEnvModule();
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境模块加载失败：' + messageOf(error) });
+      return;
+    }
+    // 显式 confirm:true 门禁：缺 confirm / 不是布尔 true 都在调用 repairSessionEnv 前拒绝。
+    if (payload.confirm !== true) {
+      writeJson(res, 400, { ok: false, status: 'refused', message: mod.SESSION_ENV_CONFIRM_REQUIRED_MESSAGE });
+      return;
+    }
+    const frameRate = payload.frameRate;
+    if (frameRate !== undefined && frameRate !== 30 && frameRate !== 60 && frameRate !== 120) {
+      writeJson(res, 400, { ok: false, message: 'frameRate 只能是 30、60 或 120' });
+      return;
+    }
+    try {
+      const args = { confirm: true, ...(frameRate === undefined ? {} : { frameRate }) };
+      const result = await mod.repairSessionEnv(args);
+      writeJson(res, 200, { ok: Boolean(result.ok), status: result.status, message: result.message, value: result });
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '子会话环境修复失败：' + messageOf(error) });
+    }
+  }
+
+  /** 子会话预览/停止：活动子会话归 computer.ts 的 sessionHost 所有。options.sessionControl 是测试注入；
+   * 生产里在同一个 dataDir 的 session-control.json 描述符找到 CLI 进程起的本机控制桥。 */
+  async function sessionControlOf(includePreviewFallback = true) {
+    if (opts.sessionControl) return opts.sessionControl;
+    if (typeof opts.sessionControlResolver === 'function') {
+      try { return await opts.sessionControlResolver({ dataDir }); } catch { return undefined; }
+    }
+    try {
+      const mod = await import('../../lib/desktop/sessionControl.js');
+      if (typeof mod.resolveSessionControl === 'function') {
+        const active = await mod.resolveSessionControl({ dataDir });
+        if (active) return active;
+      }
+      if (includePreviewFallback && typeof mod.resolvePreviewSessionControl === 'function') {
+        return await mod.resolvePreviewSessionControl({ dataDir });
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 切换/读取桌面模式优先走常驻预览桥：它一直持有 computer，且活动会话桥可能只有 preview/stop。
+   *  need 指明调用方要用的方法：只有挂上对应方法的桥才会被选中。 */
+  async function desktopModeControlOf(need) {
+    if (opts.sessionControl) return opts.sessionControl;
+    if (typeof opts.sessionControlResolver === 'function') {
+      try { return await opts.sessionControlResolver({ dataDir }); } catch { return undefined; }
+    }
+    const method = need === 'get' ? 'getDesktopMode' : 'setDesktopMode';
+    try {
+      const mod = await import('../../lib/desktop/sessionControl.js');
+      const candidates = [];
+      if (typeof mod.resolvePreviewSessionControl === 'function') {
+        try { candidates.push(await mod.resolvePreviewSessionControl({ dataDir })); } catch { /* 继续找活动会话桥 */ }
+      }
+      if (typeof mod.resolveSessionControl === 'function') {
+        try { candidates.push(await mod.resolveSessionControl({ dataDir })); } catch { /* 没有可用的桥 */ }
+      }
+      return candidates.find(control => control && typeof control[method] === 'function');
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function sessionPreviewRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: '拒绝跨站请求' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+    if (typeof payload.visible !== 'boolean') { writeJson(res, 400, { ok: false, message: 'visible 必须是布尔值' }); return; }
+    const hasFps = payload.fps !== undefined;
+    if (hasFps && (typeof payload.fps !== 'number' || !Number.isInteger(payload.fps) || (payload.fps !== 0 && payload.fps !== 30 && payload.fps !== 60 && payload.fps !== 120))) {
+      writeJson(res, 400, { ok: false, message: '预览帧率非法：只允许 0、30、60、120。' });
+      return;
+    }
+    const control = await sessionControlOf();
+    if (!control || typeof control.preview !== 'function') {
+      writeJson(res, 400, { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+      return;
+    }
+    try {
+      const value = hasFps ? await control.preview(payload.visible, payload.fps) : await control.preview(payload.visible);
+      writeJson(res, 200, { ok: true, value });
+    } catch (error) {
+      writeJson(res, 400, { ok: false, status: 'invalid-state', message: '子会话预览失败：' + messageOf(error) });
+    }
+  }
+
+  async function sessionStopRoute(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: '拒绝跨站请求' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+    if (payload.confirm !== true) { writeJson(res, 400, { ok: false, status: 'refused', message: '停止子会话需要明确确认：请带 confirm: true。' }); return; }
+    const control = await sessionControlOf();
+    if (!control || typeof control.stop !== 'function') {
+      writeJson(res, 400, { ok: false, status: 'not-running', message: '当前没有正在运行的子会话。' });
+      return;
+    }
+    try {
+      const result = await control.stop();
+      if (result?.ok === false || result?.status === 'not-running') {
+        writeJson(res, 400, { ok: false, status: 'not-running', message: result?.message || '当前没有正在运行的子会话。', value: result });
+        return;
+      }
+      writeJson(res, 200, { ok: Boolean(result?.ok ?? true), ...(result?.status === undefined ? {} : { status: result.status }), ...(result?.message === undefined ? {} : { message: result.message }), value: result });
+    } catch (error) {
+      writeJson(res, 400, { ok: false, status: 'invalid-state', message: '子会话停止失败：' + messageOf(error) });
+    }
+  }
+
+  /** “需要前台操作”提示音：读设置、改设置、取当前音频、探测 cue、上传自定义 WAV。 */
+  async function foregroundSoundRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    if (method === 'GET') {
+      const since = Number(url.searchParams.get('since') || 0);
+      const cue = latestForegroundCue(dataDir, Number.isFinite(since) ? since : 0);
+      const settings = readForegroundSoundSettings(dataDir);
+      writeJson(res, 200, {
+        ok: true,
+        value: {
+          settings,
+          presets: FOREGROUND_SOUND_PRESETS,
+          hasCustom: hasCustomForegroundSound(dataDir),
+          cue: cue || null,
+        },
+      });
+      return;
+    }
+    if (method === 'POST') {
+      const body = await readBody(req, SMALL_BODY);
+      if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+      const value = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : null;
+      if (!value) { writeJson(res, 400, { ok: false, message: '请求体必须是 JSON 对象' }); return; }
+      if (value.mode === 'custom' && !hasCustomForegroundSound(dataDir)) {
+        writeJson(res, 400, { ok: false, message: '还没有上传自定义提示音，请先选择 WAV 文件上传。' });
+        return;
+      }
+      if (value.volume !== undefined && (typeof value.volume !== 'number' || !Number.isFinite(value.volume) || value.volume < 0 || value.volume > 1)) {
+        writeJson(res, 400, { ok: false, message: '音量必须在 0 到 1 之间。' });
+        return;
+      }
+      if (value.mode !== undefined && !['builtin', 'custom'].includes(value.mode)) {
+        writeJson(res, 400, { ok: false, message: 'mode 只能是 builtin 或 custom。' });
+        return;
+      }
+      if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+        writeJson(res, 400, { ok: false, message: 'enabled 必须是布尔值。' });
+        return;
+      }
+      if (value.preset !== undefined && !FOREGROUND_SOUND_PRESETS.some((p) => p.id === value.preset)) {
+        writeJson(res, 400, { ok: false, message: '未知的提示音预设。' });
+        return;
+      }
+      let next;
+      try {
+        next = writeForegroundSoundSettings(dataDir, { ...readForegroundSoundSettings(dataDir), ...value });
+      } catch (error) {
+        console.error('[evolution-desktop-mode] 写 foreground-sound.json 失败：', error);
+        writeJson(res, 500, { ok: false, message: '写入提示音设置失败：' + messageOf(error) });
+        return;
+      }
+      writeJson(res, 200, { ok: true, value: next, presets: FOREGROUND_SOUND_PRESETS, hasCustom: hasCustomForegroundSound(dataDir) });
+      return;
+    }
+    writeJson(res, 405, { ok: false, message: 'method not allowed' });
+  }
+
+  async function foregroundSoundAudioRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    const wanted = url.searchParams.get('preset');
+    const settings = readForegroundSoundSettings(dataDir);
+    let file;
+    if (wanted) {
+      const preset = FOREGROUND_SOUND_PRESETS.find((item) => item.id === wanted);
+      if (!preset) { writeJson(res, 404, { ok: false, message: '没有这个内置提示音。' }); return; }
+      file = resolveForegroundSoundFile(dataDir, { ...settings, mode: 'builtin', preset: preset.id }).file;
+    } else {
+      file = resolveForegroundSoundFile(dataDir, settings).file;
+    }
+    let buffer;
+    try {
+      buffer = existsSync(file) ? readFileSync(file) : null;
+    } catch { buffer = null; }
+    if (!buffer) { writeJson(res, 404, { ok: false, message: '提示音文件不存在。' }); return; }
+    res.statusCode = 200;
+    res.setHeader('content-type', 'audio/wav');
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-length', String(buffer.length));
+    res.end(buffer);
+  }
+
+  async function foregroundSoundUploadRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, FOREGROUND_SOUND_UPLOAD_MAX_CHARS + SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const decoded = decodeCustomSoundUpload(body.value);
+    if (!decoded.ok) { writeJson(res, 400, { ok: false, message: decoded.reason }); return; }
+    const check = sniffWav(decoded.buffer);
+    if (!check.ok) { writeJson(res, 400, { ok: false, message: check.reason }); return; }
+    try {
+      const saved = saveCustomForegroundSound(dataDir, decoded.buffer);
+      if (!saved.ok) { writeJson(res, 400, { ok: false, message: saved.reason }); return; }
+      const settings = writeForegroundSoundSettings(dataDir, { ...readForegroundSoundSettings(dataDir), mode: 'custom' });
+      writeJson(res, 200, { ok: true, value: { settings, bytes: saved.bytes, durationMs: saved.durationMs }, presets: FOREGROUND_SOUND_PRESETS, hasCustom: true });
+    } catch (error) {
+      console.error('[evolution-desktop-mode] 保存自定义提示音失败：', error);
+      writeJson(res, 500, { ok: false, message: '保存自定义提示音失败：' + messageOf(error) });
+    }
+  }
+
+  // --- 插件状态检测 & 专用浏览器安装/校验 ----------------------------------
+
+  const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const FETCH_CHROMIUM_SCRIPT = join(REPO_ROOT, 'scripts', 'fetch-chromium.mjs');
+  let browserInstallBusy = false;
+  let quickSelftestBusy = false;
+
+  function readLastSelftestSummary() {
+    const candidates = ['init-report.json', 'startup-report.json']
+      .map((name) => join(dataDir, name))
+      .filter((filePath) => existsSync(filePath));
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => {
+      try { return statSync(b).mtimeMs - statSync(a).mtimeMs; } catch { return 0; }
+    });
+    const filePath = candidates[0];
+    try {
+      const raw = JSON.parse(readFileSync(filePath, 'utf8'));
+      const report = raw && raw.selftest ? raw.selftest : raw;
+      if (!report || !Array.isArray(report.items)) return null;
+      const passed = report.items.filter((item) => item && item.status === 'passed').length;
+      const failed = report.items.filter((item) => item && item.status === 'failed').length;
+      const skipped = report.items.filter((item) => item && item.status === 'skipped').length;
+      const failedNames = report.items
+        .filter((item) => item && item.status === 'failed')
+        .map((item) => String(item.name || item.id || 'unknown'));
+      return {
+        source: basename(filePath),
+        ok: Boolean(report.ok),
+        finishedAt: typeof report.finishedAt === 'string' ? report.finishedAt : null,
+        passed,
+        failed,
+        skipped,
+        warnings: Array.isArray(report.warnings) ? report.warnings.length : 0,
+        failedNames,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function fileSha256(filePath) {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  }
+
+  function parseNodeMajorMinor(versionText) {
+    const m = /^v?(\d+)\.(\d+)/.exec(String(versionText || ''));
+    return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  }
+
+  function collectPluginStatus(verifyHashes) {
+    const checks = [];
+    const nodeVer = process.version;
+    const [major, minor] = parseNodeMajorMinor(nodeVer);
+    const nodeOk = major > 22 || (major === 22 && minor >= 16);
+    checks.push({
+      id: 'node',
+      label: 'Node.js 运行时',
+      status: nodeOk ? 'ok' : 'error',
+      detail: nodeOk ? `${nodeVer}（满足 >= 22.16）` : `${nodeVer}（需要 >= 22.16）`,
+    });
+
+    const libIndex = join(REPO_ROOT, 'lib', 'index.js');
+    const libCli = join(REPO_ROOT, 'lib', 'cli.js');
+    const libOk = existsSync(libIndex) && existsSync(libCli);
+    checks.push({
+      id: 'build',
+      label: '构建产物（lib/）',
+      status: libOk ? 'ok' : 'error',
+      detail: libOk ? 'lib/index.js 与 lib/cli.js 已就绪' : '缺少 lib/ 产物，请运行 npm run build',
+    });
+
+    const nativeManifestPath = join(REPO_ROOT, 'scripts', 'native', 'manifest.json');
+    const nativeRequired = ['win32', 'session', 'takeover'];
+    let nativeOk = false;
+    let nativeDetail = '缺少 scripts/native/manifest.json';
+    if (existsSync(nativeManifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(nativeManifestPath, 'utf8'));
+        const missing = [];
+        const mismatched = [];
+        for (const name of nativeRequired) {
+          const entry = manifest && manifest.helpers && manifest.helpers[name];
+          if (!entry || !entry.file) { missing.push(name); continue; }
+          const dllPath = join(REPO_ROOT, 'scripts', 'native', entry.file);
+          if (!existsSync(dllPath)) { missing.push(entry.file); continue; }
+          if (verifyHashes && entry.sha256) {
+            const actual = fileSha256(dllPath);
+            if (actual !== String(entry.sha256).toLowerCase()) mismatched.push(entry.file);
+          }
+        }
+        if (missing.length) nativeDetail = '缺少 DLL：' + missing.join('、');
+        else if (mismatched.length) nativeDetail = 'SHA-256 不匹配：' + mismatched.join('、');
+        else { nativeOk = true; nativeDetail = verifyHashes ? '3 个原生 DLL 已就绪且 SHA-256 校验通过' : '3 个原生 DLL 文件已就绪'; }
+      } catch (error) {
+        nativeDetail = 'manifest 解析失败：' + messageOf(error);
+      }
+    }
+    checks.push({ id: 'native', label: '原生加速 DLL', status: nativeOk ? 'ok' : 'warn', detail: nativeDetail });
+
+    const chromiumRoot = process.env.EVOCU_CHROMIUM_ROOT && process.env.EVOCU_CHROMIUM_ROOT.trim()
+      ? process.env.EVOCU_CHROMIUM_ROOT.trim()
+      : join(REPO_ROOT, 'vendor', 'chromium');
+    const browserManifestPath = join(chromiumRoot, 'manifest.json');
+    const browser = { ready: false, version: null, binary: null, sizeMB: null, hashOk: null, manifestPath: browserManifestPath, detail: '' };
+    if (!existsSync(browserManifestPath)) {
+      browser.detail = '缺少 vendor/chromium/manifest.json，请点下方「下载并安装专用浏览器」或运行 npm run fetch:chromium';
+    } else {
+      try {
+        const manifest = JSON.parse(readFileSync(browserManifestPath, 'utf8'));
+        browser.version = manifest.version || null;
+        const entryRel = typeof manifest.entry === 'string' ? manifest.entry : '';
+        const entryPath = entryRel ? join(chromiumRoot, entryRel) : '';
+        browser.binary = entryPath || null;
+        if (!entryPath || !existsSync(entryPath)) {
+          browser.detail = `元数据已就绪（${browser.version || '?'}），但未安装预编译浏览器文件，请点下方按钮下载安装`;
+        } else {
+          const stat = statSync(entryPath);
+          browser.sizeMB = Math.round((stat.size / (1024 * 1024)) * 10) / 10;
+          if (verifyHashes && manifest.entrySha256) {
+            const actual = fileSha256(entryPath);
+            browser.hashOk = actual === String(manifest.entrySha256).toLowerCase();
+            if (browser.hashOk) {
+              browser.ready = true;
+              browser.detail = `已安装 ${browser.version}（${browser.sizeMB} MB），SHA-256 校验通过`;
+            } else {
+              browser.detail = `已安装文件 SHA-256 不匹配，请重新下载安装`;
+            }
+          } else {
+            browser.ready = true;
+            browser.detail = `已安装 ${browser.version}（${browser.sizeMB} MB）`;
+          }
+        }
+      } catch (error) {
+        browser.detail = '浏览器 manifest 解析失败：' + messageOf(error);
+      }
+    }
+    checks.push({ id: 'browser', label: '专用浏览器（Chromium headless shell）', status: browser.ready ? 'ok' : 'error', detail: browser.detail });
+
+    const desktopMode = currentMode();
+    const stopFile = join(dataDir, 'desktop-stopped');
+    const stopped = existsSync(stopFile);
+    checks.push({
+      id: 'mode',
+      label: '当前桌面模式与停机状态',
+      status: stopped ? 'warn' : 'ok',
+      detail: `模式：${desktopMode}` + (stopped ? ' · 检测到 desktop-stopped 停机标记（启动时不会自动拉起子会话/前台）' : ''),
+    });
+
+    const ok = checks.every((item) => item.status !== 'error');
+    return {
+      ok,
+      checkedAt: new Date().toISOString(),
+      verifyHashes: Boolean(verifyHashes),
+      browser,
+      checks,
+      lastSelftest: readLastSelftestSummary(),
+      canInstallBrowser: existsSync(FETCH_CHROMIUM_SCRIPT),
+    };
+  }
+
+  async function quickSelftestRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (quickSelftestBusy) {
+      writeJson(res, 409, { ok: false, code: 'busy', message: '正在运行快速自检，请稍候。' });
+      return;
+    }
+    const libIndex = join(REPO_ROOT, 'lib', 'index.js');
+    if (!existsSync(libIndex)) {
+      writeJson(res, 500, { ok: false, message: '缺少 lib/index.js，请先运行 npm run build。' });
+      return;
+    }
+    quickSelftestBusy = true;
+    const tempDir = join(tmpdir(), 'evocu-quick-selftest-' + process.pid + '-' + Date.now());
+    mkdirSync(tempDir, { recursive: true });
+    try {
+      const code = [
+        "import { createBrowser } from './lib/browser/browser.js';",
+        "import { Faults } from './lib/shared/faults.js';",
+        "import { runSelftest } from './lib/selftest.js';",
+        'const dataDir = process.env.EVOCU_QUICK_DIR;',
+        'const browser = createBrowser({ profileDir: dataDir + "/browser", faults: new Faults() });',
+        'try {',
+        "  const report = await runSelftest({ dataDir, browser, allowNetwork: false, only: ['environment', 'browser-local', 'l3-auth'] });",
+        '  process.stdout.write(JSON.stringify(report));',
+        '} finally {',
+        '  try { await browser.dispose(); } catch {}',
+        '}',
+      ].join('\n');
+      const outcome = await new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          ['--input-type=module', '-e', code],
+          {
+            cwd: REPO_ROOT,
+            env: { ...process.env, EVOCU_DATA_DIR: tempDir, EVOCU_QUICK_DIR: tempDir },
+            windowsHide: true,
+            timeout: 60_000,
+            maxBuffer: 2 * 1024 * 1024,
+          },
+          (error, stdout, stderr) => {
+            if (!error) resolve({ ok: true, stdout: String(stdout || ''), stderr: String(stderr || '') });
+            else resolve({ ok: false, stdout: String(stdout || ''), stderr: String(stderr || '') || messageOf(error) });
+          },
+        );
+      });
+      if (!outcome.ok) {
+        writeJson(res, 500, { ok: false, message: '快速自检执行失败：' + outcome.stderr.slice(-400) });
+        return;
+      }
+      let report = null;
+      try { report = JSON.parse(outcome.stdout.trim()); } catch { /* ignore */ }
+      if (!report || !Array.isArray(report.items)) {
+        writeJson(res, 500, { ok: false, message: '快速自检输出无法解析。' });
+        return;
+      }
+      const passed = report.items.filter((item) => item && item.status === 'passed').length;
+      const failed = report.items.filter((item) => item && item.status === 'failed').length;
+      const skipped = report.items.filter((item) => item && item.status === 'skipped').length;
+      const failedNames = report.items.filter((item) => item && item.status === 'failed').map((item) => String(item.name || item.id));
+      writeJson(res, report.ok ? 200 : 500, {
+        ok: Boolean(report.ok),
+        message: report.ok
+          ? `快速自检通过（${passed} 通过 / ${skipped} 跳过）。`
+          : `快速自检发现失败（${failedNames.join('、') || failed + ' 项'}）。`,
+        summary: {
+          source: 'quick-selftest',
+          ok: Boolean(report.ok),
+          finishedAt: report.finishedAt || new Date().toISOString(),
+          passed,
+          failed,
+          skipped,
+          warnings: Array.isArray(report.warnings) ? report.warnings.length : 0,
+          failedNames,
+        },
+        items: report.items.map((item) => ({ id: item.id, name: item.name, status: item.status, detail: item.detail })),
+      });
+    } finally {
+      quickSelftestBusy = false;
+      try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+  }
+
+  async function pluginStatusRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: 'forbidden' }); return; }
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    const verify = url.searchParams.get('verify') === '1';
+    writeJson(res, 200, { ok: true, value: collectPluginStatus(verify) });
+  }
+
+  async function browserInstallRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (browserInstallBusy) {
+      writeJson(res, 409, { ok: false, code: 'busy', message: '正在下载或校验专用浏览器，请稍候。' });
+      return;
+    }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const verifyOnly = payload.verifyOnly === true;
+    const force = payload.force === true;
+    if (!existsSync(FETCH_CHROMIUM_SCRIPT)) {
+      writeJson(res, 500, { ok: false, message: '找不到 scripts/fetch-chromium.mjs，无法安装或校验专用浏览器。' });
+      return;
+    }
+    const args = [FETCH_CHROMIUM_SCRIPT];
+    if (verifyOnly) args.push('--verify');
+    else if (force) args.push('--force');
+
+    browserInstallBusy = true;
+    try {
+      const outcome = await new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          args,
+          { cwd: REPO_ROOT, windowsHide: true, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 },
+          (error, stdout, stderr) => {
+            const output = [String(stdout || ''), String(stderr || '')].filter(Boolean).join('\n').trim().slice(-4000);
+            if (!error) resolve({ ok: true, code: 0, output });
+            else resolve({ ok: false, code: typeof error.code === 'number' ? error.code : 1, output: output || messageOf(error) });
+          },
+        );
+      });
+      const status = collectPluginStatus(true);
+      if (outcome.ok) {
+        writeJson(res, 200, {
+          ok: true,
+          message: verifyOnly ? '专用浏览器校验通过。' : '专用浏览器已就绪。',
+          output: outcome.output,
+          status,
+        });
+      } else {
+        writeJson(res, 500, {
+          ok: false,
+          code: 'install-failed',
+          message: verifyOnly ? '专用浏览器校验失败。' : '专用浏览器安装失败。',
+          output: outcome.output,
+          status,
+        });
+      }
+    } finally {
+      browserInstallBusy = false;
+    }
+  }
+
   const guarded = (handler) =>
     function guardedHandler(req, res) {
       const method = String(req.method || 'GET').toUpperCase();
@@ -649,6 +1328,7 @@ export function createSettingsApi(options) {
     settingsFile,
     policiesFile,
     fontsDir,
+    foregroundSoundFile,
     init,
     currentMode,
     currentOverlay,
@@ -665,6 +1345,16 @@ export function createSettingsApi(options) {
       { path: '/fonts/delete', handler: guarded(fontsDeleteRoute) },
       { path: '/apps', handler: guarded(appsRoute) },
       { path: '/policies', handler: guarded(policiesRoute) },
+      { path: '/session/status', handler: guarded(sessionStatusRoute) },
+      { path: '/session/repair', handler: guarded(sessionRepairRoute) },
+      { path: '/session/preview', handler: guarded(sessionPreviewRoute) },
+      { path: '/session/stop', handler: guarded(sessionStopRoute) },
+      { path: '/foreground-sound', handler: guarded(foregroundSoundRoute) },
+      { path: '/foreground-sound/audio', handler: guarded(foregroundSoundAudioRoute) },
+      { path: '/foreground-sound/upload', handler: guarded(foregroundSoundUploadRoute) },
+      { path: '/plugin-status', handler: guarded(pluginStatusRoute) },
+      { path: '/browser/install', handler: guarded(browserInstallRoute) },
+      { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },
     ],
   };
 }

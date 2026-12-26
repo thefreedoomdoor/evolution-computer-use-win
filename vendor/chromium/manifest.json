@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "chromium-headless-shell",
+  "version": "159.0.8154.112",
+  "revision": "1739869",
+  "platform": "win64",
+  "entry": "win64-159.0.8154.112/chrome-headless-shell-win64/chrome-headless-shell.exe",
+  "entrySha256": "3447dd83b710b350a045daa0590ad126d1923840b6907d3e19b4965982e20c41",
+  "archiveSha256": "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
+  "archiveName": "chrome-headless-shell-win64.zip",
+  "sourceUrl": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-headless-shell-win64.zip",
+  "metadataUrl": "https://googlechromelabs.github.io/chrome-for-testing/159.0.8154.112.json",
+  "license": "vendor/chromium/LICENSE.headless_shell",
+  "sbom": "vendor/chromium/SBOM.json",
+  "builtAt": "2026-12-23",
+  "trimmed": "kept locales en-US.pak and zh-CN.pak only; removed hyphen-data and resources/accessibility"
+}

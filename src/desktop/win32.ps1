@@ -5,9 +5,14 @@
 # foreground stay theirs. Stdin closing is the only way this process ends.
 # With -Pipe it is foreground mode's helper instead: started as administrator, it talks over that pipe (see below).
 param([string]$Pipe = '', [string]$Key = '')
+# Session helpers started through the elevated launcher receive the hello key in their environment, not on a command line.
+if ([string]::IsNullOrEmpty($Key)) { $Key = $env:EVOCU_SESSION_HELLO_KEY }
+if (-not [string]::IsNullOrEmpty($env:EVOCU_SESSION_HELLO_KEY)) {
+    Remove-Item Env:EVOCU_SESSION_HELLO_KEY -ErrorAction SilentlyContinue
+}
 $ErrorActionPreference = 'Stop'
 
-Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition @'
+$win32Source = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -21,7 +26,7 @@ using System.Windows.Automation;
 using Accessibility;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
-public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } }
+public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } public bool covered { get; set; } public bool foreground { get; set; } }
 
 public static class Desk {
   /** Set by the PowerShell side for one input: where the drawn DSH cursor goes, and which window it follows. */
@@ -51,6 +56,8 @@ public static class Desk {
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] state);
@@ -76,6 +83,10 @@ public static class Desk {
   }
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint affinity);
+  [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int AssocQueryStringW(uint flags, uint str, string assoc, string extra, System.Text.StringBuilder output, ref uint length);
+  [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
@@ -105,6 +116,50 @@ public static class Desk {
   public static void Aware() { SetProcessDpiAwarenessContext(PER_MONITOR); SetThreadDpiAwarenessContext(PER_MONITOR); }
 
   public static long Foreground() { return GetForegroundWindow().ToInt64(); }
+  /** Keyboard focus of the foreground thread, without touching it. */
+  public static long Focus() {
+    var front = GetForegroundWindow();
+    if (front == IntPtr.Zero) return 0;
+    uint pid, thread = GetWindowThreadProcessId(front, out pid);
+    var info = new GUITHREADINFO(); info.cbSize = Marshal.SizeOf(info);
+    return GetGUIThreadInfo(thread, ref info) && info.hwndFocus != IntPtr.Zero ? info.hwndFocus.ToInt64() : 0;
+  }
+  public static bool CursorTo(int x, int y) { return SetCursorPos(x, y); }
+  /** AssocQueryString(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, extension, null): empty when Windows has no default program. */
+  public static string AssocExecutable(string file) {
+    string ext = System.IO.Path.GetExtension(file);
+    if (string.IsNullOrEmpty(ext)) return "";
+    uint len = 1024;
+    var buffer = new System.Text.StringBuilder((int)len);
+    int hr = AssocQueryStringW(0, 2, ext, null, buffer, ref len);
+    return hr == 0 ? buffer.ToString() : "";
+  }
+  /** IME conversion/open state of the foreground window's default IME, best effort; null when unavailable. */
+  public static int[] ImeState(long hwnd) {
+    if (hwnd == 0) return null;
+    try {
+      IntPtr ime = ImmGetDefaultIMEWnd(new IntPtr(hwnd));
+      if (ime == IntPtr.Zero) return null;
+      int conversion = SendClickToControl(ime, 0x283, (IntPtr)1, IntPtr.Zero).ToInt32();
+      int open = SendClickToControl(ime, 0x283, (IntPtr)5, IntPtr.Zero).ToInt32();
+      return new int[] { conversion, open };
+    } catch (Exception) { return null; }
+  }
+  public static bool SetImeState(long hwnd, int conversion, int open) {
+    if (hwnd == 0) return false;
+    try {
+      IntPtr ime = ImmGetDefaultIMEWnd(new IntPtr(hwnd));
+      if (ime == IntPtr.Zero) return false;
+      SendClickToControl(ime, 0x283, (IntPtr)2, new IntPtr(conversion));
+      SendClickToControl(ime, 0x283, (IntPtr)6, new IntPtr(open));
+      return true;
+    } catch (Exception) { return false; }
+  }
+  public static int[] DisplaySize() { return new int[] { GetSystemMetrics(0), GetSystemMetrics(1) }; }
+  public static uint DisplayAffinity(long hwnd) {
+    uint affinity;
+    return GetWindowDisplayAffinity(new IntPtr(hwnd), out affinity) ? affinity : 0;
+  }
 
   /**
    * Top-level windows a person could look at: visible, not a tool window, not cloaked, titled. Owned ones count: a
@@ -145,6 +200,7 @@ public static class Desk {
   public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
     Aware();
     var window = Live(hwnd);
+    bool covered = Covered(window);
     RECT c;
     GetClientRect(window, out c);
     if (c.R <= 0 || c.B <= 0) throw new Exception("the window has no client area");
@@ -159,8 +215,27 @@ public static class Desk {
           throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
         }
       }
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+      picture.covered = covered;
+      picture.foreground = GetForegroundWindow() == window;
+      return picture;
     }
+  }
+  /**
+   * True when another window sits on top of this one at its middle. A covered window may stop repainting (browsers do),
+   * so the picture can be older than the moment it was asked for; the caller says so instead of passing it off as live.
+   */
+  static bool Covered(IntPtr window) {
+    RECT r;
+    if (!GetClientRect(window, out r)) return false;
+    if (r.R <= 0 || r.B <= 0) return false;
+    var p = new POINT();
+    p.X = r.R / 2;
+    p.Y = r.B / 2;
+    if (!ClientToScreen(window, ref p)) return false;
+    var at = WindowFromPoint(p);
+    if (at == IntPtr.Zero) return false;
+    return GetAncestor(at, 2) != window;
   }
   /** The whole screen (every monitor), as foreground mode sees it; positions on it are screen positions from left, top. */
   public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
@@ -168,7 +243,10 @@ public static class Desk {
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     using (var full = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(left, top, 0, 0, full.Size);
-      return Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      // The whole screen is what is on it at this instant: nothing covers it and it is always live.
+      picture.foreground = true;
+      return picture;
     }
   }
   /** A process the helper cannot read the token of runs above it: as administrator, or protected. */
@@ -308,6 +386,7 @@ public static class Desk {
     RECT r; if (!GetWindowRect(w, out r)) return false;
     int width = r.R - r.L, height = r.B - r.T;
     parkedRects[hwnd] = r;
+    UiaTouchWindow(hwnd);
     int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77); // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
     // SWP_NOSIZE(1) | SWP_NOZORDER(4) | SWP_NOACTIVATE(16): move only, never steal the foreground.
     return SetWindowPos(w, IntPtr.Zero, vx - width - 100, vy - 100, 0, 0, 0x0001 | 0x0004 | 0x0010);
@@ -437,35 +516,19 @@ public static class Desk {
   }
 
   /**
-   * Posted key messages do not change the keyboard state a program reads for Ctrl, Shift and Alt, so for a
-   * combination that window's input state is shared for a moment and the modifiers set in it, then put back.
+   * Background-mode key press via pure PostMessage. Never attaches thread input or mutates global keyboard state,
+   * so the user's foreground keyboard is never disturbed. Modifier combinations require UIA, a child session, or L3.
    */
   public static void Key(long hwnd, int vk, int[] modifiers, int hold) {
+    if (modifiers != null && modifiers.Length > 0) {
+      throw new InvalidOperationException("MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND: background mode refuses modifier combinations to avoid attaching thread input or affecting the foreground user; use uia, session, or L3 foreground instead.");
+    }
     uint thread;
     var to = Focused(Live(hwnd), out thread);
-    uint me = GetCurrentThreadId();
-    bool shared = modifiers.Length > 0 && AttachThreadInput(me, thread, true);
-    var saved = new byte[256];
-    bool alt = Array.IndexOf(modifiers, 0x12) >= 0;
-    uint down = alt ? 0x104u : 0x100u, up = alt ? 0x105u : 0x101u;
-    try {
-      if (shared) {
-        GetKeyboardState(saved);
-        var state = (byte[])saved.Clone();
-        // Qt and others ask for the left key (VK_LCONTROL), not only the generic one.
-        foreach (var m in modifiers) { state[m] |= 0x80; state[Left(m)] |= 0x80; }
-        SetKeyboardState(state);
-      }
-      foreach (var m in modifiers) PostMessage(to, m == 0x12 ? 0x104u : 0x100u, new IntPtr(m), KeyBits(m, false));
-      PostMessage(to, down, new IntPtr(vk), KeyBits(vk, false));
-      if (hold > 0) Thread.Sleep(hold);
-      PostMessage(to, up, new IntPtr(vk), KeyBits(vk, true));
-      for (int i = modifiers.Length - 1; i >= 0; i--) PostMessage(to, modifiers[i] == 0x12 ? 0x105u : 0x101u, new IntPtr(modifiers[i]), KeyBits(modifiers[i], true));
-      // The program reads the state when it takes the messages, which is a moment later.
-      if (shared) Thread.Sleep(200);
-    } finally {
-      if (shared) { SetKeyboardState(saved); AttachThreadInput(me, thread, false); }
-    }
+    uint down = 0x100u, up = 0x101u;
+    PostMessage(to, down, new IntPtr(vk), KeyBits(vk, false));
+    if (hold > 0) Thread.Sleep(hold);
+    PostMessage(to, up, new IntPtr(vk), KeyBits(vk, true));
   }
 
   /** A minimized window back to its place, without activating it: the user keeps the focus. */
@@ -638,6 +701,7 @@ public static class Desk {
     int x = 0, y = 0, width = 0, height = 0;
     if (!box.IsEmpty) { x = (int)Math.Round(box.X); y = (int)Math.Round(box.Y); width = (int)Math.Round(box.Width); height = (int)Math.Round(box.Height); }
     row["x"] = x; row["y"] = y; row["width"] = width; row["height"] = height;
+    row["hasBounds"] = !box.IsEmpty;
     return row;
   }
 
@@ -673,15 +737,71 @@ public static class Desk {
 
   /** What a ref pointed at when it was last listed: enough to find the same control again after the tree shifted. */
   public class UiaIdent { public string automationId; public string name; public string role; }
-  /** ref → identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
+  /** ref -> identity from the last list, per window. A shifted tree keeps the ref valid by identity, not by path. */
   static readonly Dictionary<long, Dictionary<string, UiaIdent>> uiaIdentities = new Dictionary<long, Dictionary<string, UiaIdent>>();
-  /** Serializes the ref→identity map across the per-call STA workers: one abandoned on timeout may still be walking it. */
+  /** Serializes the ref->identity map across the per-call STA workers: one abandoned on timeout may still be walking it. */
   static readonly object uiaGate = new object();
   /** Circuit breaker: consecutive UIA timeouts per window, and a short cooldown once they pile up. */
   static readonly Dictionary<long, int> uiaTimeouts = new Dictionary<long, int>();
   static readonly Dictionary<long, DateTime> uiaCooldownUntil = new Dictionary<long, DateTime>();
   const int UiaTimeoutLimit = 2;
   const int UiaCooldownMs = 30000;
+  /** Global cap of timed-out UIA STA threads still stuck in a COM call; past it no new UIA thread is started. */
+  const int MaxHungUiaThreads = 4;
+  /** How many windows the per-hwnd UIA caches may hold; the least recently used ones are dropped first. */
+  const int UiaWindowLimit = 128;
+  static readonly List<long> uiaWindowOrder = new List<long>();
+  static int hungUiaThreads = 0;
+
+  sealed class UiaThreadState { public bool done; public bool hung; }
+
+  /** Marks a window as most recently used in the LRU order PruneStaleWindows trims. */
+  static void UiaTouchWindow(long hwnd) {
+    lock (uiaGate) {
+      uiaWindowOrder.Remove(hwnd);
+      uiaWindowOrder.Add(hwnd);
+    }
+  }
+
+  /** Drops every cached trace of one window. Caller holds uiaGate; true when anything was dropped. */
+  static bool UiaDropWindow(long hwnd) {
+    bool dropped = uiaWindowOrder.Remove(hwnd);
+    if (uiaIdentities.Remove(hwnd)) dropped = true;
+    if (uiaTimeouts.Remove(hwnd)) dropped = true;
+    if (uiaCooldownUntil.Remove(hwnd)) dropped = true;
+    if (parkedRects.Remove(hwnd)) dropped = true;
+    return dropped;
+  }
+
+  /**
+   * Drops entries for windows that no longer exist (IsWindow false) from uiaIdentities, uiaTimeouts,
+   * uiaCooldownUntil and parkedRects, then evicts least-recently-used windows beyond the 128-window cap.
+   * Called at the start of every Uia call so a long-running helper cannot accumulate handles forever.
+   */
+  public static int PruneStaleWindows() {
+    lock (uiaGate) {
+      int dropped = 0;
+      var seen = new HashSet<long>();
+      var candidates = new List<long>();
+      foreach (long hwnd in uiaWindowOrder) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaIdentities.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaTimeouts.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in uiaCooldownUntil.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in parkedRects.Keys) if (seen.Add(hwnd)) candidates.Add(hwnd);
+      foreach (long hwnd in candidates) {
+        if (!IsWindow(new IntPtr(hwnd))) {
+          if (UiaDropWindow(hwnd)) dropped += 1;
+        } else if (!uiaWindowOrder.Contains(hwnd)) {
+          uiaWindowOrder.Add(hwnd);
+        }
+      }
+      while (uiaWindowOrder.Count > UiaWindowLimit) {
+        UiaDropWindow(uiaWindowOrder[0]);
+        dropped += 1;
+      }
+      return dropped;
+    }
+  }
 
   static void UiaRemember(long hwnd, string refPath, string automationId, string name, string role) {
     lock (uiaGate) {
@@ -798,7 +918,21 @@ public static class Desk {
       }
       else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
       else if (op == "select") ((SelectionItemPattern)pattern).Select();
-      else if (op == "toggle") ((TogglePattern)pattern).Toggle();
+      else if (op == "toggle") {
+        int toggleNative = 0; bool toggleNativeControl = false;
+        try {
+          toggleNative = now.NativeWindowHandle;
+          var toggleType = now.ControlType;
+          toggleNativeControl = toggleType == ControlType.CheckBox || toggleType == ControlType.Button;
+        } catch (Exception) { }
+        // A windowed checkbox/button: WinForms CheckBox has no native UIA peer for TogglePattern; its Toggle() is the
+        // UIA MSAA proxy (MS.Internal.AutomationProxies.WindowsButton.Invoke) calling SetFocus + SendInput. On a
+        // non-input desktop (WinSta0\exebox-*, foreground 0) SendInput fails and Toggle() throws InvalidOperationException
+        // 0x80131509. BM_CLICK is a window message: it toggles on any desktop without raising the window or moving focus.
+        // Controls without their own window fall back to TogglePattern.
+        if (toggleNative != 0 && toggleNativeControl) SendClickToControl(new IntPtr(toggleNative), 0x00F5, IntPtr.Zero, IntPtr.Zero);
+        else ((TogglePattern)pattern).Toggle();
+      }
       else if (op == "expand") ((ExpandCollapsePattern)pattern).Expand();
       else if (op == "collapse") ((ExpandCollapsePattern)pattern).Collapse();
       else ((ScrollItemPattern)pattern).ScrollIntoView();
@@ -808,9 +942,9 @@ public static class Desk {
     long foregroundAfter = 0;
     try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
     bool focusStolen = foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd;
-    // Invoke has a background-safe path (BM_CLICK / MSAA above); guard only its InvokePattern fallback. Other patterns
-    // (select/toggle/expand…) have no safe substitute — they still run, but report if they raised the window.
-    if (op == "invoke" && focusStolen) {
+    // Invoke and toggle have a background-safe path for windowed controls (BM_CLICK / MSAA above); guard only their
+    // pattern fallbacks. Other patterns (select/expand...) have no safe substitute -- they still run, but report.
+    if ((op == "invoke" || op == "toggle") && focusStolen) {
       throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;
@@ -929,7 +1063,10 @@ public static class Desk {
     Dictionary<string, object> result = null;
     Exception failure = null;
     string kind = op == null ? "" : op;
+    PruneStaleWindows();
+    UiaTouchWindow(hwnd);
     lock (uiaGate) {
+      if (hungUiaThreads >= MaxHungUiaThreads) throw new Exception("UIA \u5168\u5C40\u6EDE\u7559\u7EBF\u7A0B\u5DF2\u8FBE\u4E0A\u9650\uFF08" + MaxHungUiaThreads + " \u4E2A\uFF09\uFF0C\u4E0D\u518D\u65B0\u5EFA UIA \u7EBF\u7A0B\uFF1B\u6539\u7528 desktop shot \u770B\u622A\u56FE\u3001\u6309\u50CF\u7D20\u64CD\u4F5C\u3002");
       DateTime until;
       if (uiaCooldownUntil.TryGetValue(hwnd, out until)) {
         if (DateTime.UtcNow < until) {
@@ -939,9 +1076,16 @@ public static class Desk {
         uiaCooldownUntil.Remove(hwnd);
       }
     }
+    UiaThreadState threadState = new UiaThreadState();
     Thread worker = new Thread(delegate() {
       try { SetThreadDpiAwarenessContext(new IntPtr(-4)); result = UiaWork(hwnd, kind, refPath, value, max); }
       catch (Exception error) { failure = error; }
+      finally {
+        lock (uiaGate) {
+          threadState.done = true;
+          if (threadState.hung) hungUiaThreads -= 1;
+        }
+      }
     });
     worker.IsBackground = true;
     worker.SetApartmentState(ApartmentState.STA);
@@ -950,6 +1094,7 @@ public static class Desk {
     int joinMs = kind == "wait" ? (max <= 0 ? 5000 : (max > 10000 ? 10000 : max)) + 2000 : UiaTimeoutMs;
     if (!worker.Join(joinMs)) {
       lock (uiaGate) {
+        if (!threadState.done) { threadState.hung = true; hungUiaThreads += 1; }
         int count; uiaTimeouts.TryGetValue(hwnd, out count); count += 1; uiaTimeouts[hwnd] = count;
         if (count >= UiaTimeoutLimit) uiaCooldownUntil[hwnd] = DateTime.UtcNow.AddMilliseconds(UiaCooldownMs);
       }
@@ -962,6 +1107,22 @@ public static class Desk {
   }
 }
 '@
+$precompiled = $false
+$nativeLoader = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts\native-loader.ps1'
+try {
+  if ([IO.File]::Exists($nativeLoader)) {
+    . $nativeLoader
+    if (Get-Command Import-PackagedHelper -ErrorAction SilentlyContinue) {
+      $precompiled = [bool](Import-PackagedHelper -Name win32 -Source $win32Source -Root (Split-Path -Parent $nativeLoader))
+    }
+  }
+} catch {
+  [Console]::Error.WriteLine('Precompiled win32 unavailable: ' + $_.Exception.Message + ' Falling back to source.')
+  $precompiled = $false
+}
+if (-not $precompiled) {
+  Add-Type -ReferencedAssemblies System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition $win32Source
+}
 
 [Desk]::Aware()
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -1102,6 +1263,8 @@ public static class Sign {
   static HookProc hook;
   static IntPtr target = IntPtr.Zero;
   static bool active;
+  /** Whether the full-screen edge glow is drawn with a windowless sign; the sub-session banner turns it off. */
+  static bool showGlow = true;
   static string name = "", hint = "", stopText = "", stoppedText = "";
   /** Where the button is on the capsule, for the click; empty once the agent has been stopped. */
   static Rectangle button = Rectangle.Empty;
@@ -1443,6 +1606,7 @@ public static class Sign {
     h["signPosition"] = stylePosition; h["signAlign"] = styleAlign;
     h["signWidth"] = styleWidth; h["signHeight"] = styleHeight;
     h["signVisible"] = active;
+    h["signGlow"] = glow != null && glow.Visible;
     h["cursorVisible"] = pointerVisible;
     var cursor = new Hashtable();
     cursor["x"] = pointerBounds.X; cursor["y"] = pointerBounds.Y; cursor["width"] = pointerBounds.Width; cursor["height"] = pointerBounds.Height;
@@ -1521,6 +1685,12 @@ public static class Sign {
   /** A soft blue glow with rounded corners just around the window; kept just above it, so under whatever covers it. */
   static void Follow() {
     FollowPointer();
+    if (!showGlow) {
+      if (glow.Visible) glow.Hide();
+      glowAt = Rectangle.Empty;
+      if (active && target == IntPtr.Zero) SetWindowPos(capsule.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+      return;
+    }
     RECT r;
     int spread = S(9);
     // No window: foreground mode, where the agent has the whole screen; the glow runs just inside its edge.
@@ -1607,15 +1777,17 @@ public static class Sign {
     capsule.BeginInvoke(work);
   }
 
-  public static void Show(long hwnd, string who, string help, string stop, string stopped, string styleJson) {
+  public static void Show(long hwnd, string who, string help, string stop, string stopped, string styleJson, bool withGlow) {
     OnUi(delegate {
       fade.Stop();
       var next = new IntPtr(hwnd);
+      showGlow = withGlow;
       if (next != target) { glow.Hide(); glowAt = Rectangle.Empty; target = next; }
+      if (!showGlow) { glow.Hide(); glowAt = Rectangle.Empty; }
       if (next != pointerTarget) { if (pointerVisible) HidePointer(); pointerTarget = next; }
       if (pointerVisible) { pointerFade.Stop(); pointerFade.Start(); }
       // Set every time: the elevated helper's first sign is on the whole screen, which is no change from where it starts.
-      glow.TopMost = target == IntPtr.Zero;
+      glow.TopMost = target == IntPtr.Zero && showGlow;
       name = who; hint = help; stopText = stop; stoppedText = stopped;
       ApplyStyle(styleJson);
       if (!active) lastEscape = 0;
@@ -1642,7 +1814,9 @@ public static class Sign {
       if ($a.style -is [string]) { $styleJson = [string]$a.style }
       else { $styleJson = ConvertTo-Json -InputObject $a.style -Compress -Depth 8 }
     }
-    [Sign]::Show([long]$a.hwnd, [string]$a.text, [string]$a.hint, [string]$a.stop, [string]$a.stopped, $styleJson)
+    $withGlow = $true
+    if ($null -ne $a.glow) { $withGlow = [bool]$a.glow }
+    [Sign]::Show([long]$a.hwnd, [string]$a.text, [string]$a.hint, [string]$a.stop, [string]$a.stopped, $styleJson, $withGlow)
   } else { [Sign]::Hide() }
   return @{}
 }
@@ -1814,6 +1988,59 @@ function UseCursor([long]$hwnd) {
   [Desk]::CursorSink = [Action[int,int]]{ param($x, $y) [Sign]::Cursor([Desk]::CursorHwnd, [int]$x, [int]$y) }
 }
 
+function ConvertTo-SafeUrlArgument([string]$Url) {
+  # Browser executables receive the URL on their command line. Accept only http(s) URLs without whitespace or
+  # control characters, then quote and escape the URL as one Windows argument so it cannot split into extra
+  # browser switches (for example --disable-web-security).
+  if ([string]::IsNullOrEmpty($Url)) { throw 'url required' }
+  if ($Url -notmatch '^https?://') { throw 'url must start with http:// or https://' }
+  if ($Url -match '[\s\p{Cc}]') { throw 'url cannot contain whitespace or control characters' }
+  $escaped = [regex]::Replace($Url, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
+}
+
+function Open-IsolatedSessionUrl([string]$Url) {
+  $urlArg = ConvertTo-SafeUrlArgument $Url
+  # Use the user's default browser with a child-session-only profile so Chromium cannot hand the URL off to
+  # the user's existing main-desktop browser through its cross-session singleton pipe.
+  try {
+    $progId = ''
+    try {
+      $progId = [string](Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice' -ErrorAction Stop).ProgId
+    } catch {}
+    $kind = ''
+    if ($progId -match '(?i)edge') { $kind = 'edge' }
+    elseif ($progId -match '(?i)chrome') { $kind = 'chrome' }
+    elseif ($progId -match '(?i)brave') { $kind = 'brave' }
+    elseif ($progId -match '(?i)firefox') { $kind = 'firefox' }
+    if (-not $kind) { return @{} }
+    $pf = [Environment]::GetFolderPath('ProgramFiles')
+    $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    if ($kind -eq 'edge') {
+      $exes = @((Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'), (Join-Path $pf 'Microsoft\Edge\Application\msedge.exe'))
+    } elseif ($kind -eq 'chrome') {
+      $exes = @((Join-Path $pf 'Google\Chrome\Application\chrome.exe'), (Join-Path $pf86 'Google\Chrome\Application\chrome.exe'))
+    } elseif ($kind -eq 'brave') {
+      $exes = @((Join-Path $pf 'BraveSoftware\Brave-Browser\Application\brave.exe'), (Join-Path $pf86 'BraveSoftware\Brave-Browser\Application\brave.exe'))
+    } else {
+      $exes = @((Join-Path $pf 'Mozilla Firefox\firefox.exe'), (Join-Path $pf86 'Mozilla Firefox\firefox.exe'))
+    }
+    $exe = $exes | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $exe) { return @{} }
+    $profileDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('evolution-computer-use\session-browser\' + $kind)
+    New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+    $quotedProfile = '"' + $profileDir + '"'
+    if ($kind -eq 'firefox') {
+      $start = @{ FilePath = [string]$exe; ArgumentList = @('-profile', $quotedProfile, '-no-remote', $urlArg) }
+    } else {
+      $start = @{ FilePath = [string]$exe; ArgumentList = @(('--user-data-dir=' + $quotedProfile), '--no-first-run', '--no-default-browser-check', '--new-window', $urlArg) }
+    }
+    Start-Process @start
+    return @{ isolated = $true }
+  } catch { return @{} }
+}
+
 function Run($op, $a) {
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
@@ -1828,7 +2055,15 @@ function Run($op, $a) {
       Start-Process "shell:AppsFolder\$($a.appId)"; return @{}
     }
     # ShellExecute: the browser fetches the page itself; no synthetic keys into Chromium.
-    'url' { Start-Process -FilePath ([string]$a.url); return @{} }
+    'url' {
+      $url = [string]$a.url
+      $null = ConvertTo-SafeUrlArgument $url
+      if ($a.isolated) {
+        $launched = Open-IsolatedSessionUrl $url
+        if ($launched.isolated) { return $launched }
+      }
+      Start-Process -FilePath $url; return @{}
+    }
     'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
     'click' { UseCursor([long]$a.hwnd); [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
     'scroll' { UseCursor([long]$a.hwnd); [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }
@@ -1844,6 +2079,53 @@ function Run($op, $a) {
       return [Desk]::Uia([long]$a.hwnd, [string]$a.op, [string]$a.ref, $value, [int]$a.max)
     }
     'openfile' { Start-Process -FilePath ([string]$a.file); return @{} }
+    # Read-only association lookup: a missing default program is a warning, not a reason to fail document opening.
+    'assoc' { return @{ executable = [Desk]::AssocExecutable([string]$a.file) } }
+    # Built-in document viewer fallback (plugin-managed WinForms window; no default program required).
+    'viewer' {
+      $script = [string]$a.script
+      $file = [string]$a.file
+      if (-not (Test-Path -LiteralPath $script)) { throw 'VIEWER_SCRIPT_MISSING' }
+      if (-not (Test-Path -LiteralPath $file)) { throw 'VIEWER_FILE_MISSING' }
+      $title = if ($a.title) { [string]$a.title } else { 'Evolution CU Viewer' }
+      $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+      $quote = {
+        param($v)
+        $s = [string]$v
+        $escaped = [regex]::Replace($s, '(\\*)"', '$1$1\"')
+        $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+        '"' + $escaped + '"'
+      }
+      $argList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (& $quote $script), '-File', (& $quote $file), '-Title', (& $quote $title))
+      Start-Process -FilePath $ps -ArgumentList $argList -WindowStyle Hidden
+      return @{}
+    }
+    # Snapshot the user's foreground environment for background-isolation and L3 restore checks.
+    'envstate' {
+      $front = [Desk]::Foreground()
+      $clip = $null
+      try { $clip = [Desk]::ClipGet() } catch { $clip = $null }
+      $ime = $null
+      try { $ime = [Desk]::ImeState($front) } catch { $ime = $null }
+      $devices = @()
+      try { $devices = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Status }) } catch { }
+      $audiodg = $false
+      try { $audiodg = [bool](Get-Process audiodg -ErrorAction SilentlyContinue) } catch { }
+      return @{ foreground = $front; focus = [Desk]::Focus(); cursor = @([Desk]::Cursor()); clipboard = @{ present = ($null -ne $clip); text = $clip }; ime = $ime; display = @([Desk]::DisplaySize()); audio = @{ devices = $devices; audiodg = $audiodg } }
+    }
+    'restorestate' {
+      $s = $a.state
+      if (-not $s) { throw 'RESTORE_STATE_MISSING' }
+      $frontOk = $true
+      if ($s.foreground) { $frontOk = [Desk]::Refocus([long]$s.foreground) }
+      $cursorOk = $false
+      if ($s.cursor -and $s.cursor.Count -ge 2) { $cursorOk = [Desk]::CursorTo([int]$s.cursor[0], [int]$s.cursor[1]) }
+      $clipOk = $true
+      if ($s.clipboard -and $s.clipboard.present) { $clipOk = [Desk]::ClipSet([string]$s.clipboard.text) }
+      $imeOk = $true
+      if ($s.ime -and $s.ime.Count -ge 2) { $imeOk = [Desk]::SetImeState([long]$s.foreground, [int]$s.ime[0], [int]$s.ime[1]) }
+      return @{ foreground = $frontOk; cursor = $cursorOk; clipboard = $clipOk; ime = $imeOk }
+    }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return @{} }
     # Clipboard: get reads the user's shared text, set replaces it, paste posts WM_PASTE to the window's focused control.
     'clipget' {
@@ -1884,8 +2166,11 @@ function Run($op, $a) {
 }
 
 while ($null -ne ($line = $reader.ReadLine())) {
-  $request = $line | ConvertFrom-Json
-  try { $reply = @{ id = $request.id; data = (Run $request.op $request.args) } }
+  $request = $null
+  try {
+    $request = $line | ConvertFrom-Json
+    $reply = @{ id = $request.id; data = (Run $request.op $request.args) }
+  }
   catch {
     # A failed C# static call arrives wrapped: PowerShell raises a MethodInvocationException whose message reads
     # "Exception calling "Uia" with "5" argument(s): "<the sentence the C# side threw>"". The model should see that
@@ -1896,7 +2181,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
       if ($null -eq $inner -or [string]::IsNullOrEmpty($inner.Message)) { break }
       $failure = $inner
     }
-    $reply = @{ id = $request.id; error = $failure.Message }
+    $reply = @{ id = if ($null -ne $request) { $request.id } else { $null }; error = $failure.Message }
   }
   # The sign's own thread writes its events to the same stream, so a line is written whole under one lock.
   $text = $reply | ConvertTo-Json -Compress -Depth 6
