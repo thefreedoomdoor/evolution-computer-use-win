@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "source": "bundled",
+  "version": "159.0.8154.112",
+  "profile": "D:\\evolution-computer-use\\artifacts\\acceptance-matrix\\中文路径\\浏览器配置",
+  "result": {
+    "out": "MATRIX OK",
+    "shotBytes": 7282,
+    "loc": "Matrix Smoke · http://127.0.0.1:8337/"
+  }
+}

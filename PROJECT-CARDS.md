@@ -1,4 +1,4 @@
-<!-- deep-ptc:project-cards v1 next=R22,F12,Q1,T21 -->
+<!-- deep-ptc:project-cards v1 next=R22,F12,Q1,T28 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
@@ -21,7 +21,7 @@
 
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=20 updated=2026-12-20T09:11:38.854Z -->
+<!-- card id=tasks kind=tasks rev=27 updated=2026-12-22T13:00:01.538Z -->
 
 - **T1** [dropped] 为 cyble 分支制定详细技术实现方案，并由子代理实现多 Agent 通过真实鼠标操作完成任务，允许真并行或伪并行。 — 用户认定 cyble（多 Agent 虚拟指针）已停止更新、属测试功能：A16 与 G9 余项作废。其间 UIA 目标已完成并验收：A20–A24 全部通过，代码已推 fork/feat/ui-automation（fdb8d55）。 (12/07)
 - **T2** [done] 在本对话引导为 evolution-computer-use 建立项目特点卡片：核实现有卡片与仓库约定，一次问清技术栈、 — 已建立 4 张已批准设置卡（技术栈、代码规范、系统与数据约束、协作与提交推送），共 21 条规则（R1–R21）。 (12/18)
@@ -43,6 +43,13 @@
 - **T18** [done] 查明并修复子会话预览窗口虽已显示但无法移动、无法关闭、无法缩放的问题，让拖动、缩放、关闭都可用。 (12/20)
 - **T19** [done] 查明并修复：v30 自绘 chrome 之后，子会话预览窗口仍无法移动、缩放、关闭。 (12/20)
 - **T20** [done] 修复子会话预览窗口 v31 的拖动状态不结束问题：鼠标左键松开后窗口应立即停止跟随鼠标。 (12/20)
+- **T21** [done] 把当前工作区的改动提交并推送到远端 fork。 (12/20)
+- **T22** [done] 按该分支审查文档的结论与优先级，修复它列出的 20 个问题（先 #1、#2、#4、#5、#6、#3，再 #7–#9 与 (12/20)
+- **T23** [done] 按用户要求执行 npm run build，把审查 20 项修复编译进 lib 产物。 (12/20)
+- **T24** [done] 按 branch-review-2-session-container-2026-12-20.md 的严重/中/低优先级 (12/21)
+- **T25** [done] 按用户授权执行 npm run build，把第二轮审查 15 项修复编译进 lib 产物。 (12/21)
+- **T26** [done] 查明并修复：子会话启动时用户启动项（如 QQ、微信、Steam 等）仍正常启动，启动项看护没有生效。 (12/22)
+- **T27** [done] 每次改完 src 后自动执行 npm run build 把修复编译进 lib，不再先征询用户确认；当前先把 v40 的 (12/22)
 
 
 ## 技术栈与实现边界

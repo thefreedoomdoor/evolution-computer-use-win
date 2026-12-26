@@ -1,0 +1,46 @@
+﻿start 20:14:13.213
+20:14:14.261 proc  sid=1 GameViewerHealthd.exe pid=8352 
+20:14:14.261 proc  sid=1 explorer.exe pid=16424 C:\WINDOWS\Explorer.EXE
+20:14:14.261 proc  sid=1 MCHOSE HUB.exe pid=7896 
+20:14:14.261 proc  sid=1 MCHOSE HUB.exe pid=23404 "C:\Program Files\MCHOSE HUB\MCHOSE HUB.exe" --type=gpu-process --user-data-dir="C:\Users\freezingcold\AppData
+20:14:14.261 proc  sid=1 MCHOSE HUB.exe pid=23248 
+20:14:14.261 proc  sid=1 MCHOSE HUB Notifier.exe pid=23768 
+20:14:14.261 proc  sid=1 MCHOSE HUB Agent.exe pid=23776 
+20:14:14.261 proc  sid=1 MCHOSE HUB Watcher.exe pid=23796 
+20:14:14.261 proc  sid=1 MCHOSE HUB.exe pid=24220 "C:\Program Files\MCHOSE HUB\MCHOSE HUB.exe" --type=renderer --user-data-dir="C:\Users\freezingcold\AppData\Ro
+20:14:14.261 proc  sid=1 WeChat.exe pid=25100 "C:\Program Files\Tencent\WeChat\WeChat.exe" -autorun
+20:14:14.261 proc  sid=1 Ditto.exe pid=26184 "D:\Program Files\Ditto\Ditto.exe" 
+20:14:14.261 proc  sid=1 GameViewer.exe pid=10764 --auto-run source=explorer.exe 4B6671A6-B8EA-4597-A9B7-3EFA8575855F
+20:14:14.261 proc  sid=1 gitport-github.exe pid=28136 "E:\download\gitport\gitport-github.exe" -tray
+20:14:14.261 proc  sid=1 magpie.exe pid=23052 "D:\magpie\magpie.exe" tray
+20:14:14.261 proc  sid=1 magpie-bun.exe pid=29532 C:\Users\freezingcold\.cache\magpie\bun\1.5.0\magpie-bun.exe run --preload C:\Users\freezingcold\.cache\magpie
+20:14:14.261 proc  sid=1 QQ.exe pid=40844 "C:\Program Files\Tencent\QQNT\QQ.exe" --relaunch /background
+20:14:14.261 proc  sid=1 QQ.exe pid=29780 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=gpu-process --user-data-dir="C:\Users\freezingcold\AppData\Roami
+20:14:14.261 proc  sid=1 QQ.exe pid=38852 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=utility --utility-sub-type=network.mojom.NetworkService --lang=z
+20:14:14.261 proc  sid=1 QQ.exe pid=38124 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=renderer --user-data-dir="C:\Users\freezingcold\AppData\Roaming\
+20:14:14.261 proc  sid=1 steam.exe pid=38568 "C:\Program Files (x86)\Steam\steam.exe" 
+20:14:14.261 proc  sid=1 QQ.exe pid=23496 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=ppapi --lang=zh-CN --device-scale-factor=1 --ppapi-antialiased-t
+20:14:14.261 proc  sid=1 QQ.exe pid=35436 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=utility --utility-sub-type=audio.mojom.AudioService --lang=zh-CN
+20:14:14.261 proc  sid=1 GameViewerServer.exe pid=18792 
+20:14:16.116 GUARD sid=1 powershell.exe pid=37696 C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -
+20:14:20.129 HOST  sid=1 powershell.exe pid=34012 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File D:\evolution-computer-use\scripts
+20:14:27.334 proc  sid=3 explorer.exe pid=10508 C:\WINDOWS\Explorer.EXE
+20:14:28.082 proc  sid=1 powershell.exe pid=13340 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:\evolution-computer-use\scripts\chil
+20:14:29.254 proc  sid=3 GameViewerServer.exe pid=37860 
+20:14:35.066 proc  sid=3 MCHOSE HUB Launcher.exe pid=17164 
+20:14:35.488 proc  sid=3 MCHOSE HUB.exe pid=36924 
+20:14:39.188 proc  sid=3 MCHOSE HUB.exe pid=31772 "C:\Program Files\MCHOSE HUB\MCHOSE HUB.exe" --type=gpu-process --user-data-dir="C:\Users\freezingcold\AppData
+20:14:53.989 proc  sid=3 steam.exe pid=28328 "C:\Program Files (x86)\Steam\steam.exe" -silent
+20:14:55.020 proc  sid=3 WeChat.exe pid=36136 "C:\Program Files\Tencent\WeChat\WeChat.exe" -autorun
+20:14:57.099 proc  sid=3 Ditto.exe pid=24500 "D:\Program Files\Ditto\Ditto.exe" 
+20:15:03.114 proc  sid=3 QQ.exe pid=24488 "C:\Program Files\Tencent\QQNT\QQ.exe" /background
+20:15:03.488 proc  sid=3 QQ.exe pid=30692 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=gpu-process --user-data-dir="C:\Users\freezingcold\AppData\Roami
+20:15:03.488 proc  sid=3 QQ.exe pid=38288 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=utility --utility-sub-type=network.mojom.NetworkService --lang=z
+20:15:03.488 proc  sid=3 QQ.exe pid=13900 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=renderer --user-data-dir="C:\Users\freezingcold\AppData\Roaming\
+20:15:04.615 proc  sid=3 QQ.exe pid=32244 "C:\Program Files\Tencent\QQNT\QQ.exe" --type=renderer --user-data-dir="C:\Users\freezingcold\AppData\Roaming\
+20:15:13.847 proc  sid=3 MCHOSE HUB Watcher.exe pid=9172 "C:\Program Files\MCHOSE HUB\MCHOSE HUB Watcher.exe" 
+20:15:22.362 proc  sid=1 steam.exe pid=3900 "C:\Program Files (x86)\Steam\steam.exe" 
+20:15:26.296 proc  sid=3 GameViewer.exe pid=14040 "C:\Program Files\NetEase\GameViewer\GameViewer.exe" --auto-run
+20:15:26.634 proc  sid=3 GameViewer.exe pid=38184 --auto-run source=explorer.exe 4B6671A6-B8EA-4597-A9B7-3EFA8575855F
+job: POST err: 远程服务器返回错误: (502) 错误的网关。
+done 20:15:29.580

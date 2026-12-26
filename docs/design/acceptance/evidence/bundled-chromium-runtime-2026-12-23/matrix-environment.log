@@ -1,0 +1,9 @@
+os=Microsoft Windows NT 10.0.26200.0
+user=DESKTOP-NPMBI7C\thefreedomdoor
+elevated=False
+screens=1
+screen=\\.\DISPLAY1 2560x1440
+dpi=96
+vbox=False
+windows_sandbox=False
+docker_daemon=unavailable

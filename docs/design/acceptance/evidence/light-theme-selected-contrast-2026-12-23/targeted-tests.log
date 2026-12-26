@@ -1,0 +1,39 @@
+✔ exposes the DSH plugin identity (1.6661ms)
+✔ bridgeConfig wires the bundled CLI as an MCP stdio server (0.5988ms)
+✔ bridgeConfig passes desktopMode through to the MCP server (0.2124ms)
+✔ bridgeConfig turns lazy tools on by default, and off when asked (0.1499ms)
+✔ managerConfig declares the MCP server for the new connector registry (0.2297ms)
+✔ 帧率为 0 时点「打开预览」只提示、不发 /session/preview 请求 (15.9127ms)
+✔ 预览帧率与共享下拉的选项都显式带主题背景和文字色，不再白底白字 (2.126ms)
+✔ 帧率为 30 时点「打开预览」正常发请求并同步按钮与提示 (1.9876ms)
+✔ 预览收到 not-running 时复位为「打开预览」并保留错误提示 (1.7515ms)
+✔ 预览已打开后点「关闭预览」收到 not-running 也不卡在「关闭预览」 (3.0521ms)
+✔ not-running 缺少 message 时回退到通用错误文案 (1.8432ms)
+✔ 预览请求网络失败时保留错误提示且按钮不变成「关闭预览」 (1.6643ms)
+✔ 没有运行中的子会话时点「打开预览」先弹确认框，点「否」只关闭消息框、不发请求 (1.8895ms)
+✔ 没有运行中的子会话时确认「是」才请求预览，之后关闭预览会通知服务端关闭预览会话 (2.107ms)
+✔ 从后台切到子会话模式时重新查询状态，预览不再误弹确认框 (2.4312ms)
+✔ 切到子会话模式后仍没有运行中的子会话时，打开预览仍先弹确认框 (2.3152ms)
+✔ 首次环境检查还在进行时「打开预览」禁用、不弹确认框，检查到运行中后可直接打开预览 (1.4816ms)
+✔ 确认框弹出后才查清有运行中的子会话：自动收起确认框并直接打开预览 (1.3843ms)
+✔ 提示音监听：首次拉取只建立基线，不重放已有 cue，之后只播新 cue (2.9232ms)
+✔ 提示音监听：首次没有 cue 时基线为 0，之后出现的新 cue 正常播放 (1.3689ms)
+✔ 提示音监听：多标签页共享 localStorage 时同一个 cue 只播放一次，同 id 的新 cue 不被旧 ack 吞掉 (3.0543ms)
+✔ 提示音监听：play 失败不消耗 ack，下一次轮询重试并最终播放，成功后写入 done (3.0307ms)
+✔ 提示音监听：已打开页面 lastId 较大时仍接受服务端回退序号的新 cue (2.8628ms)
+✔ 提示音监听：多标签页用 navigator.locks 串行化 ack，同时看到同一个 cue 只播放一次 (4.5214ms)
+✔ 提示音监听：一个标签页 play 失败释放占位，另一个标签页下一次轮询能补播 (2.1345ms)
+✔ 提示音监听：静音时只推进基线不播放，重新开启后只播更新的 cue (1.2582ms)
+✔ 电脑操作模式：/read 的 runtimeMode 与保存值不同时提示「已保存，下次启动生效」 (1.9699ms)
+✔ 电脑操作模式：/set 返回 transport=saved-only 时提示已保存与超时原因，同模式可再次点击重试 (1.7387ms)
+✔ 电脑操作模式：transport=control 切换成功后清除待生效提示并选中新模式 (1.5177ms)
+✔ 设置页选中态文字取页面底色，浅色主题下不会黑底黑字 (0.6961ms)
+ℹ tests 30
+ℹ suites 0
+ℹ pass 30
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 243.287
+NODE_TEST_EXIT=0

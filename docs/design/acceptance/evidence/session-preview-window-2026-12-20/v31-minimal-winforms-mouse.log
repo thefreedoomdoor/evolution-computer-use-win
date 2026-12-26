@@ -1,0 +1,6 @@
+move None {X=192,Y=119}
+down Left {X=192,Y=119}
+move Left {X=192,Y=119}
+move Left {X=252,Y=169}
+up Left
+move None {X=252,Y=169}

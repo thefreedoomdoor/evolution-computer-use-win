@@ -1,0 +1,22 @@
+{
+  "checkedAt": "2026-12-22T20:59:22.3027911+08:00",
+  "buildLogTail": " | BUILD_EXIT=0 | ",
+  "nodeCheckComputer": 0,
+  "nodeCheckGuard": 0,
+  "computerHasChildSessionId": true,
+  "computerHasLogoffOrphan": true,
+  "guardStartedAfterConnect": true,
+  "guardHas180000": true,
+  "files": [
+    {
+      "path": "D:\\evolution-computer-use\\lib\\computer.js",
+      "bytes": 61151,
+      "modified": "2026-12-22T20:58:49.8725971+08:00"
+    },
+    {
+      "path": "D:\\evolution-computer-use\\lib\\desktop\\sessionStartupGuard.js",
+      "bytes": 21535,
+      "modified": "2026-12-22T20:58:49.8570244+08:00"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+setDesktopMode: ok
+init ok= true
+selftest ok= true items= 7 warnings= 0
+environment passed Node v24.21.0 · win32/x64 · dataDir 可写 · 自测目录 C:\Users\FREEZI~1\AppData\Local\Temp\evocu-real-selftest-IVlvcG\selftest
+browser-local passed 本地页面 http://127.0.0.1:10244/ 打开、输入、点击、回读均正确（#out = "HELLO SELFTEST 42"）。
+desktop-window passed 桌面诊断 13 项全部通过：左键、双击、右键、滚动、拖动、无点击移动、流式输入、非流式输入、快捷键、打开/关闭应用、打开/关闭文档。
+l3-auth passed L3 前台授权自测 8 项全部通过：提示音与视觉兜底、超时默认拒绝、授权后执行、会话级授权绑定、现场恢复、审计事件完整、安全桌面拒绝、现场快照失败拒绝。
+background-isolation passed 后台不干扰前台自测 3 项全部通过：环境快照字段完整、前后环境一致、浮层不污染截图（静态）。
+web-demo skipped 未开启 allowNetwork（默认离线），跳过真实网站流程。
+cleanup passed 临时 HTTP server 已关闭；没有残留的临时窗口进程；临时结果文件已删除；临时结果文件已删除；临时结果文件已删除

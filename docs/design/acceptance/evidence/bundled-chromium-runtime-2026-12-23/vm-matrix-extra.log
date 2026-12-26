@@ -1,0 +1,1 @@
+{"concurrency":{"ok":true,"ra":"Concurrent","rb":"Concurrent"},"crash":{"ok":true,"first":"Concurrent","second":"Concurrent","pid1":1248,"pid2":4012},"docviewer":{"ok":true,"warning":"系统没有为 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-doc-pnnxqs\\验收文档.txt 关联默认程序；已用插件内置查看器完成打开/关闭。","hasShot":true,"closeText":"已关闭 文档 的窗口。"}}

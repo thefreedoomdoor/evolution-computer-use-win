@@ -1,0 +1,19 @@
+status0 {
+  state: 'stopped',
+  binary: 'D:\\evolution-computer-use\\vendor\\chromium\\win64-159.0.8154.112\\chrome-headless-shell-win64\\chrome-headless-shell.exe',
+  source: 'bundled',
+  version: '159.0.8154.112'
+}
+result {
+  out: 'HELLO RUNTIME',
+  shot: 7355,
+  loc: 'Smoke · http://127.0.0.1:8147/'
+}
+status1 {
+  state: 'stopped',
+  binary: 'D:\\evolution-computer-use\\vendor\\chromium\\win64-159.0.8154.112\\chrome-headless-shell-win64\\chrome-headless-shell.exe',
+  source: 'bundled',
+  version: '159.0.8154.112'
+}
+close1 { closed: true, id: '23D757DDE165F9D4BE97374C1AD6A8A9' }
+close2 { closed: false, id: null }

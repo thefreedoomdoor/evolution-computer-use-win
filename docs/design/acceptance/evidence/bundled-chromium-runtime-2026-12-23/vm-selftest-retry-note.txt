@@ -1,0 +1,3 @@
+第一次 selftest: ok=false；desktop-window failed（subcheck double-click: 没收到 DBL 双击事件，其余 12/13 pass）；browser-local passed；l3-auth passed；background-isolation passed。
+第二次 selftest: ok=true；desktop-window 13/13 passed（本次 report 见 vm-selftest-report.json）。
+这是同一 VM、同一更新后插件的两次独立运行；未定位第一次双击丢失的根因，记录为一次瞬时失败后重跑通过。

@@ -1,0 +1,16 @@
+OS=Microsoft Windows 11 ?????? Insider Preview | Version=10.0.26340 | Build=26340
+ARCH=AMD64
+USER=PIIS20261220012\Administrator
+IS_ADMIN=True
+DPI=96
+SCREENS=\\.\DISPLAY1 1261x768 primary=True
+MEM_GB=8
+CPUS=4
+BROWSER_CANDIDATE=C:\Program Files\Microsoft\Edge\Application\msedge.exe | exists=False
+BROWSER_CANDIDATE=C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe | exists=False
+BROWSER_CANDIDATE=C:\Users\Administrator\AppData\Local\Microsoft\Edge\Application\msedge.exe | exists=False
+BROWSER_CANDIDATE=C:\Program Files\Google\Chrome\Application\chrome.exe | exists=False
+BROWSER_CANDIDATE=C:\Program Files (x86)\Google\Chrome\Application\chrome.exe | exists=False
+BROWSER_CANDIDATE=C:\Users\Administrator\AppData\Local\Google\Chrome\Application\chrome.exe | exists=False
+EDGE_APPX=
+FILES=win64-159.0.8154.112 ; LICENSE.headless_shell ; manifest.json ; NOTICE.md ; SBOM.json

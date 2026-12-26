@@ -1,0 +1,9 @@
+status {
+  state: 'ready',
+  source: 'bundled',
+  binary: 'D:\\evolution-computer-use\\vendor\\chromium\\win64-159.0.8154.112\\chrome-headless-shell-win64\\chrome-headless-shell.exe',
+  version: '159.0.8154.112'
+}
+verified 159.0.8154.112 D:\evolution-computer-use\vendor\chromium\win64-159.0.8154.112\chrome-headless-shell-win64\chrome-headless-shell.exe
+port 8075
+targets 1 about:blank

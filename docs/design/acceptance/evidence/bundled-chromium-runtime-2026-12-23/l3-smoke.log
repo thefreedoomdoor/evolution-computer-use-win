@@ -1,0 +1,4 @@
+timeout L3_AUTH_TIMEOUT [L3_AUTH_TIMEOUT] 授权超时（10ms），默认拒绝：click → notepad.exe · t · hwnd=1
+allowed user true { ok: true, detail: '前台窗口、焦点、鼠标、剪贴板与 IME 已恢复' }
+grant session-grant
+audit 20

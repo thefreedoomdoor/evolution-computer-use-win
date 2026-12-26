@@ -12,7 +12,7 @@
 - 网页操作，以及在 Windows 上的后台桌面操作。
 - `init` 生成的软件位置表：每个程序装在哪，加密保存，每次启动刷新，说「打开微信」不再需要你给路径。
 - 学会的操作是普通 JSON 文件：有版本、可修补、多个 Agent 之间可共享。
-- 一次安装 DSH 插件，同时装上 MCP 服务与设置界面；MCP 经官方连接器管理器（`@deepseek-ai/dsh-mcp-manager/server`）注册，会出现在 DSH「连接器 → 自定义 MCP 服务器」。一个 Node 进程、零第三方运行时依赖。
+- 一次安装 DSH 插件，同时装上 MCP 服务与设置界面；MCP 经官方连接器管理器（`@deepseek-ai/dsh-mcp-manager/server`）注册，会出现在 DSH「连接器 → 自定义 MCP 服务器」。Node 是唯一主运行时：一个 Node 进程加一个受管的内置 Chromium 子进程（随包内置、版本固定 159.0.8154.112、默认无头），不需要另装浏览器。
 
 ## 目录
 
@@ -40,14 +40,14 @@
 | 能力 | 说明 |
 | --- | --- |
 | **学一次，之后重放** | 一次成功的操作流程被存成操作文件；下次直接执行，修补时更新同一个文件。 |
-| **网页操作** | 11 个 `page_*` 工具驱动独立配置下的 Edge 或 Chrome，Agent 用自己的登录态，不碰你的浏览器。 |
+| **网页操作** | 11 个 `page_*` 工具驱动随包内置的 Chromium 无头浏览器（版本固定 159.0.8154.112，默认无头）与独立 profile，Agent 用自己的登录态，不碰你的浏览器；完全内置 CDP。系统 Edge/Chrome 只有显式 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 时才作为兜底。 |
 | **后台桌面操作** | Agent 只看一个窗口的截图，输入直接投给那个窗口。你的鼠标、焦点、剪贴板都不受影响；被其它窗口遮住的窗口照样能读、能点。 |
 | **子会话容器（session 模式）** | 在 Windows 子会话的独立桌面上用真实输入操作，不占主桌面的鼠标键盘。设置页先做环境探测，缺项可一键修复（需用户确认）；是否可用以 `/session/status` 的诊断为准。 |
 | **工作时看得见** | Agent 在这台电脑上操作期间，屏幕顶部有一条横幅写着「DSH正在操作{app}」并带「停下」按钮。文字、大小、位置、颜色、字体、排版都可以改。 |
 | **每个动作都有理由** | 思考浮窗左边还有一块审计浮窗，逐条列出点击、滚动、双击、右键、键盘组合、开关程序与截图，后面跟着 Agent 给这一步的理由；同样的记录还会按天写进审计文件。 |
 | **按应用的前后台策略** | 可以只让某个程序走前台，其余仍留在后台。窗口选择器帮你填好规则，后台规则还能让这个程序不再需要整屏截图。 |
 | **知道你程序在哪** | `init` 扫开始菜单、App Paths、卸载表与 Program Files，结果加密存进 `apps-index.enc`，每次 DSH 启动刷新。`打开微信` 不再需要你提供路径。 |
-| **第一次启动就自测** | 第一次启动会先用浏览器工具跑一个本地页面，再在一块科幻 HUD 上做 13 项动作诊断：左键、双击、右键、滚动、拖动、无点击移动、流式与非流式输入、键盘快捷键、打开/关闭应用、打开/关闭文档。随后写下 `init-report.json` 和一份带逐项矩阵与截图的 `.md`。随时可以 `evolution-computer-use-win init` 重跑。 |
+| **第一次启动就自测** | 第一次启动会先用内置 Chromium 的浏览器工具跑一个本地页面（浏览器流程不得跳过，内置 Chromium 缺失时记失败并给修复建议），再在一块科幻 HUD 上做 13 项动作诊断：左键、双击、右键、滚动、拖动、无点击移动、流式与非流式输入、键盘快捷键、打开/关闭应用、打开/关闭文档。打开文档没有默认关联程序时只记 warning，并用内置查看器回退，不判失败。随后写下 `init-report.json` 和一份带逐项矩阵与截图的 `.md`。随时可以 `evolution-computer-use-win init` 重跑。 |
 | **一次安装，两半都有** | 装 DSH 插件时同时注册 stdio MCP 服务与设置界面，不需要再装配套插件；MCP 经 `@deepseek-ai/dsh-mcp-manager/server` 声明，因此会出现在 DSH「连接器 → 自定义 MCP 服务器」。 |
 | **常用桌面原语齐全** | 除截图/点击/输入外，后台 `desktop` 还提供：`uia`（读控件、invoke/setValue/select/toggle/expand/collapse/scrollIntoView/getText/wait）、`inspect` / `inspect_window`、`clipboard` / `paste`、`displays`（显示器几何）、`registry`（只读注册表）、`prockill`（结束进程，拒绝系统关键进程）、`notify`（系统通知）、`waitfor`（等窗口出现），以及 `batch` 一次调用多步。 |
 | **省 token 的可调项** | 截屏长边可用 `EVOCU_IMAGE_EDGE`（256–2048，默认 1024）调整；`uia list` 最多列 500 个控件；`--lazy-tools` / `EVOCU_LAZY_TOOLS=1` 让工具清单先只出 `computer_use` 与 `desktop_mode`，调用后再展开全部（DSH 插件默认开启）。 |
@@ -58,11 +58,11 @@
 
 | 要求 | 说明 |
 | --- | --- |
-| **系统** | Windows 10 或 11。两部分都依赖它：找浏览器是在 Windows 安装目录里找 `msedge.exe` / `chrome.exe`，桌面控制也只有 Windows 版。 |
-| **Node.js** | 22.16.0 或更高。除本包以外不需要装任何东西。 |
-| **浏览器** | 默认安装在 Windows 上的 Microsoft Edge 或 Google Chrome。Agent 会用独立配置启动自己的实例。 |
+| **系统** | Windows 10 或 11。内置 Chromium 无头 shell 与桌面控制都只随 Windows 版提供。 |
+| **Node.js** | 22.16.0 或更高，是唯一主运行时。 |
+| **浏览器** | 不需要另装：插件自带固定版本的 Chromium 无头 shell（159.0.8154.112）和独立 profile。只有显式设置 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 时才用系统 Edge/Chrome 作为兜底。 |
 | **宿主** | **DeepSeek Harness**，需要支持插件。本项目本身就是一个 DSH 插件包：同一次安装同时加上设置页并注册自带的 MCP 服务。未适配其他 Agent 应用。 |
-| **权限** | 后台桌面操作不需要；前台模式需要管理员权限，会弹出 UAC。 |
+| **权限** | 后台桌面操作不需要；前台模式（L3）需要管理员权限，会弹出 UAC，并要求提示音 + 非抢焦点通知的 L3 授权。 |
 
 ## 安装
 
@@ -149,7 +149,7 @@ evolution-computer-use-win [init|serve|resume|routines|status|trace <export|dist
 | `--persist` | 关 | `trace visual` 把关键帧/补丁存进 audit 的 `shots/blobs` CAS。 |
 | `-h`、`--help` | | 打印用法。 |
 
-`EVOLUTION_CU_NO_AUTO_INIT=1` 会跳过服务启动时的自动扫描与自测；宿主想自己管理 `init` 时用。`EVOCU_IMAGE_EDGE`（256–2048）调全窗截图长边；`EVOCU_LAZY_TOOLS=1` 等同 `--lazy-tools`。
+`EVOLUTION_CU_NO_AUTO_INIT=1` 会跳过服务启动时的自动扫描与自测；宿主想自己管理 `init` 时用。`EVOCU_IMAGE_EDGE`（256–2048）调全窗截图长边；`EVOCU_LAZY_TOOLS=1` 等同 `--lazy-tools`。浏览器运行时相关：`EVOCU_CHROMIUM_ROOT` 指定内置 Chromium 的根目录（默认 `vendor/chromium`）；`EVOCU_BROWSER_ALLOW_SYSTEM=1` 才允许系统 Edge/Chrome 作为兜底；`EVOCU_BROWSER_HEADLESS=0` 仅预留给未来带窗口的 `headedEntry`（当前包只含 headless shell，不能打开可见窗口）；`EVOCU_BROWSER_PROXY`（也可用 `HTTPS_PROXY` 等）设置代理；`EVOCU_BROWSER_IGNORE_CERT_ERRORS=1` 忽略证书错误。
 
 **原生快路径。** `src/desktop/win32.ps1` 的 C# 源码首次加载时优先用 `scripts/native/wcu-win32-netfx.dll`：`scripts/native/manifest.json` 同时核对源码 `sourceHash` 与 DLL 的 SHA-256，源码改过或 DLL 缺失就自动回退 `Add-Type` 编译源码；`WCU_DISABLE_PRECOMPILED=1` 可强制走源码，`WCU_BACKEND_TRACE=1` 时 stderr 打一行 `precompiled=win32`。`scripts/build-native.ps1 -Check` 按同一份清单校验。同目录的 `wcu-session-netfx.dll` 也已接入：`scripts/child-session-host.ps1` 与 `scripts/child-session-launch.ps1` 经同一套 `scripts/native-loader.ps1`（`Import-PackagedHelper -Name session`）优先加载，源码哈希或 DLL SHA-256 不符（或 `WCU_DISABLE_PRECOMPILED=1`）时回退脚本内 `Add-Type`。
 
@@ -278,8 +278,27 @@ evolution-computer-use-win [init|serve|resume|routines|status|trace <export|dist
 | --- | --- | --- |
 | `off` | 什么都不做；不提供 `desktop` 工具。 | 不受影响。 |
 | `background` | 截取一个窗口并向它投递输入。 | 不受影响。你用电脑的同时 Agent 也能干活。 |
-| `foreground` | 整块屏幕，用真实的鼠标键盘。 | 跟着 Agent 走。需要管理员权限（UAC）。 |
+| `foreground` | 整块屏幕，用真实的鼠标键盘。 | 跟着 Agent 走。需要管理员权限（UAC），并经 L3 授权。 |
 | `session` | 在 Windows 子会话的独立桌面上用真实输入操作。 | 不受影响（不占主桌面键鼠）。 |
+
+`desktop_mode = off` 是关闭桌面控制，不算一个能力等级。
+
+### 能力分级（L0–L3）
+
+按对用户桌面的侵入性从低到高。缺省从 L0 开始，打不通再往下一级，并说明原因：
+
+| 级别 | 名称 | 能做什么 | 边界 |
+| --- | --- | --- | --- |
+| L0 | 专用与只读 | `page_*` 用内置无头 Chromium（CDP）操作网页；`desktop` 的 `windows` / `shot` / `uia list` 只读观察 | 不投输入、不改桌面、不需要授权。 |
+| L1 | 后台输入 | background 模式经窗口消息（`PostMessage`）向目标窗口投 click/type/scroll/UIA 动作；不抢焦点、不动鼠标、不改剪贴板 | 只对接受窗口消息的普通窗口有效；管理员权限程序（ELEVATED）与只认真实输入的工具包（Java/AWT/Swing、Tk、Chromium/Electron/Edge、WebView2、Qt、JavaFX）打不通。 |
+| L2 | 控件树 + 子会话 | 可访问程序用 UIA 控件树（invoke/setValue 等）；新开/无状态任务经用户 confirm 进 session 子会话容器，在独立 Windows 子会话里用真实输入，不占主桌面键鼠，可操作管理员权限程序 | 子会话需环境就绪、看不到主桌面已开窗口；UIA 无控件时无效。 |
+| L3 | 前台授权 | foreground 模式：整屏真实鼠标键盘 | 需用户确认进入；每个 L3 动作先提示音 + 非抢焦点通知授权，15 秒超时默认拒绝，绑定目标/动作/次数时长/一次性或会话级；执行后恢复现场；锁屏/UAC/安全桌面永远拒绝（`L3_SECURE_DESKTOP`）。 |
+
+**不保证任意软件都能后台成功。** L1/L2 都可能打不通（管理员权限、只认真实输入、UIA 无控件、子会话环境未就绪）；按能力矩阵说明降级原因、往下一级尝试或请用户同意，不能硬做。
+
+### L3 前台授权
+
+只有后台、控件树、专用浏览器与子会话都完不成、且确实必须真实前台输入时，才请用户同意进入前台模式（L3）。进入前先播放提示音，并用不抢焦点的通知请求授权；15 秒内没有答复按**超时默认拒绝**。授权绑定**目标、动作、次数与时长**，可授**一次性**或**会话级**。执行后**恢复用户现场**（前台窗口、焦点、鼠标、剪贴板、IME 等），**全程写入审计**。用户拒绝只让当前这一步失败，不改变全局模式；锁屏、UAC 等安全桌面永远拒绝。
 
 **子会话容器（`session` 模式）。** 这条路要求本机环境就绪。设置页的会话卡片先调 `GET /session/status` 显示诊断（`ready` 就绪 / `needs-repair` 需要修复 / `needs-restart` 需要重启 / `blocked` 不可用）和每一条发现；点「一键修复」并在页面内确认后，才 `POST /session/repair`（带 `confirm: true`，可能弹 UAC 或要求重启 Windows，UAC 取消或失败按接口返回原样提示，不会自动重启）。预览开关调 `POST /session/preview`（`visible`），预览帧率可选 0 / 30 / 60 / 120（0 = 不预览；30 / 60 / 120 随修复请求的 `frameRate` 提交）；「一键停下」调 `POST /session/stop`（`confirm: true`）。诊断不是 `ready` 时不要把它当可用。真机验收（2026-12-17）已实测通过：`setDesktopMode('session')` 拉起并复用了子会话，`open`/`shot`/`uia`/真实点击与输入均可用，审计轨迹带 `mode: "session"` 与 `sessionId`（详情见 `docs/design/acceptance/session-container-2026-12-17.md`）。当时探测仍报 `needs-restart`，唯一原因是与子会话无关的 Gaming Services 待改名的文件（CBS 与 Windows Update 的待重启键都已清空），环境实际已就绪；UAC 取消与 L2/L3 凭据梯度未实测。预览走共享内存帧缓冲（`Global\evocu_<id>_frames`，无 `SeCreateGlobalPrivilege` 时帧桥自动回退 `Local\`、跨会话不可见）：开启预览才映射，0 fps 即不预览、不分配映射，关闭预览或子会话断开时立即解除映射归还内存。
 
@@ -287,7 +306,7 @@ evolution-computer-use-win [init|serve|resume|routines|status|trace <export|dist
 
 1. Agent 只看一个窗口的截图。输入直接投给那个窗口，所以被别的窗口遮住也能操作。
 2. `open` 找程序的顺序：已开窗口（最小化的就地还原）→ 托盘图标 → 开始菜单。程序在运行但既没窗口也没托盘图标时不会再次启动，避免微信 4.x 开出第二份。
-3. 网页是例外：Chromium 会丢弃投递进去的 `WM_CHAR` / `WM_KEYDOWN`，所以往地址栏输入或在页面里点击都没反应。改用带 `url` 的 `open`：Agent 自己的浏览器经 CDP 在其它所有窗口之后打开。
+3. 网页是例外：Chromium 会丢弃投递进去的 `WM_CHAR` / `WM_KEYDOWN`，所以往地址栏输入或在页面里点击都没反应。改用带 `url` 的 `open`：Agent 自己的内置浏览器经 CDP 在其它所有窗口之后打开（无头，不占焦点）。
 4. 以管理员权限运行的程序，后台模式够不到。遇到这类程序请切前台。
 
 前台模式在整个会话里接管真实鼠标键盘，并把它操作的程序带到最前，回合结束后那个窗口仍在最前；只适合不接受其它方式的程序。
@@ -397,6 +416,7 @@ Agent 在回复或桌面工具报错里明确请用户「切到前台模式」�
 - **账号的权限就是操作的权限。** 账号能发消息、能评论，操作就能。把这类限制写进 Agent 的提示，并把会外发的步骤标成 `outward`。
 - **桌面控制看得见屏幕。** 开启期间，Agent 能读它打开的任意窗口，也能用这台电脑上已登录的账号。关掉并重启即可收回。
 - **浏览器配置就是凭据库。** 本机任何能读到 `<data>/browser/DevToolsActivePort` 的程序都能驱动已登录的浏览器。不要以同一个 Windows 用户运行不可信的程序。
+- **内置浏览器的运行时经过校验。** 内置 Chromium 的清单、入口 SHA-256 与归档 SHA-256 都会校验；缺失或校验失败会明确报错并给出修复建议，不会悄悄退回系统浏览器（只有显式 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 才允许系统 Edge/Chrome 兜底）。
 - **操作文件与代码相邻。** `script` 步骤在页面源下、以 Agent 的会话执行。跑别人分享的操作之前，先读一遍。
 - **审计记录会留下痕迹，但不记键入内容。** `audit/` 记下 Agent 动了哪个程序、点了哪里、给了什么理由与结果；键入的文本只写 `‹已隐去 N 字›`，`page_read`/`page_eval`/`inbox_read` 与 desktop `clipboard` 的结果只写 `‹内容已隐去 N 字，不入审计›`。默认保留 7 天；不想留截图就在设置里关掉；服务器停着的时候可以直接删掉整个目录。
 - **本机设置接口拒绝跨站写请求。** 设置页的写接口会检查 `Sec-Fetch-Site`/`Origin`，跨站 POST/DELETE（例如别的网页偷偷切桌面模式、传字体、删字体）一律 403。
@@ -420,11 +440,11 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 739 个用例（737 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+测试共 935 个用例（933 通过、2 跳过），覆盖 MCP 协议与懒加载、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
 
 ## 更新记录
 
-**未发布**：新增子会话容器（session 模式）接线与设置页面板（环境探测/修复、预览帧率、一键停止）；新增 `trace export` / `trace distill` / `trace visual` 与视觉差分 CAS；win32 helper 与子会话 host 预编译 DLL 快路径（源码指纹 + SHA-256，可回退 Add-Type）；新增“需要前台操作”提示音（`scripts/generate-foreground-sounds.mjs` 合成三种内置音，设置页可试听、调音量、上传自定义 WAV）；修复手工 MCP 项与插件 `serverName "evolution-computer-use"` 重名导致的设置页报错；修复隔离桌面下 UIA `toggle`（CheckBox/Button 改走 `BM_CLICK`）与会话生命周期清理（孤儿会话回收、并发 `startSession` 互斥、预览桥退出状态回收）。
+**未发布**：网页操作改用随包内置、版本固定的 Chromium 无头 shell（159.0.8154.112，独立 profile，默认无头，完全内置 CDP），系统 Edge/Chrome 仅显式 `EVOCU_BROWSER_ALLOW_SYSTEM=1` fallback；新增 L3 前台授权（提示音 + 非抢焦点通知、超时默认拒绝、绑定目标/动作/次数时长/一次性或会话级、执行后恢复现场、全程审计）；首次自测的浏览器流程不再跳过（缺失内置 Chromium 记失败），文档无默认程序时 warning 并回退内置查看器；新增子会话容器（session 模式）接线与设置页面板（环境探测/修复、预览帧率、一键停止）；新增 `trace export` / `trace distill` / `trace visual` 与视觉差分 CAS；win32 helper 与子会话 host 预编译 DLL 快路径（源码指纹 + SHA-256，可回退 Add-Type）；新增“需要前台操作”提示音（`scripts/generate-foreground-sounds.mjs` 合成三种内置音，设置页可试听、调音量、上传自定义 WAV）；修复手工 MCP 项与插件 `serverName "evolution-computer-use"` 重名导致的设置页报错；修复隔离桌面下 UIA `toggle`（CheckBox/Button 改走 `BM_CLICK`）与会话生命周期清理（孤儿会话回收、并发 `startSession` 互斥、预览桥退出状态回收）。
 
 **0.5.0**：新增后台桌面原语 `displays` / `registry` / `prockill` / `notify` / `waitfor`；`uia list` 上限 500、`uia` 文字优先；`EVOCU_IMAGE_EDGE` 可调截屏长边；懒加载工具 schema（`--lazy-tools` / `EVOCU_LAZY_TOOLS=1`，DSH 插件默认）；回放保护（`outward` 需 `confirm: true`、`window` 指纹校验）；隐私加固（审计键入/页面/信箱/剪贴板脱敏、`messages.jsonl` 加密与轮转）；设置接口跨站防护；浏览器端口文件只删陈旧文件；MCP 经 `@deepseek-ai/dsh-mcp-manager/server` 注册（可见于 DSH 连接器）；`peerDependencies` 覆盖预发布版本。
 

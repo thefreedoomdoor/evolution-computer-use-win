@@ -1,0 +1,7 @@
+已生成 Inno Setup 脚本：D:\evolution-computer-use\artifacts\installer-matrix\evolution-computer-use-win-0.5.0.iss
+
+未找到 Inno Setup 编译器 ISCC.exe（.iss 已生成：D:\evolution-computer-use\artifacts\installer-matrix\evolution-computer-use-win-0.5.0.iss）。
+请安装 Inno Setup 6 后重跑：
+  winget install --id JRSoftware.InnoSetup -e
+  或下载 https://jrsoftware.org/isdl.php
+也可以用 -IsccPath <ISCC.exe 的完整路径> 指定。

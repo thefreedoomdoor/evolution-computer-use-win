@@ -1,0 +1,315 @@
+{
+  "startedAt": "2026-12-23T09:46:34.500Z",
+  "finishedAt": "2026-12-23T09:47:11.756Z",
+  "ok": true,
+  "full": true,
+  "scan": {
+    "ok": true,
+    "mode": "full",
+    "apps": 131,
+    "dirsScanned": 173,
+    "exeFound": 74,
+    "durationMs": 4926,
+    "indexFile": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\apps-index.enc"
+  },
+  "selftest": {
+    "startedAt": "2026-12-23T09:46:42.936Z",
+    "finishedAt": "2026-12-23T09:47:00.642Z",
+    "ok": true,
+    "items": [
+      {
+        "id": "environment",
+        "name": "环境检查",
+        "status": "passed",
+        "detail": "Node v24.22.3 · win32/x64 · dataDir 可写 · 自测目录 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest",
+        "ms": 1
+      },
+      {
+        "id": "browser-local",
+        "name": "本地浏览器流程",
+        "status": "passed",
+        "detail": "本地页面 http://127.0.0.1:59241/ 打开、输入、点击、回读均正确（#out = \"HELLO SELFTEST 42\"）。",
+        "ms": 1528,
+        "screenshots": [
+          "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-browser-local.png"
+        ]
+      },
+      {
+        "id": "desktop-window",
+        "name": "桌面窗口流程",
+        "status": "passed",
+        "detail": "桌面诊断 13 项全部通过：左键、双击、右键、滚动、拖动、无点击移动、流式输入、非流式输入、快捷键、打开/关闭应用、打开/关闭文档。",
+        "ms": 15727,
+        "screenshots": [
+          "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-desktop-holo.png",
+          "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-desktop-app-open.png",
+          "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-desktop-doc-open.png",
+          "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-desktop-holo-final.png"
+        ],
+        "subchecks": [
+          {
+            "id": "left-click",
+            "name": "左键单击",
+            "status": "passed",
+            "detail": "已捕获 LMB 单击 (165,162)。"
+          },
+          {
+            "id": "double-click",
+            "name": "双击",
+            "status": "passed",
+            "detail": "已捕获 DBL 双击 (415,162)。"
+          },
+          {
+            "id": "right-click",
+            "name": "右键单击",
+            "status": "passed",
+            "detail": "已捕获 RMB 右键 (665,162)。"
+          },
+          {
+            "id": "scroll",
+            "name": "滚动",
+            "status": "passed",
+            "detail": "已捕获滚轮 delta=-360。"
+          },
+          {
+            "id": "drag",
+            "name": "拖动",
+            "status": "passed",
+            "detail": "已捕获拖动 (65,262)→(255,297)，距离 193px。"
+          },
+          {
+            "id": "move",
+            "name": "无点击移动鼠标",
+            "status": "passed",
+            "detail": "已捕获悬停移动 (665,282)，没有点击。"
+          },
+          {
+            "id": "stream-input",
+            "name": "流式键盘输入",
+            "status": "passed",
+            "detail": "流式输入 \"FLOW-9X\"，用时 265ms。"
+          },
+          {
+            "id": "plain-input",
+            "name": "非流式键盘输入",
+            "status": "passed",
+            "detail": "非流式输入 \"BURST-7Z\"，用时 8ms。"
+          },
+          {
+            "id": "shortcut",
+            "name": "键盘快捷键输入",
+            "status": "passed",
+            "detail": "已捕获 CTRL+S（key=S，control=true）。"
+          },
+          {
+            "id": "open-app",
+            "name": "打开应用",
+            "status": "passed",
+            "detail": "已启动记事本，窗口出现。"
+          },
+          {
+            "id": "close-app",
+            "name": "关闭应用",
+            "status": "passed",
+            "detail": "已关闭 notepad 的窗口。"
+          },
+          {
+            "id": "open-doc",
+            "name": "打开文档",
+            "status": "passed",
+            "detail": "已用插件内置查看器打开文档 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-document.txt（warning：系统没有为 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-document.txt 关联默认程序；已用插件内置查看器完成打开/关闭。）"
+          },
+          {
+            "id": "close-doc",
+            "name": "关闭文档",
+            "status": "passed",
+            "detail": "已关闭 文档 的窗口。"
+          }
+        ],
+        "warnings": [
+          "系统没有为 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-document.txt 关联默认程序；已用插件内置查看器完成打开/关闭。"
+        ]
+      },
+      {
+        "id": "l3-auth",
+        "name": "L3 前台授权自测",
+        "status": "passed",
+        "detail": "L3 前台授权自测 8 项全部通过：提示音与视觉兜底、超时默认拒绝、授权后执行、会话级授权绑定、现场恢复、审计事件完整、安全桌面拒绝、现场快照失败拒绝。",
+        "ms": 8,
+        "subchecks": [
+          {
+            "id": "l3-alert",
+            "name": "提示音与视觉兜底",
+            "status": "passed",
+            "detail": "playAlert 成功 → soundPlayed=true；播放失败 → visualFallback=true，仍会弹非抢焦点通知。"
+          },
+          {
+            "id": "l3-timeout",
+            "name": "超时默认拒绝",
+            "status": "passed",
+            "detail": "requestApproval 返回 timeout → L3_AUTH_TIMEOUT（decidedBy=timeout），动作没有执行。"
+          },
+          {
+            "id": "l3-allow",
+            "name": "授权后执行",
+            "status": "passed",
+            "detail": "用户同意后 execute 执行一次并返回结果；一次性授权只放行一次，再次执行会重新询问。"
+          },
+          {
+            "id": "l3-session",
+            "name": "会话级授权绑定",
+            "status": "passed",
+            "detail": "会话级授权绑定 target+action，第二次直接沿用且不再询问；不同 action/target 不共享，clearGrants 清空。"
+          },
+          {
+            "id": "l3-restore",
+            "name": "现场恢复",
+            "status": "passed",
+            "detail": "execute 先 captureState 快照，执行后 restoreState 收到同一快照；全部恢复 → restore.ok=true，有失败项 → false。"
+          },
+          {
+            "id": "l3-audit",
+            "name": "审计事件完整",
+            "status": "passed",
+            "detail": "审计事件齐全：l3-request、l3-alert、l3-decision、l3-execute-start、l3-execute-end、l3-restore（tool=desktop，mode=l3；超时拒绝同样留痕）。"
+          },
+          {
+            "id": "l3-secure",
+            "name": "安全桌面直接拒绝",
+            "status": "passed",
+            "detail": "锁屏 / UAC 安全桌面直接返回 L3_SECURE_DESKTOP，不发提示音也不弹授权框。"
+          },
+          {
+            "id": "l3-snapshot",
+            "name": "现场快照失败不执行",
+            "status": "passed",
+            "detail": "captureState 抛错 → L3_SNAPSHOT_FAILED，不请求授权也不执行动作。"
+          }
+        ]
+      },
+      {
+        "id": "background-isolation",
+        "name": "后台不干扰前台自测",
+        "status": "passed",
+        "detail": "后台不干扰前台自测 3 项全部通过：环境快照字段完整、前后环境一致、浮层不污染截图（静态）。",
+        "ms": 439,
+        "subchecks": [
+          {
+            "id": "bg-env-shape",
+            "name": "前台环境快照字段完整",
+            "status": "passed",
+            "detail": "environment() 返回 foreground/focus/cursor/clipboard/ime/display/audio。"
+          },
+          {
+            "id": "bg-env-stable",
+            "name": "后台动作不改变前台环境",
+            "status": "passed",
+            "detail": "背景只读 displays 前后，foreground/focus/cursor/clipboard/ime/display/audio 七个字段完全一致。"
+          },
+          {
+            "id": "bg-overlay-static",
+            "name": "浮层不污染截图（静态）",
+            "status": "passed",
+            "detail": "win32.ps1 的横幅/光晕/指针浮层与 windows-takeover.cs 的思考/审计浮窗都设置了 SetWindowDisplayAffinity(0x11)。"
+          }
+        ]
+      },
+      {
+        "id": "web-demo",
+        "name": "真实网站流程（可选）",
+        "status": "skipped",
+        "detail": "未开启 allowNetwork（默认离线），跳过真实网站流程。",
+        "ms": 0
+      },
+      {
+        "id": "cleanup",
+        "name": "清理",
+        "status": "passed",
+        "detail": "临时 HTTP server 已关闭；没有残留的临时窗口进程；临时结果文件已删除；临时结果文件已删除；临时结果文件已删除",
+        "ms": 2
+      }
+    ],
+    "warnings": [
+      "系统没有为 C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\selftest\\20261223-174642-document.txt 关联默认程序；已用插件内置查看器完成打开/关闭。"
+    ]
+  },
+  "sessionEnv": {
+    "ok": true,
+    "status": "blocked",
+    "ready": false,
+    "summary": "子会话环境被阻塞，需要用户先处理。",
+    "guidance": [
+      "检测到微软无密码账户（Windows Hello）配置：DevicePasswordLessBuildVersion=2。请先给账户添加密码，把该值改为 0 并用密码登录一次（本工具不会静默修改这个开关）。",
+      "调用 repairSessionEnv({ confirm: true }) 可一键修复（会请求一次管理员权限）。"
+    ],
+    "findings": [
+      {
+        "code": "os.x64",
+        "level": "ok",
+        "message": "64 位 Windows 操作系统。"
+      },
+      {
+        "code": "os.version",
+        "level": "ok",
+        "message": "Windows 系统版本支持子会话（Windows 11 Pro for Workstations）。"
+      },
+      {
+        "code": "wtsapi.exports",
+        "level": "ok",
+        "message": "wtsapi32.dll 子会话 API 导出齐全。"
+      },
+      {
+        "code": "childSessions.enabled",
+        "level": "block",
+        "message": "Windows 子会话功能尚未启用（WTSEnableChildSessions 为关闭）。",
+        "repairable": true
+      },
+      {
+        "code": "termService.status",
+        "level": "block",
+        "message": "TermService 服务未运行（Stopped）。",
+        "repairable": true
+      },
+      {
+        "code": "schedule.status",
+        "level": "ok",
+        "message": "Schedule 服务运行中。"
+      },
+      {
+        "code": "termService.serviceDll",
+        "level": "ok",
+        "message": "TermService 的 ServiceDll 指向系统原生的 termsrv.dll。"
+      },
+      {
+        "code": "fDenyTSConnections",
+        "level": "block",
+        "message": "fDenyTSConnections=1：远程桌面连接被禁用。",
+        "repairable": true
+      },
+      {
+        "code": "rdp.port",
+        "level": "info",
+        "message": "远程桌面端口为 20300（非默认 3389）。"
+      },
+      {
+        "code": "rdp.port.listening",
+        "level": "block",
+        "message": "TCP 端口 20300 没有在监听。",
+        "repairable": true
+      },
+      {
+        "code": "passwordless.microsoftAccount",
+        "level": "block",
+        "message": "检测到微软无密码账户（Windows Hello）配置：DevicePasswordLessBuildVersion=2。请先给账户添加密码，把该值改为 0 并用密码登录一次（本工具不会静默修改这个开关）。"
+      },
+      {
+        "code": "blankPassword.policy",
+        "level": "warn",
+        "message": "LimitBlankPasswordUse=1：空密码账户不能用于网络登录。若当前账户使用空密码，请先设置密码。"
+      }
+    ],
+    "checkedAt": "2026-12-23T09:47:07.605Z"
+  },
+  "reportJson": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\init-report.json",
+  "reportMarkdown": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\evocu-vm-selftest-LVY6oB\\init-report.md"
+}

@@ -1,0 +1,53 @@
+{
+  "builtAt": "2026-12-21T07:42:09.143Z",
+  "command": "npm run build",
+  "exitCode": 0,
+  "log": "build.log",
+  "artifacts": [
+    {
+      "path": "lib/computer.js",
+      "bytes": 60284,
+      "check": 0
+    },
+    {
+      "path": "lib/desktop/sessionControl.js",
+      "bytes": 19880,
+      "check": 0
+    },
+    {
+      "path": "lib/desktop/sessionLauncher.js",
+      "bytes": 16534,
+      "check": 0
+    },
+    {
+      "path": "lib/desktop/sessionHost.js",
+      "bytes": 23739,
+      "check": 0
+    },
+    {
+      "path": "lib/desktop/sessionStartupGuard.js",
+      "bytes": 21276,
+      "check": 0
+    },
+    {
+      "path": "lib/audit.js",
+      "bytes": 33895,
+      "check": 0
+    },
+    {
+      "path": "lib/procedures/messages.js",
+      "bytes": 13381,
+      "check": 0
+    }
+  ],
+  "markers": {
+    "capabilities": 8,
+    "randomBytes8": 1,
+    "keyStdin": 2,
+    "previewHidden": 4,
+    "boundedReader": 4,
+    "startupGuard": 67,
+    "oldAutostartJsExists": false
+  },
+  "restartedDsh": false
+}

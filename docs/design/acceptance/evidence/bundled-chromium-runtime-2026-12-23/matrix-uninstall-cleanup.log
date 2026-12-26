@@ -1,0 +1,19 @@
+evolution-computer-use 卸载清理
+  DataDir: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\data
+  TempDir: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\temp
+[removed] browser profile: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\data\browser
+[removed] browser cache: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\data\browser-cache
+[removed] chromium cache: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\data\chromium-cache
+[removed] L3 temp: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\temp\evocu-l3
+[removed] child-session temp: D:\evolution-computer-use\artifacts\acceptance-matrix\uninstall\temp\ecusl-test
+清理完成：删除 5 项，失败 0 项。
+{
+  "exit": 0,
+  "browserRemoved": true,
+  "browserCacheRemoved": true,
+  "chromiumCacheRemoved": true,
+  "proceduresKept": true,
+  "auditKept": true,
+  "l3Removed": true,
+  "sessionRemoved": true
+}

@@ -14,10 +14,14 @@ Windows 上的**电脑操作**能力，一份代码两种用法：
 
 真正的“手”是本机 helper：`src/desktop/win32.ps1`。它逐行读 JSON 请求、逐行回 JSON 应答，把输入投给目标窗口而**不移动用户的鼠标键盘**。
 
+浏览器这一半走**插件内置的 Chromium headless shell**：版本固定 159.0.8154.112，`vendor/chromium/manifest.json` 带 SHA-256 校验，独立 profile、默认无头，CDP 完全内置。系统 Edge/Chrome 只在显式 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 时作为兜底，不是前提。运行时口径是 **Node 唯一主运行时 + 受管 Chromium 子进程**（外加本机 helper），不要再用旧的“单 Node 进程、无运行时依赖”说法。
+
+首次自测的浏览器流程必须在内置 Chromium 下跑：`browser.status()` missing 或抛错记 **failed**（不 skip，附 code/detail/hint 修复建议）；文档没有默认程序只写 warning 并用 `scripts/document-viewer.ps1` 内置查看器回退，不判失败。L3 前台授权见 `src/desktop/l3.ts` 与 `scripts/l3-authorize.ps1`：只在确实必须真实前台输入时，先提示音 + 非抢焦点通知，15 秒超时默认拒绝，绑定 target/action/count/duration 与 once/session，执行后恢复现场、全程审计，拒绝只失败当前步骤。能力矩阵 L0–L3 见 `docs/design/capability-matrix.md`（不得宣称任意软件后台成功）。
+
 ## 红线
 
 1. **改逻辑改 `src/`，不要改 `lib/`**。`lib/` 是 `npm run build` 的产物，构建会先整目录删掉再编译。
-2. **后台模式不许抢焦点**：不调用 `SetForegroundWindow` / `SetFocus` / `AttachThreadInput` / `SendInput` 去“让输入生效”。要真实前台输入必须走前台模式并先征得用户同意。
+2. **后台模式不许抢焦点**：不调用 `SetForegroundWindow` / `SetFocus` / `AttachThreadInput` / `SendInput` 去“让输入生效”。要真实前台输入必须走前台模式并先征得用户同意，再走 L3 授权（提示音 + 非抢焦点通知，超时默认拒绝）。
 3. **不伪造成功**：拿不到窗口、控件、坐标、截图就报明确错误，绝不返回伪造的 0,0 或“已输入”。
 4. **测试不许动用户的真实环境**：不投真实桌面输入、不清真实 `~/.evolution-computer-use` 的 arbiter marker、不删用户 profile；用临时目录/临时 `EVOCU_DATA_DIR` 隔离。
 5. **只推 `fork`**（`thefreedoomdoor/evolution-computer-use-win`）。不推 `origin`、不 force push、不 `npm publish`。
@@ -32,22 +36,22 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 ```
 
 - Node `>=22.16`，ESM，`moduleResolution: NodeNext`，`strict`。
-- 全量基线（当前 main）：**241 tests / 239 pass / 0 fail / 2 skipped**。两个 skip 是「非 Windows」用例，在 Windows 上不应出现第三种跳过理由。
-- `build` 的 `rmSync(lib)` 会删掉正在运行的 DSH 正在加载的模块；宿主在使用时先问，别自己删。
+- 全量基线（当前分支 feat/session-container，2026-12-23 起）：**984 tests / 982 pass / 0 fail / 2 skipped**（新增 49 个内置运行时/L3/自测用例后）。两个 skip 是需要真实环境的 live 用例（`ECU_EDGE_TEST`、`ECU_DESKTOP_TEST` 环境变量未设置时跳过）；其余用例在 Windows 上不应跳过。
+- `build` 的 `rmSync(lib)` 会删掉正在运行的 DSH 正在加载的模块。用户 2026-12-22 长期授权：**改完 `src/` 后自动执行 `npm run build`，不用先问**；但不关闭/重启 DSH 宿主，重启由用户自己完成。
 
 ## 目录地图
 
 | 路径 | 里面是什么 |
 | --- | --- |
-| `src/desktop/` | `win32.ps1`（helper：窗口/输入/截图/UIA）、`desktop.ts`（工具动作与文案）、`driver.ts`（把请求喂给 helper 并解析回复）、`turns.ts`（一次动作的租约与审计） |
-| `src/browser/` | 专用浏览器（独立 profile）、CDP 页面操作 `page_*` |
+| `src/desktop/` | `win32.ps1`（helper：窗口/输入/截图/UIA）、`desktop.ts`（工具动作与文案）、`driver.ts`（把请求喂给 helper 并解析回复）、`turns.ts`（一次动作的租约与审计）、`l3.ts`（L3 前台授权：提示音/非抢焦点通知、超时默认拒绝、绑定与恢复、审计） |
+| `src/browser/` | 内置 Chromium 无头浏览器运行时：`runtime.ts`（manifest/哈希校验、受管子进程、策略）、`browser.ts`（`page_*` 的 CDP 页面操作、独立 profile）；`edge.ts` 是系统 Edge/Chrome 的显式 fallback |
 | `src/mcp/` | stdio MCP 服务的工具定义与传输 |
 | `src/apps/`、`src/procedures/`、`src/inbox/` | 应用目录、学会的操作（回放/修复）、信箱汇总 |
 | `src/` 根文件 | `plugin.ts`（DSH 插件接线）、`computer.ts`（Computer = 工具集 + 仲裁 + 浏览器）、`tools.ts`（工具说明与参数）、`policies.ts`（按应用前后台策略）、`appearance.ts`、`audit.ts`、`instructions.ts`、`selftest.ts`、`cli.ts`、`index.ts` |
 | `plugin/` | DSH 侧：`locale/{zh,en}.json`（卡片标题 = `meta.title`）、`lib/client.js`（设置页，纯 JS 无构建链）、`lib/routes.js`、`lib/settings.js`、`lib/activity.mjs`、`icon.svg` |
-| `scripts/` | `windows-takeover.ps1/.cs`（前台接管与浮窗绘制）、`native-loader.ps1`（预编译 DLL 快路径）、`scan-apps.ps1`、`selftest-*.ps1`、`verify-background.*` |
+| `scripts/` | `windows-takeover.ps1/.cs`（前台接管与浮窗绘制）、`native-loader.ps1`（预编译 DLL 快路径）、`scan-apps.ps1`、`selftest-*.ps1`、`verify-background.*`、`document-viewer.ps1`（内置文档查看器）、`l3-authorize.ps1`（L3 非抢焦点授权框） |
 | `tests/` | 37 个文件，`tests/fixtures/` 放 PowerShell/C# 夹具 |
-| `docs/design/` | 设计契约（`appearance.md`、`ui-automation.md`、`verification-background.md`）与验收记录 `docs/design/acceptance/`（证据在其 `evidence/` 子目录，纳入 git） |
+| `docs/design/` | 设计契约（`appearance.md`、`ui-automation.md`、`verification-background.md`、`bundled-chromium-runtime.md`、`l3-authorization.md`、`capability-matrix.md`、`distribution-readiness.md`）与验收记录 `docs/design/acceptance/`（证据在其 `evidence/` 子目录，纳入 git） |
 | `docs/experiments/` | 历史实验台账，只读参考 |
 
 ## 两套“手”的区别
@@ -71,7 +75,8 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 - 后台输入走 `PostMessage`：不移动真实光标、不激活窗口、不改用户焦点；因此**点击**在 Chromium/Electron/WinUI 等“只认真实输入”的应用里可能无效——`REAL_INPUT_ONLY` 命中时先建议 `uia`，仍不行再请用户同意切前台。
 - `uia`：独立 STA 线程 10 秒超时，超时**不报成功**而是「结果不确定，先 desktop shot 看一眼」；失效 `ref` 要求重新 `uia list`；不抢焦点。
 - `uia` 动作用户关掉窗口算成功（返回「操作后这个窗口关掉了，窗口绑定已解除」）；`click`/`type`/`shot` 遇到窗口消失仍然报错。
-- 浏览器动作走独立 profile（`~/.evolution-computer-use/browser/...`），从不动用户自己的浏览器；物理坐标证明失败时**照常执行、只记审计**，不编造屏幕位置。
+- 浏览器动作走**内置 Chromium 无头 shell** 的独立 profile（`~/.evolution-computer-use/browser/...`），从不动用户自己的浏览器；系统 Edge/Chrome 仅在 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 时作为显式 fallback；物理坐标证明失败时**照常执行、只记审计**，不编造屏幕位置。
+- **L3 前台授权**（`src/desktop/l3.ts`）：只在必须真实前台输入时才走；先提示音 + 非抢焦点通知，超时默认拒绝；授权绑定 target/action/count/duration 与 once/session；执行后恢复现场并全程审计；拒绝只失败当前步骤；锁屏/UAC 安全桌面直接拒绝（`L3_SECURE_DESKTOP`）。
 - 每个动作必须经 arbiter 拿租约、留审计；同窗口串行，未知结果不放行。
 
 ## 插件元数据
@@ -94,7 +99,7 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 - `app.asar` 只能读、不能被 grep/native glob 直接访问；用 read 工具读，单次 `limit` ≤ 2000，长文件分段。
 - DSH GUI 端口 GET 返回 **401** 是登录保护，不是服务挂了；Redline 预览代理是另一个端口（`/p/<url>` 返回 200）。
 - `node` 装在 `D:\Program Files\nodejs\`，别硬编码 `C:\Program Files\nodejs`。
-- 改了 `src/` 要 `npm run build` 并**完整重开 DSH**（宿主按模块缓存，刷新页面不够）。
+- 改了 `src/` 要 `npm run build`（按上面的长期授权自动执行，不用先问）并**完整重开 DSH**（宿主按模块缓存，刷新页面不够；重启由用户操作）。
 - 测试里的临时目录用完要删；真实 `%TEMP%\helper.log`、`~/.evolution-computer-use/*` 不是你的垃圾场。
 - 别在测试运行期断言真实默认 marker 的存在性——那会污染用户的输入仲裁状态。
 
@@ -102,6 +107,6 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 
 1. `npm run typecheck` 退出码 0。
 2. 相关专项通过（贴数字，不贴“应该没问题”）。
-3. `npm run build` 0，再 `npm test` 全量回到 241/239/0/2（或明确说明新增用例数）。
+3. `npm run build` 0，再 `npm test` 全量回到 984/982/0/2（或明确说明新增用例数）。
 4. `git diff --check` 无输出；`git status` 只剩你打算提交的文件。
 5. 真机行为改动要在 `docs/design/acceptance/` 留证据；没跑过的检查不要写成“已通过”。
