@@ -467,7 +467,7 @@ export function createDesktop(deps: {
     window = undefined; view = undefined;
     return { text: `已关闭 ${open.app} 的窗口。` };
   }
-  async function open(app?: string, url?: string, path?: string, file?: string): Promise<DesktopResult> {
+  async function open(app?: string, url?: string, path?: string, file?: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
     if (path?.trim()) return launchPath(path.trim());
     if (file?.trim()) return openDocument(file.trim());
     // 用户自己的 Edge/Chrome 无法从后台窗口输入（Chromium 丢弃投递的按键），ShellExecute 又会把它带到前台。
@@ -529,6 +529,18 @@ export function createDesktop(deps: {
     window = { hwnd: chosen.hwnd, pid: chosen.pid, app: name, exe: chosen.exe, title: chosen.title };
     view = undefined;
     registerOpened(chosen.hwnd);
+    if (observe === 'none') {
+      return { text: `${told}已绑定窗口「${chosen.title || name}」。` };
+    }
+    if (observe === 'delta') {
+      try {
+        const data = await call('uia', { hwnd: chosen.hwnd, op: 'list', max: 200 });
+        lastUia = { hwnd: chosen.hwnd, controls: parseUiaElements(data.uia) };
+        return { text: `${told}${uiaListText(data.uia, chosen.title || name)}` };
+      } catch (error) {
+        return { text: `${told}已绑定窗口「${chosen.title || name}」（delta 读取失败：${errorText(error)}；请用 desktop shot）。` };
+      }
+    }
     return shot(told);
   }
 
@@ -594,7 +606,7 @@ export function createDesktop(deps: {
       mode: () => deps.desktopMode?.(),
       elevated: entry => elevatedWindows.has(entry.hwnd) || entry.elevated === true,
     }) }),
-    open: input => open(input.app, input.url, input.path, input.file),
+    open: input => open(input.app, input.url, input.path, input.file, input.observe),
     // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。
     finish: async () => ({ text: (await endTask()) || '本任务没有新打开需要关闭的窗口（一开始就开着的窗口都保持原样）。' }),
     shot: () => shot(),

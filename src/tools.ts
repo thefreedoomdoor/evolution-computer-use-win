@@ -165,8 +165,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000), true) }),
     defineTool({ name: 'page_delta', description: '只读当前页面相对上次读取/增量观察的变化（+ 新增 / ~ 变更 / - 消失 的控件 ref），大幅减少 token 消耗；跳转或无基线时返回精简快照。', parameters: { reason: REASON },
       execute: async () => run(async p => p.delta ? p.delta() : p.read({ page: 1 }), true) }),
-    defineTool({ name: 'page_batch', description: '一次 MCP 往返连跑多步网页操作（click/type/press/scroll/wait/expect/eval/open），支持 optional 与本地 expect 断言，遇到 outward:true（未传 confirm:true）或断言失败立刻停下；末尾默认只返回紧凑语义增量（不截图）。', parameters: {
-      steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"click","ref":1},{"action":"type","ref":2,"text":"hi"},{"action":"press","key":"Enter"}]' },
+    defineTool({ name: 'page_batch', description: '一次 MCP 往返连跑多步网页操作（click/type/press/scroll/wait/expect/eval/open），支持 optional 与本地 expect 断言，遇到 outward:true（未传 confirm:true）或断言失败立刻停下。等待请优先用 expect 或带 condition 的 wait（满足即返回，别盲写 seconds:10）。末尾默认已返回最终页面增量，无需再紧跟一次 page_read。', parameters: {
+      steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"type","ref":1,"text":"hi"},{"action":"click","ref":2},{"action":"expect","condition":{"text":"结果"},"seconds":3}]' },
       stopOnError: { type: 'boolean', description: '某步失败就停（默认 true）' },
       confirm: { type: 'boolean', description: '允许执行标了 outward:true 的不可逆步骤（默认 false，遇边界强停）' },
       returnDelta: { type: 'boolean', description: '结束时附带紧凑 DOM 增量（默认 true）' },
@@ -252,8 +252,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const wholeScreen = routed ? routed.screen : deps.screen !== undefined;
       return pictured(await (routed?.live ?? live).act(step), wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
     } }),
-    defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验——比一步一次调用省往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
-      steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"click","x":120,"y":80},{"action":"type","text":"你好"},{"action":"press","key":"enter"}]' },
+    defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验（verify:false 可全程 0 图）。连续 UIA 填表/点击也强烈建议合并进一次 batch，避免多轮往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
+      steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"uia","op":"setValue","ref":"0/1","value":"hi"},{"action":"uia","op":"invoke","ref":"0/2"},{"action":"expect","text":"saved"}]' },
       verify: { type: 'boolean', description: '最后一步是否附图，默认 true' },
       stopOnError: { type: 'boolean', description: '某步失败是否停下，默认 true' },
       confirm: { type: 'boolean', description: '允许执行标了 outward:true 的不可逆步骤，默认 false' },

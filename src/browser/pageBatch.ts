@@ -153,7 +153,8 @@ export async function runPageBatch(
           } else {
             const secs = Math.max(0, Math.min(10, Number.isFinite(step.seconds) ? Number(step.seconds) : 0));
             await pause(secs * 1000);
-            lines.push(`第 ${i + 1} 步 wait：${secs}s`);
+            const tip = secs > 2 ? '（提示：建议改用 expect 或带 condition 的 wait，命中即返回）' : '';
+            lines.push(`第 ${i + 1} 步 wait：${secs}s${tip}`);
           }
           break;
         }
@@ -188,6 +189,8 @@ export async function runPageBatch(
     }
   }
 
-  const tail = returnDelta && typeof page.delta === 'function' ? `\n${await page.delta()}` : '';
+  const tail = returnDelta && typeof page.delta === 'function'
+    ? `\n=== 最终页面状态增量（已包含本次变更，无需再调 page_read） ===\n${await page.delta()}`
+    : '';
   return { ok: true, completed, total: steps.length, text: lines.join('\n') + tail };
 }

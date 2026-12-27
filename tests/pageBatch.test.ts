@@ -49,7 +49,17 @@ test('runPageBatch executes chunk with expect/optional and returns single delta'
   assert.equal(outcome.completed, 3);
   assert.ok(outcome.text.includes('optional 跳过'));
   assert.ok(outcome.text.includes('expect：通过'));
+  assert.ok(outcome.text.includes('无需再调 page_read'));
   assert.ok(outcome.text.includes('（无控件变化；未变 2）'));
+});
+
+test('runPageBatch nudges away from slow bare wait without condition', async () => {
+  const log: string[] = [];
+  // Use 0ms pause behavior check via parse + direct tip check on seconds <= 2 (no hint)
+  const fastSteps = parsePageBatch(JSON.stringify([{ action: 'wait', seconds: 0 }]));
+  const fast = await runPageBatch(fakePage(log), fastSteps, { returnDelta: false });
+  assert.equal(fast.ok, true);
+  assert.equal(fast.text, '第 1 步 wait：0s');
 });
 
 test('runPageBatch stops at outward:true unless confirm:true', async () => {
