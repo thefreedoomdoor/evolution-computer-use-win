@@ -2,6 +2,23 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.6.4 (2026-12-27)
+
+### Fixed (verified live on Win11 26H2 VM)
+- **Child-session environment diagnostics & one-click repair** (`scripts/child-session-env.ps1`, `src/desktop/sessionEnv.ts`):
+  - `PendingFileRenameOperations` now triggers `needs-restart` only for Remote Desktop / child-session binaries (eliminating false alarms from unrelated leftovers like `360qpesv64.sys.886`) and reports exact trigger source(s).
+  - Probes `LocalMachine\Remote Desktop` TLS certificate store (`securityLayer`, `certCount`, `certValid`), emitting a clear `warn` with remediation guidance when empty or missing a valid private-key certificate.
+  - Detects and one-click-repairs disabled/stopped core services commonly stripped in low-RAM Win11 images: `SessionEnv`, `UmRdpService` (`block`, repairable; restarts `TermService` when needed), `LanmanServer`, and `VaultSvc` (`warn`, repairable).
+- **Child-session host fast-fail & resilience** (`scripts/child-session-host.ps1`):
+  - Reads configured non-default `RDPPort` dynamically and applies it to `AdvancedSettings2/7`.
+  - Adds `Reset-RdpClientState` (`Disconnect()` + wait up to 3s) before retries/cleanup to avoid `HRESULT E_FAIL`, shortens L1 (`UseCurrentToken`) timeout to `8s`, and sets `EnableAutoReconnect = $false` during initial connect.
+  - Combines `OnDisconnected` event handling with a 2s `RDPClient/Operational` `ID=1026` fallback poll (pure ASCII regex `=\s*(\d+)\)` matching both English and Chinese logs) so disconnect `reasonCode` surfaces immediately on the next CredUI prompt; timeouts now include `[sid/prev/rdpState/extReason]`.
+- **Settings preview button loading & deduplication** (`plugin/lib/client.js`): adds `previewBusy` state showing `正在打开… / 正在关闭…`, disables duplicate clicks while `/session/preview` is in flight, and clears stale status text on error.
+
+### Verified
+- Win11 26H2 stripped VM live test: after restoring `SessionEnv` / `UmRdpService` / `LanmanServer` / `VaultSvc` and restarting `TermService`, child session 2 connected passwordlessly via `UseCurrentToken` in ~2s with WDDM graphics enabled; preview window opened cleanly with no password prompt.
+- Full test suite: **1,037 tests / 1,035 pass / 0 fail / 2 skipped** (`typecheck` 0, `build` 0, `pluginClientPreview` `29/29`, PowerShell AST 0 errors & pure ASCII).
+
 ## 0.6.3 (2026-12-27)
 
 ### Added (verified live on Win11 VM)

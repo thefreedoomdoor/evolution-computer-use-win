@@ -68,11 +68,11 @@
 
 ### 方式一：GitHub 简短命令安装（推荐）
 
-`dsh plugin add` 底层透传给 `pnpm add`，无需填写长 URL，直接用 `owner/repo` 即可安装（也可省略 `#v0.6.3` 安装默认分支最新代码）：
+`dsh plugin add` 底层透传给 `pnpm add`，无需填写长 URL，直接用 `owner/repo` 即可安装（也可省略 `#v0.6.4` 安装默认分支最新代码）：
 
 ```powershell
 # 锁定版本（推荐）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.3
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.4
 
 # 最新版本
 dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win
@@ -87,7 +87,7 @@ dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win
 Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需 `git`、无需编译、无需另装浏览器：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.4/evolution-computer-use-win-0.6.4.tgz"
 ```
 
 ### 方式三：本地目录 / 开发联调
@@ -459,11 +459,13 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 1,020 个用例（1,018 通过、2 个需真实环境变量的 live 用例跳过），覆盖 MCP 协议与懒加载、语义 Delta/感知哈希/快环缓存、断言分块（`batch`/`page_batch`）与微宏、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、后台护栏与启动安全回落、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+测试共 1,037 个用例（1,035 通过、2 个需真实环境变量的 live 用例跳过），覆盖 MCP 协议与懒加载、语义 Delta/感知哈希/快环缓存、断言分块（`batch`/`page_batch`）与微宏、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、后台护栏与启动安全回落、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
 
 ## 更新记录
 
 完整发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+
+**0.6.4**：修复精简版 Win11 子会话环境诊断与一键修复（`SessionEnv` / `UmRdpService` / `LanmanServer` / `VaultSvc` 禁用检测与自动恢复、`LocalMachine\Remote Desktop` 证书库空值告警、`PendingFileRenameOperations` 仅认 RDP 二进制消除误报）；`child-session-host.ps1` 增加动态 `RDPPort`、`Reset-RdpClientState`（防 `E_FAIL`）、`8s` L1 超时、`EnableAutoReconnect = $false`、`ID=1026` 断连快速失败与超时诊断快照；设置页「打开预览」补齐防连点与加载态反馈（`正在打开… / 正在关闭…`）。
 
 **0.6.3**：操作专用浏览器（`page_*`）时自动显示顶部胶囊横幅 `DSH正在操作专用浏览器`（不抢焦点、无边缘光框、空闲 8s 自动收起、`Sign.Show` 显式置顶）；设置页「状态检测」新增按需安装图形界面 Chromium（Chrome for Testing `159.0.8154.112`，存入 `~/.evolution-computer-use/chromium-headed/`，升级不丢、Release 包不膨胀）与有头/无头热切换开关（保留同一份 `profileDir` 和登录态）。
 

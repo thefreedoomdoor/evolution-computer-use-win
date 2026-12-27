@@ -68,11 +68,11 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 
 ### Option 1: Short GitHub shorthand via `dsh plugin` (recommended)
 
-`dsh plugin add` forwards directly to `pnpm add`, so you can install with `owner/repo` instead of a full URL (omit `#v0.6.3` to track the latest default branch):
+`dsh plugin add` forwards directly to `pnpm add`, so you can install with `owner/repo` instead of a full URL (omit `#v0.6.4` to track the latest default branch):
 
 ```powershell
 # Pinned release tag (recommended)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.3
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.4
 
 # Latest default branch
 dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win
@@ -87,7 +87,7 @@ This method requires `git` and runs `npm run build` via `prepare`. If your check
 The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no `git`, no build step, and no separate browser required:
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.4/evolution-computer-use-win-0.6.4.tgz"
 ```
 
 ### Option 3: Local checkout / development
@@ -463,6 +463,8 @@ The test suite has 1,020 cases (1,018 pass, 2 env-gated live tests skipped) and 
 ## Update notes
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
+
+**0.6.4**: fixes child-session diagnostics and one-click repair for stripped Win11 images (detects and restores disabled/stopped `SessionEnv`, `UmRdpService`, `LanmanServer`, `VaultSvc`; warns on empty/invalid `LocalMachine\Remote Desktop` TLS cert store; scopes `PendingFileRenameOperations` restart checks to RDP binaries); adds dynamic `RDPPort`, `Reset-RdpClientState` (prevents `E_FAIL`), `8s` L1 timeout, `EnableAutoReconnect = $false`, `ID=1026` fast-fail polling and timeout snapshots in `child-session-host.ps1`; adds `previewBusy` loading/dedupe feedback to the Settings preview button.
 
 **0.6.3**: shows the top capsule banner `DSH正在操作专用浏览器` during `page_*` calls (no focus steal, no full-screen border, 8s idle auto-hide, explicit `capsule.TopMost = true`); adds an on-demand GUI Chromium installer (Chrome for Testing `159.0.8154.112` into `~/.evolution-computer-use/chromium-headed/`, surviving plugin upgrades and keeping the Release tarball lean) plus a live headless/headed toggle in Settings that preserves the same `profileDir` and logins.
 
