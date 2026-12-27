@@ -2,6 +2,26 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.6.0 (2026-12-27)
+
+### Added
+- **Semantic delta diff engine** (`src/shared/delta.ts`): deterministic `+ / ~ / -` diffing for browser DOM `@ref` controls and Windows UIA trees (`diffControls`, `formatControlDelta`, `parseUiaElements`).
+- **Perceptual hash & dirty-region bounding box** (`src/shared/perceptual.ts`): 8×8 luminance block hash (`computeBlockHash`, `hammingDistanceHex`, `perceptuallySimilar`) and thresholded minimal changed rect (`dirtyBoundingBox`, `expandDirtyRect`).
+- **Event-driven browser fast loop** (`src/browser/fastLoop.ts`, `src/browser/page.ts`): idempotent read-only `MutationObserver` + `PageFastState` memory cache for 0ms clean `page_delta` reads and coalesced async prefetch.
+- **Browser action chunking & delta tools** (`src/browser/pageBatch.ts`, `src/tools.ts`): new `page_delta` and `page_batch` tools (`open`/`click`/`type`/`press`/`scroll`/`wait`/`expect`/`eval`, `optional`, `outward: true` hard stop, trailing delta with 0 screenshots).
+- **Upgraded desktop `batch`** (`src/desktop/batch.ts`, `src/tools.ts`): added local `expect` assertions (`title` / `text`), `optional: true` skipping, `outward: true` hard boundary stop (requires `confirm: true`), and `abortOnPopup` real new-window HWND detection.
+- **Desktop `observe` mode & UIA `Value` emission** (`src/tools.ts`, `src/desktop/desktop.ts`, `src/desktop/win32.ps1`): exposed and validated `observe: "none" | "delta" | "crop" | "full"` on `desktop`; `UiaRow` now emits `ValuePattern` values (capped at 200 chars, pure ASCII, no BOM); rebuilt deterministic `wcu-win32-netfx.dll`.
+- **Safe local micro-macros & A/B metrics** (`src/desktop/microMacro.ts`, `src/shared/benchMetrics.ts`): 4 built-in non-outward micro-macros (`dismiss-modal`, `focus-and-type`, `search-submit`, `uia-set-and-invoke`) and strict recorded-sample benchmark aggregator.
+- **Prompt guidance update** (`src/instructions.ts`): steers agents toward `page_delta` / `page_batch` / `batch` + `observe: "none" | "delta"` first.
+
+### Verified (Win11 VM, local tool-layer A/B benchmark)
+- Round-trips: **−78.59%** (`t1: 6→1`, `t2: 4→1`, `t3: 4→1`)
+- End-to-end tool latency: **−89.29%** (`t1: 1606→63ms`, `t2: 115→53ms`, `t3: 809→155ms`)
+- Screenshots: **−100%** (`2/1/2 → 0/0/0`)
+- Average response text bytes: **845.3B → 219.7B (−74.0%)**
+- Desktop `observe` verified live: `none` (`90ms`, 0 PNG, 12B), `bogus` rejected loudly, `delta` (`337ms`, 0 PNG, `~ [1] Edit Note: alpha -> alphabeta`).
+- Full test suite: **1,019 tests / 1,017 pass / 0 fail / 2 skipped**.
+
 ## 0.5.0 (2026-12-26)
 
 ### Added
