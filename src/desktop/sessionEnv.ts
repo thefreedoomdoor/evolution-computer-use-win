@@ -558,8 +558,13 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
   if (snapshot.imageQuality !== null && snapshot.imageQuality !== 2) add('imageQuality', 'warn', 'ImageQuality=' + snapshot.imageQuality + '，建议设为 2。', true);
 
   const devicePasswordLessState = snapshot.devicePasswordLessState ?? devicePasswordLessStateOf(snapshot.devicePasswordLessBuildVersion);
+  const localPasswordAccount = snapshot.accountType === 'local' && snapshot.helloPinConfigured !== true && snapshot.lastLogonProviderKind !== 'hello-ngc';
   if (devicePasswordLessState === 'passwordless' || snapshot.devicePasswordLessBuildVersion === 2) {
-    add('passwordless.microsoftAccount', 'block', '检测到微软无密码（Windows Hello）配置：DevicePasswordLessBuildVersion=2。可在显式确认后把该值改为 0（记录原值 2，可回滚）并重启后用密码登录；或先给账户添加密码并用密码登录一次。本工具不会静默修改这个开关。', true);
+    if (localPasswordAccount) {
+      add('passwordless.microsoftAccount', 'info', '检测到系统默认开关 DevicePasswordLessBuildVersion=2；当前为本地账户（非 Windows Hello），通常无需改注册表。若不想开机输密码又要用子会话，可设密码配合微软 Autologon（子会话凭据只需输一次）。');
+    } else {
+      add('passwordless.microsoftAccount', 'block', '检测到微软无密码（Windows Hello）配置：DevicePasswordLessBuildVersion=2。可在显式确认后把该值改为 0（记录原值 2，可回滚）并重启后用密码登录；或先给账户添加密码并用密码登录一次。本工具不会静默修改这个开关。', true);
+    }
   } else if (devicePasswordLessState === 'enabled') {
     add('passwordless.microsoftAccount', 'warn', 'DevicePasswordLessBuildVersion=1：无密码配置处于中间值；若无法用密码登录，请先给账户设置密码。');
   }

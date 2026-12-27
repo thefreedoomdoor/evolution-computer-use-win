@@ -572,6 +572,7 @@ window.__ModuleLoader__.load({
         Card,
         null,
         h(CardTitle, null, '子会话环境与预览'),
+        h('div', { style: hintStyle }, '日常用后台/内置浏览器模式无需密码。子会话因 Windows 同用户回环 RDP 要求需要账户密码：不想开机输密码的玩家，本地账户可设密码并配合微软 Autologon（微软账户可用 PIN 解锁，子会话首次连接输一次密码并记住）。'),
         h(
           'div',
           { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },

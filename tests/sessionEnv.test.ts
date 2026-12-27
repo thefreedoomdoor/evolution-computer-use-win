@@ -235,6 +235,21 @@ test('微软无密码账户：DevicePasswordLessBuildVersion=2 给出中文指�
   assert.deepEqual(diagnosis.fallbackModes, ['background', 'l3']);
 });
 
+test('本地账户（非 Windows Hello）：DevicePasswordLessBuildVersion=2 不再误报红字阻断修复项', () => {
+  const probe = readyProbe();
+  probe.login.devicePasswordLessBuildVersion = 2;
+  probe.login.accountType = 'local';
+  probe.login.helloPinConfigured = false;
+  probe.login.lastLoggedOnProvider = '{60b78e88-ead8-445c-9cfd-0b87f74ea6cd}';
+  const diagnosis = diagnoseSessionEnv(probe);
+  assert.equal(diagnosis.status, 'ready');
+  const item = finding(diagnosis, 'passwordless.microsoftAccount');
+  assert.equal(item.level, 'info');
+  assert.equal(item.repairable, UNDEFINED);
+  assert.ok(item.message.includes('本地账户'));
+  assert.ok(item.message.includes('Autologon'));
+});
+
 test('边界：DevicePasswordLessBuildVersion 为 1 或缺失时只分级不阻塞', () => {
   const one = readyProbe();
   one.login.devicePasswordLessBuildVersion = 1;
