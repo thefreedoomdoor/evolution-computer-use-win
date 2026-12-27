@@ -748,6 +748,33 @@ test('确认框弹出后才查清有运行中的子会话：自动收起确认�
   assert.equal(buttonByText(harness, root, '关闭预览').type, 'button');
 });
 
+test('预览请求进行中禁用按钮并显示「正在打开…」，重复点击不会重复发请求', async () => {
+  const harness = createClientHarness();
+  let releasePreview: (payload: Json) => void = () => {};
+  const gate = new Promise<Json>((resolve) => { releasePreview = resolve; });
+  harness.setResponder((url) => {
+    if (url === API + '/session/status') return jsonResponse(STATUS_PAYLOAD);
+    if (url === API + '/session/preview') return gate.then((payload) => jsonResponse(payload));
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mount();
+  await root.settle();
+
+  clickButton(harness, root, '打开预览');
+  await root.settle();
+  const busyBtn = buttonByText(harness, root, '正在打开…');
+  assert.equal(busyBtn.props.disabled, true);
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['正在打开子会话预览…']);
+  busyBtn.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  await root.settle();
+  assert.equal(previewCalls(harness.calls).length, 1);
+
+  releasePreview({ ok: true, value: { visible: true, running: true } });
+  await root.settle();
+  assert.equal(buttonByText(harness, root, '关闭预览').props.disabled, false);
+  assert.deepEqual(textsByRole(harness, root, 'status'), ['已打开子会话预览（60 fps）。']);
+});
+
 test('提示音监听：首次拉取只建立基线，不重放已有 cue，之后只播新 cue', async () => {
   const audios: FakeAudioRecord[] = [];
   const timers: FakeTimer[] = [];

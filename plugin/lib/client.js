@@ -473,6 +473,8 @@ window.__ModuleLoader__.load({
       const [running, setRunning] = react.useState(false);
       const [fps, setFps] = react.useState(60);
       const [preview, setPreview] = react.useState(false);
+      const [previewBusy, setPreviewBusy] = react.useState(false);
+      const previewBusyRef = react.useRef(false);
       const alive = react.useRef(true);
 
       const check = () => {
@@ -511,6 +513,7 @@ window.__ModuleLoader__.load({
       };
 
       const togglePreview = (visible, nextFps) => {
+        if (previewBusyRef.current) return;
         setError('');
         setNotice('');
         const targetFps = nextFps === undefined ? fps : nextFps;
@@ -518,6 +521,9 @@ window.__ModuleLoader__.load({
           setNotice('当前帧率为 0（不预览），请先选择 30/60/120 fps');
           return;
         }
+        previewBusyRef.current = true;
+        setPreviewBusy(true);
+        setNotice(visible ? '正在打开子会话预览…' : '正在关闭子会话预览…');
         fetch(API + '/session/preview', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ visible: visible, fps: targetFps }) })
           .then((response) => response.json())
           .then((data) => {
@@ -530,11 +536,16 @@ window.__ModuleLoader__.load({
               setNotice(shown ? '已打开子会话预览（' + targetFps + ' fps）。' : '已关闭子会话预览。');
             }
             else {
+              setNotice('');
               if (data && data.status === 'not-running') { setPreview(false); setRunning(false); }
               setError((data && data.message) || '切换子会话预览失败');
             }
           })
-          .catch(() => { if (alive.current) setError('切换子会话预览失败：本机接口没有响应'); });
+          .catch(() => { if (alive.current) { setNotice(''); setError('切换子会话预览失败：本机接口没有响应'); } })
+          .finally(() => {
+            previewBusyRef.current = false;
+            if (alive.current) setPreviewBusy(false);
+          });
       };
 
       const stopSession = () => {
@@ -590,7 +601,7 @@ window.__ModuleLoader__.load({
             },
           },
             SESSION_PREVIEW_FPS_OPTIONS.map((value) => h('option', { key: value, value: String(value), style: selectOptionStyle }, value === 0 ? '0（不预览）' : String(value) + ' fps'))),
-          h('button', { type: 'button', style: buttonStyle, disabled: busy && !preview, onClick: requestPreview }, preview ? '关闭预览' : '打开预览'),
+          h('button', { type: 'button', style: buttonStyle, disabled: previewBusy || (busy && !preview), onClick: requestPreview }, previewBusy ? (preview ? '正在关闭…' : '正在打开…') : (preview ? '关闭预览' : '打开预览')),
           h('button', { type: 'button', style: buttonStyle, onClick: stopSession }, '一键停下')
         ),
         diagnosis

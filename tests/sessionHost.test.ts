@@ -112,6 +112,26 @@ test('child-session-host.ps1: frozen contract literals are present and no hidden
   assert.equal(/Minimized/i.test(SCRIPT_SOURCE), false);
 });
 
+test('child-session-host.ps1: reads configured non-default RDP port and applies RDPPort on connect', () => {
+  assert.equal(SCRIPT_SOURCE.includes('function Get-ConfiguredRdpPort'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$script:RdpOcx.AdvancedSettings2.RDPPort = $rdpPort'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$script:RdpOcx.AdvancedSettings7.RDPPort = $rdpPort'), true);
+  assert.equal(SCRIPT_SOURCE.includes("$parts.Add('RdpPort=' + $diagPort)"), true);
+});
+
+test('child-session-host.ps1: listens for RDP disconnect and surfaces failure reason on next CredUI prompt', () => {
+  assert.equal(SCRIPT_SOURCE.includes("Register-ObjectEvent -InputObject $script:RdpOcx -EventName 'OnDisconnected'"), true);
+  assert.equal(SCRIPT_SOURCE.includes('function Get-RdpDisconnectHint'), true);
+  assert.equal(SCRIPT_SOURCE.includes('function Get-RdpConnectedState'), true);
+  assert.equal(SCRIPT_SOURCE.includes('function Get-RecentRdpDisconnectReason'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$script:ConnectSawConnecting -and $state -eq 0'), true);
+  assert.equal(SCRIPT_SOURCE.includes('Request-CredUiCredential -UserName $lockedName -Detail $script:LastConnectError'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$l1Timeout = [Math]::Min(8, $ConnectTimeoutSeconds)'), true);
+  assert.equal(SCRIPT_SOURCE.includes('function Reset-RdpClientState'), true);
+  assert.equal(SCRIPT_SOURCE.includes('$script:RdpOcx.AdvancedSettings2.EnableAutoReconnect = $false'), true);
+  assert.equal(SCRIPT_SOURCE.includes("[sid=' + $last + ', prev=' + $PreviousSessionId + ', rdpState=' + $lastState + ', extReason=' + $lastExt + ']"), true);
+});
+
 test('child-session-host.ps1: credential ladder and warm-reuse primitives are present', () => {
   const required = [
     'MsTscAx.MsTscAx.11',

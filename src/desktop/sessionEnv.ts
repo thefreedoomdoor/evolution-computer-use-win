@@ -84,6 +84,10 @@ export interface SessionEnvSnapshot {
   termServiceStartType: string | null;
   scheduleStatus: string | null;
   scheduleStartType: string | null;
+  sessionEnvStatus: string | null;
+  umRdpServiceStatus: string | null;
+  lanmanServerStatus: string | null;
+  vaultSvcStatus: string | null;
   serviceDll: string | null;
   serviceDllIsNative: boolean | null;
   rdpWrapperDetected: boolean | null;
@@ -92,6 +96,9 @@ export interface SessionEnvSnapshot {
   fDenyTSConnectionsEffective: number | null;
   rdpPort: number | null;
   portListening: boolean | null;
+  rdpSecurityLayer: number | null;
+  rdpCertCount: number | null;
+  rdpCertValid: boolean | null;
   localhostLoopback: boolean | null;
   rdpHardwareGpu: boolean | null;
   avcHardwareEncodePreferred: number | null;
@@ -344,6 +351,14 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
   const termFields = termRecord ? flattenScalars(termRecord) : null;
   const scheduleRecord = findRecord(raw, ['schedule', 'Schedule']);
   const scheduleFields = scheduleRecord ? flattenScalars(scheduleRecord) : null;
+  const sessionEnvRecord = findRecord(raw, ['sessionEnv', 'SessionEnv']);
+  const sessionEnvFields = sessionEnvRecord ? flattenScalars(sessionEnvRecord) : null;
+  const umRdpServiceRecord = findRecord(raw, ['umRdpService', 'UmRdpService']);
+  const umRdpServiceFields = umRdpServiceRecord ? flattenScalars(umRdpServiceRecord) : null;
+  const lanmanServerRecord = findRecord(raw, ['lanmanServer', 'LanmanServer']);
+  const lanmanServerFields = lanmanServerRecord ? flattenScalars(lanmanServerRecord) : null;
+  const vaultSvcRecord = findRecord(raw, ['vaultSvc', 'VaultSvc']);
+  const vaultSvcFields = vaultSvcRecord ? flattenScalars(vaultSvcRecord) : null;
   const termDllRecord = findRecord(raw, ['termServiceDll']);
   const termDllFields = termDllRecord ? flattenScalars(termDllRecord) : null;
   const graphicsRecord = findRecord(raw, ['graphics']);
@@ -410,6 +425,10 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
   const termStartFromRecord = termFields ? readString(pick(termFields, ['startType', 'startMode', 'start'])) : null;
   const scheduleStatusFromRecord = scheduleFields ? readString(pick(scheduleFields, ['status', 'state', 'statusName'])) : null;
   const scheduleStartFromRecord = scheduleFields ? readString(pick(scheduleFields, ['startType', 'startMode', 'start'])) : null;
+  const sessionEnvStatusFromRecord = sessionEnvFields ? readString(pick(sessionEnvFields, ['status', 'state', 'statusName'])) : null;
+  const umRdpServiceStatusFromRecord = umRdpServiceFields ? readString(pick(umRdpServiceFields, ['status', 'state', 'statusName'])) : null;
+  const lanmanServerStatusFromRecord = lanmanServerFields ? readString(pick(lanmanServerFields, ['status', 'state', 'statusName'])) : null;
+  const vaultSvcStatusFromRecord = vaultSvcFields ? readString(pick(vaultSvcFields, ['status', 'state', 'statusName'])) : null;
   const termExistsFromRecord = termFields ? readBool(pick(termFields, ['exists'])) : null;
 
   const devicePasswordLessBuildVersion = readNumber(pick(map, ['devicePasswordLessBuildVersion', 'devicePasswordlessBuildVersion', 'passwordlessBuildVersion', 'DevicePasswordLessBuildVersion']));
@@ -447,6 +466,10 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
     termServiceStartType: termStartFromRecord ?? readString(pick(map, ['termServiceStartType', 'TermServiceStartType'])),
     scheduleStatus: scheduleStatusFromRecord ?? readString(pick(map, ['scheduleStatus', 'ScheduleStatus', 'scheduleState', 'ScheduleState'])),
     scheduleStartType: scheduleStartFromRecord ?? readString(pick(map, ['scheduleStartType', 'ScheduleStartType'])),
+    sessionEnvStatus: sessionEnvStatusFromRecord ?? readString(pick(map, ['sessionEnvStatus'])),
+    umRdpServiceStatus: umRdpServiceStatusFromRecord ?? readString(pick(map, ['umRdpServiceStatus'])),
+    lanmanServerStatus: lanmanServerStatusFromRecord ?? readString(pick(map, ['lanmanServerStatus'])),
+    vaultSvcStatus: vaultSvcStatusFromRecord ?? readString(pick(map, ['vaultSvcStatus'])),
     serviceDll,
     serviceDllIsNative,
     rdpWrapperDetected,
@@ -455,6 +478,9 @@ export function normalizeSessionEnvSnapshot(raw: unknown): SessionEnvSnapshot {
     fDenyTSConnectionsEffective: readNumber(pick(map, ['fDenyTSConnectionsEffective'])),
     rdpPort: readNumber(pick(map, ['rdpPort', 'portNumber', 'rdpPortNumber', 'terminalServicesPort'])),
     portListening: readBool(pick(map, ['portListening', 'portListen', 'rdpPortListening', 'tcpPortListening', 'portOpen', 'rdpPortOpen'])),
+    rdpSecurityLayer: readNumber(pick(map, ['rdpSecurityLayer', 'securityLayer'])),
+    rdpCertCount: readNumber(pick(map, ['rdpCertCount', 'certCount'])),
+    rdpCertValid: readBool(pick(map, ['rdpCertValid', 'certValid'])),
     localhostLoopback: readBool(pick(map, ['localhostLoopback', 'localhostDnsLoopback', 'localhostResolvesLoopback', 'loopbackOk', 'localhostResolvesToLoopback', 'dnsLoopback'])),
     rdpHardwareGpu:
       readBool(pick(map, ['rdpHardwareGpu', 'rdpHardwareGpuEnabled', 'enableHardwareGpu', 'enableRdpHardwareGpu', 'hardwareGpu', 'fEnableHardwareGpu', 'bEnumerateHWBeforeSW'])) ??
@@ -539,6 +565,22 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
     if (/^running$/i.test(snapshot.scheduleStatus)) add('schedule.status', 'ok', 'Schedule 服务运行中。');
     else add('schedule.status', 'block', 'Schedule 服务未运行（' + snapshot.scheduleStatus + '）。', true);
   }
+  if (snapshot.sessionEnvStatus !== null) {
+    if (/^running$/i.test(snapshot.sessionEnvStatus)) add('sessionEnv.status', 'ok', 'SessionEnv 服务运行中。');
+    else add('sessionEnv.status', 'block', 'SessionEnv（远程桌面配置）服务未运行（' + snapshot.sessionEnvStatus + '），精简版系统禁用该服务会导致子会话 SSL 握手失败（8199）。', true);
+  }
+  if (snapshot.umRdpServiceStatus !== null) {
+    if (/^running$/i.test(snapshot.umRdpServiceStatus)) add('umRdpService.status', 'ok', 'UmRdpService 服务运行中。');
+    else add('umRdpService.status', 'block', 'UmRdpService（远程桌面端口重定向）服务未运行（' + snapshot.umRdpServiceStatus + '）。', true);
+  }
+  if (snapshot.lanmanServerStatus !== null) {
+    if (/^running$/i.test(snapshot.lanmanServerStatus)) add('lanmanServer.status', 'ok', 'LanmanServer 服务运行中。');
+    else add('lanmanServer.status', 'warn', 'LanmanServer（Server）服务未运行（' + snapshot.lanmanServerStatus + '），部分本地管道或鉴权可能异常。', true);
+  }
+  if (snapshot.vaultSvcStatus !== null) {
+    if (/^running$/i.test(snapshot.vaultSvcStatus)) add('vaultSvc.status', 'ok', 'VaultSvc 服务运行中。');
+    else add('vaultSvc.status', 'warn', 'VaultSvc（凭据管理器）服务未运行（' + snapshot.vaultSvcStatus + '），记住子会话凭据可能失败。', true);
+  }
 
   if (snapshot.serviceDllIsNative === false || (snapshot.serviceDll !== null && !isNativeTermServiceDll(snapshot.serviceDll))) {
     add('termService.serviceDll', 'block', 'TermService 的 ServiceDll 被第三方程序接管（疑似 RDP Wrapper）：' + (snapshot.serviceDll ?? '未知路径') + '，应恢复为系统原生的 termsrv.dll。', true);
@@ -551,6 +593,12 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
 
   if (snapshot.rdpPort !== null && snapshot.rdpPort !== 3389) add('rdp.port', 'info', '远程桌面端口为 ' + snapshot.rdpPort + '（非默认 3389）。');
   if (snapshot.portListening === false) add('rdp.port.listening', 'block', 'TCP 端口 ' + (snapshot.rdpPort ?? 3389) + ' 没有在监听。', true);
+  if (snapshot.rdpCertCount === 0) {
+    const layerText = snapshot.rdpSecurityLayer !== null ? '（SecurityLayer=' + snapshot.rdpSecurityLayer + '）' : '';
+    add('rdp.tlsCert', 'warn', '本机 Remote Desktop 证书库为空' + layerText + '，子会话 SSL/TLS 握手可能超时（reason=8199）。请在管理员 PowerShell 生成自签名证书放入 Remote Desktop 存储、授权 NETWORK SERVICE 读取私钥后重启 TermService。');
+  } else if (snapshot.rdpCertCount !== null && snapshot.rdpCertCount > 0 && snapshot.rdpCertValid === false) {
+    add('rdp.tlsCert', 'warn', '本机 Remote Desktop 证书库中没有有效且含私钥的证书，子会话 SSL/TLS 握手可能失败。');
+  }
   if (snapshot.localhostLoopback === false) add('localhost.loopback', 'block', 'localhost 没有解析到本地回环地址。');
 
   if (snapshot.rdpHardwareGpu === false) add('rdp.hardwareGpu', 'block', '远程桌面硬件 GPU 策略尚未启用（bEnumerateHWBeforeSW）。', true);
@@ -603,7 +651,18 @@ export function diagnoseSessionEnv(raw: unknown): SessionEnvDiagnosis {
   }
 
   if (snapshot.activeChildSession === true) add('childSession.active', 'ok', '当前已有活动的子会话。');
-  if (snapshot.rebootPending === true) add('restart.pending', 'info', '有改动需要重启 Windows 后才能生效。');
+  if (snapshot.rebootPending === true) {
+    const rebootRaw = findRecord(raw, ['reboot']);
+    const rebootMap = rebootRaw ? flattenScalars(rebootRaw) : null;
+    const rebootReasons: string[] = [];
+    if (rebootMap) {
+      if (readBool(pick(rebootMap, ['pendingFileRename'])) === true) rebootReasons.push('PendingFileRenameOperations');
+      if (readBool(pick(rebootMap, ['cbsRebootPending'])) === true) rebootReasons.push('CBS RebootPending');
+      if (readBool(pick(rebootMap, ['windowsUpdateRebootRequired'])) === true) rebootReasons.push('WindowsUpdate RebootRequired');
+    }
+    const suffix = rebootReasons.length > 0 ? `（来源：${rebootReasons.join('、')}）` : '';
+    add('restart.pending', 'info', `有改动需要重启 Windows 后才能生效。${suffix}`);
+  }
 
   const blocking = findings.filter((finding) => finding.level === 'block' && finding.repairable !== true);
   const repairable = findings.filter((finding) => finding.repairable === true);

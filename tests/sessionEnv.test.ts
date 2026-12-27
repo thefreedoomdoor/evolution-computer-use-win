@@ -356,6 +356,73 @@ test('重启待办：reboot.pending 判 needs-restart', () => {
   const restart = finding(diagnosis, 'restart.pending');
   assert.equal(restart.level, 'info');
   assert.equal(restart.message, '有改动需要重启 Windows 后才能生效。');
+  const withReason = readyProbe();
+  withReason.reboot.pending = true;
+  withReason.reboot.pendingFileRename = true;
+  const reasonDiag = diagnoseSessionEnv(withReason);
+  assert.equal(
+    reasonDiag.findings.find((item) => item.code === 'restart.pending')?.message,
+    '有改动需要重启 Windows 后才能生效。（来源：PendingFileRenameOperations）',
+  );
+});
+
+test('RDP TLS 证书：证书库为空或无有效私钥证书时给出 warn，不阻断就绪也不漏报', () => {
+  const emptyCert = readyProbe();
+  Object.assign(emptyCert.rdp, { securityLayer: 2, certCount: 0, certValid: false });
+  const dEmpty = diagnoseSessionEnv(emptyCert);
+  assert.equal(dEmpty.status, 'ready');
+  assert.equal(
+    finding(dEmpty, 'rdp.tlsCert').message,
+    '本机 Remote Desktop 证书库为空（SecurityLayer=2），子会话 SSL/TLS 握手可能超时（reason=8199）。请在管理员 PowerShell 生成自签名证书放入 Remote Desktop 存储、授权 NETWORK SERVICE 读取私钥后重启 TermService。',
+  );
+  assert.equal(finding(dEmpty, 'rdp.tlsCert').level, 'warn');
+
+  const invalidCert = readyProbe();
+  Object.assign(invalidCert.rdp, { securityLayer: 2, certCount: 1, certValid: false });
+  const dInvalid = diagnoseSessionEnv(invalidCert);
+  assert.equal(dInvalid.status, 'ready');
+  assert.equal(
+    finding(dInvalid, 'rdp.tlsCert').message,
+    '本机 Remote Desktop 证书库中没有有效且含私钥的证书，子会话 SSL/TLS 握手可能失败。',
+  );
+
+  const validCert = readyProbe();
+  Object.assign(validCert.rdp, { securityLayer: 2, certCount: 1, certValid: true });
+  assert.equal(diagnoseSessionEnv(validCert).findings.some((item) => item.code === 'rdp.tlsCert'), false);
+});
+
+test('精简版 Win11 禁用服务：SessionEnv/UmRdpService 阻塞可修复，LanmanServer/VaultSvc 警告可修复', () => {
+  const probe = readyProbe();
+  Object.assign(probe.services, {
+    sessionEnv: { exists: true, status: 'Stopped', startType: 'Disabled' },
+    umRdpService: { exists: true, status: 'Stopped', startType: 'Disabled' },
+    lanmanServer: { exists: true, status: 'Stopped', startType: 'Disabled' },
+    vaultSvc: { exists: true, status: 'Stopped', startType: 'Manual' },
+  });
+  const d = diagnoseSessionEnv(probe);
+  assert.equal(d.status, 'needs-repair');
+  assert.equal(finding(d, 'sessionEnv.status').level, 'block');
+  assert.equal(finding(d, 'sessionEnv.status').repairable, true);
+  assert.equal(finding(d, 'umRdpService.status').level, 'block');
+  assert.equal(finding(d, 'umRdpService.status').repairable, true);
+  assert.equal(finding(d, 'lanmanServer.status').level, 'warn');
+  assert.equal(finding(d, 'lanmanServer.status').repairable, true);
+  assert.equal(finding(d, 'vaultSvc.status').level, 'warn');
+  assert.equal(finding(d, 'vaultSvc.status').repairable, true);
+
+  const okProbe = readyProbe();
+  Object.assign(okProbe.services, {
+    sessionEnv: { exists: true, status: 'Running', startType: 'Manual' },
+    umRdpService: { exists: true, status: 'Running', startType: 'Manual' },
+    lanmanServer: { exists: true, status: 'Running', startType: 'Automatic' },
+    vaultSvc: { exists: true, status: 'Running', startType: 'Manual' },
+  });
+  const dOk = diagnoseSessionEnv(okProbe);
+  assert.equal(dOk.status, 'ready');
+  assert.equal(finding(dOk, 'sessionEnv.status').level, 'ok');
+  assert.equal(finding(dOk, 'umRdpService.status').level, 'ok');
+  assert.equal(finding(dOk, 'lanmanServer.status').level, 'ok');
+  assert.equal(finding(dOk, 'vaultSvc.status').level, 'ok');
 });
 
 test('可修复：childSessions 未启用判 needs-repair', () => {

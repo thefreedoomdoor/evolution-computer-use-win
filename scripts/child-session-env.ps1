@@ -394,6 +394,10 @@ function Invoke-Probe {
 
     $termInfo = Get-ServiceRecord 'TermService'
     $scheduleInfo = Get-ServiceRecord 'Schedule'
+    $sessionEnvInfo = Get-ServiceRecord 'SessionEnv'
+    $umRdpInfo = Get-ServiceRecord 'UmRdpService'
+    $lanmanServerInfo = Get-ServiceRecord 'LanmanServer'
+    $vaultSvcInfo = Get-ServiceRecord 'VaultSvc'
 
     $serviceDllRaw = Get-RegistryString $script:TermServiceParamsKey 'ServiceDll'
     $serviceDllExpanded = $null
@@ -412,6 +416,24 @@ function Invoke-Probe {
     $rdpPort = Get-RegistryDword $script:RdpTcpKey 'PortNumber'
     if ($null -eq $rdpPort) { $rdpPort = 3389 }
     $fEnableWinStation = Get-RegistryDword $script:RdpTcpKey 'fEnableWinStation'
+    $securityLayer = Get-RegistryDword $script:RdpTcpKey 'SecurityLayer'
+    $rdpCertCount = $null
+    $rdpCertValid = $null
+    try {
+        $certStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Remote Desktop', 'LocalMachine')
+        try {
+            $certStore.Open('ReadOnly')
+            $now = Get-Date
+            $rdpCertCount = [int]$certStore.Certificates.Count
+            $hasValidCert = $false
+            foreach ($c in $certStore.Certificates) {
+                if ($c.HasPrivateKey -and $c.NotBefore -le $now -and $c.NotAfter -ge $now) { $hasValidCert = $true; break }
+            }
+            $rdpCertValid = $hasValidCert
+        } finally {
+            try { $certStore.Close() } catch { }
+        }
+    } catch { }
 
     $portListening = $false
     $listeningAddresses = @()
@@ -509,6 +531,12 @@ function Invoke-Probe {
     if ($null -eq $fDenyTSConnections -or $fDenyTSConnections -ne 0) { $diagnostics += 'fDenyTSConnections is not 0.' }
     if (-not $portListening) { $diagnostics += 'RDP port is not listening.' }
     if (-not $localhostLoopback) { $diagnostics += 'localhost does not resolve to a loopback address.' }
+    if ($null -ne $rdpCertCount -and $rdpCertCount -eq 0) { $diagnostics += 'Remote Desktop TLS certificate store is empty.' }
+    elseif ($null -ne $rdpCertValid -and -not $rdpCertValid) { $diagnostics += 'Remote Desktop TLS certificate store has no valid certificate with private key.' }
+    if ($sessionEnvInfo.exists -and $sessionEnvInfo.status -ne 'Running') { $diagnostics += ('SessionEnv service is not running (' + $sessionEnvInfo.status + ').') }
+    if ($umRdpInfo.exists -and $umRdpInfo.status -ne 'Running') { $diagnostics += ('UmRdpService service is not running (' + $umRdpInfo.status + ').') }
+    if ($lanmanServerInfo.exists -and $lanmanServerInfo.status -ne 'Running') { $diagnostics += ('LanmanServer service is not running (' + $lanmanServerInfo.status + ').') }
+    if ($vaultSvcInfo.exists -and $vaultSvcInfo.status -ne 'Running') { $diagnostics += ('VaultSvc service is not running (' + $vaultSvcInfo.status + ').') }
     if ($null -eq $rdpHardwareGpu -or $rdpHardwareGpu -ne 1) { $diagnostics += 'RDP hardware GPU policy is not enabled.' }
     if ($null -eq $avcHardwareEncodePreferred -or $avcHardwareEncodePreferred -ne 1) { $diagnostics += 'AVCHardwareEncodePreferred is not 1.' }
     if ($null -eq $imageQuality -or $imageQuality -ne 2) { $diagnostics += 'ImageQuality is not 2.' }
@@ -578,6 +606,10 @@ function Invoke-Probe {
         services = [ordered]@{
             termService = $termInfo
             schedule = $scheduleInfo
+            sessionEnv = $sessionEnvInfo
+            umRdpService = $umRdpInfo
+            lanmanServer = $lanmanServerInfo
+            vaultSvc = $vaultSvcInfo
         }
         termServiceDll = [ordered]@{
             raw = $serviceDllRaw
@@ -597,6 +629,9 @@ function Invoke-Probe {
             listeningAddresses = $listeningAddresses
             localhostResolvesLoopback = $localhostLoopback
             localhostAddresses = $localhostAddresses
+            securityLayer = $securityLayer
+            certCount = $rdpCertCount
+            certValid = $rdpCertValid
         }
         graphics = [ordered]@{
             enumerateHwBeforeSw = $rdpHardwareGpu
@@ -659,12 +694,14 @@ function Get-ServiceRecord {
 function Test-PendingRenameNeedsReboot {
     param([string]$Entry)
     if ([string]::IsNullOrEmpty($Entry)) { return $false }
-    # App-store services (Gaming Services and packaged apps under WindowsApps) register a
-    # delayed rename of their own files at boot. They say nothing about the child-session
-    # configuration and must not keep reporting that a reboot is pending.
+    # Only pending renames touching Remote Desktop / child-session binaries require a reboot
+    # for the child-session environment. Unrelated app/driver renames (e.g. WindowsApps,
+    # gamingservices, antivirus drivers such as 360qpesv64.sys.886) must not trap status in
+    # "needs-restart" after every reboot.
     if ($Entry -match '\\WindowsApps\\') { return $false }
     if ($Entry -match 'gamingservices') { return $false }
-    return $true
+    if ($Entry -match '(?i)(termsrv|mstscax|wtsapi32|rdpcorets|rdpbase|rdpserverbase|rdpinput|rdpwsx|umrdp)') { return $true }
+    return $false
 }
 
 function Test-HasPendingFileRename {
@@ -850,7 +887,21 @@ function Invoke-Repair {
         Add-Change 'termService.serviceDll' $false ('Restore ServiceDll failed: ' + $_.Exception.Message)
     }
 
+    $sessionEnvBefore = Get-ServiceRecord 'SessionEnv'
+    $umRdpBefore = Get-ServiceRecord 'UmRdpService'
+    Set-ServiceForRepair 'SessionEnv' 'Manual' 'service.sessionEnv'
+    Set-ServiceForRepair 'UmRdpService' 'Manual' 'service.umRdpService'
+    Set-ServiceForRepair 'LanmanServer' 'Automatic' 'service.lanmanServer'
+    Set-ServiceForRepair 'VaultSvc' 'Manual' 'service.vaultSvc'
     if ($termServiceStartable) {
+        if (($sessionEnvBefore.exists -and $sessionEnvBefore.status -ne 'Running') -or ($umRdpBefore.exists -and $umRdpBefore.status -ne 'Running')) {
+            try {
+                Restart-Service -Name 'TermService' -Force -ErrorAction Stop
+                Add-Change 'service.termService.restart' $true 'Restarted TermService to apply SessionEnv / UmRdpService.'
+            } catch {
+                Add-Change 'service.termService.restart' $false ('TermService restart failed: ' + $_.Exception.Message)
+            }
+        }
         Set-ServiceForRepair 'TermService' 'Manual' 'service.termService'
     }
     Set-ServiceForRepair 'Schedule' 'Automatic' 'service.schedule'

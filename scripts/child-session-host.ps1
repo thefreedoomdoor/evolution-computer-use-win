@@ -42,6 +42,15 @@ Set-StrictMode -Version 2
 
 # ----- read-only diagnostics used by both -Action describe and the 516 path -----
 
+function Get-ConfiguredRdpPort {
+    try {
+        $v = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp', 'PortNumber', 3389)
+        $p = [int]$v
+        if ($p -ge 1 -and $p -le 65535) { return $p }
+    } catch { }
+    return 3389
+}
+
 function DescribeRdpServiceState {
     $parts = New-Object 'System.Collections.Generic.List[string]'
     try {
@@ -59,12 +68,15 @@ function DescribeRdpServiceState {
         $parts.Add('ServiceDll=ERROR:' + $_.Exception.Message)
     }
     try {
+        $diagPort = Get-ConfiguredRdpPort
         $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
         $found = $false
-        foreach ($endpoint in $listeners) { if ($endpoint.Port -eq 3389) { $found = $true } }
-        $parts.Add('Port3389Listening=' + $found)
+        foreach ($endpoint in $listeners) { if ($endpoint.Port -eq $diagPort) { $found = $true } }
+        $parts.Add('RdpPort=' + $diagPort)
+        $parts.Add('PortListening=' + $found)
+        if ($diagPort -eq 3389) { $parts.Add('Port3389Listening=' + $found) }
     } catch {
-        $parts.Add('Port3389Listening=ERROR:' + $_.Exception.Message)
+        $parts.Add('PortListening=ERROR:' + $_.Exception.Message)
     }
     try {
         $pol = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction Stop
@@ -357,6 +369,8 @@ $script:CredentialLevel = 'none'
 $script:TermServiceProcessId = 0
 $script:Stopping = $false
 $script:LastConnectError = ''
+$script:LastDisconnectCode = 0
+$script:ConnectSawConnecting = $false
 $script:Reused = $false
 $script:PreviewLastLocation = $null
 $script:AllowFormClose = $false
@@ -677,6 +691,10 @@ function Initialize-RdpControl {
     [void][ChildSessionNative]::ShowNoActivate($script:Form.Handle)
     [System.Windows.Forms.Application]::DoEvents()
     $script:RdpOcx = $script:Rdp.Ocx
+    try {
+        Unregister-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue
+        Register-ObjectEvent -InputObject $script:RdpOcx -EventName 'OnDisconnected' -SourceIdentifier 'EvocuRdpDisconnected' | Out-Null
+    } catch { }
 }
 
 function Start-ChromeWatch {
@@ -874,7 +892,7 @@ function Get-LockedUserName {
 }
 
 function Request-CredUiCredential {
-    param([string]$UserName)
+    param([string]$UserName, [string]$Detail = '')
     $inAuth = [IntPtr]::Zero
     $inAuthSize = [uint32]0
     if (-not [string]::IsNullOrEmpty($UserName)) {
@@ -893,7 +911,11 @@ function Request-CredUiCredential {
     $info = New-Object ChildSessionCredentialNative+CREDUI_INFO
     $info.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($info)
     $info.pszCaptionText = 'Local child session sign-in'
-    $info.pszMessageText = 'Enter this Windows account password (not the Hello PIN) for the local child session.'
+    $msg = 'Enter this Windows account password (not the Hello PIN) for the local child session.'
+    if (-not [string]::IsNullOrWhiteSpace($Detail)) {
+        $msg = $msg + "`nLast error: " + $Detail
+    }
+    $info.pszMessageText = $msg
     $authPackage = [uint32]0
     $outAuth = [IntPtr]::Zero
     $outAuthSize = [uint32]0
@@ -963,20 +985,108 @@ function Test-ChildSessionConnectionReady {
     return $true
 }
 
+function Get-RdpDisconnectHint {
+    param([int]$ReasonCode)
+    switch ($ReasonCode) {
+        516 { return 'connection refused or port unreachable' }
+        2055 { return 'logon failed (wrong password or policy)' }
+        2308 { return 'socket closed' }
+        260 { return 'DNS lookup failed' }
+        518 { return 'out of memory' }
+        2822 { return 'encryption error' }
+        8199 { return 'SSL/TLS handshake failed (cert trust or CredSSP)' }
+        4 { return 'internal disconnect or cancelled' }
+        default { return 'connection failed' }
+    }
+}
+
+function Get-RdpConnectedState {
+    try {
+        if ($null -eq $script:RdpOcx) { return -1 }
+        return [int]$script:RdpOcx.Connected
+    } catch { return -1 }
+}
+
+function Get-RecentRdpDisconnectReason {
+    param([DateTime]$Since)
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{
+            LogName = 'Microsoft-Windows-TerminalServices-RDPClient/Operational'
+            Id = 1026
+            StartTime = $Since
+        } -MaxEvents 1 -ErrorAction SilentlyContinue
+        if ($null -eq $ev) { return 0 }
+        $msg = [string]$ev.Message
+        if ($msg -match '=\s*(\d+)\)') {
+            return [int]$Matches[1]
+        }
+    } catch { }
+    return 0
+}
+
 function Wait-ChildSessionConnected {
     param([int]$TimeoutSeconds, [int]$PreviousSessionId = -1, [switch]$RequireRdpConnected)
+    $startLocal = (Get-Date).AddMilliseconds(-500)
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $nextLogPoll = [DateTime]::UtcNow.AddSeconds(2)
     $requireClient = [bool]$RequireRdpConnected
     while ([DateTime]::UtcNow -lt $deadline) {
         [System.Windows.Forms.Application]::DoEvents()
         $sid = [ChildSessionNative]::ChildSessionId()
         if (Test-ChildSessionConnectionReady -SessionId $sid -PreviousSessionId $PreviousSessionId -RequireRdpConnected $requireClient) { return $sid }
+        $ev = Get-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if ($null -ne $ev) {
+            try { $script:LastDisconnectCode = [int]$ev.SourceEventArgs.discReason } catch { $script:LastDisconnectCode = -1 }
+            Remove-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue
+        }
+        if ($script:LastDisconnectCode -ne 0) {
+            $hint = Get-RdpDisconnectHint -ReasonCode $script:LastDisconnectCode
+            $script:LastConnectError = 'RDP disconnected (reasonCode=' + $script:LastDisconnectCode + ', ' + $hint + ').'
+            return -1
+        }
+        $state = Get-RdpConnectedState
+        if ($state -eq 2 -or $state -eq 1) {
+            $script:ConnectSawConnecting = $true
+        } elseif ($script:ConnectSawConnecting -and $state -eq 0) {
+            $ext = 0
+            try { $ext = [int]$script:RdpOcx.ExtendedDisconnectReason } catch { }
+            $script:LastConnectError = 'RDP disconnected before session became ready (extendedReason=' + $ext + ').'
+            return -1
+        }
+        if ([DateTime]::UtcNow -ge $nextLogPoll) {
+            $nextLogPoll = [DateTime]::UtcNow.AddSeconds(2)
+            $logCode = Get-RecentRdpDisconnectReason -Since $startLocal
+            if ($logCode -ne 0) {
+                $hint = Get-RdpDisconnectHint -ReasonCode $logCode
+                $script:LastConnectError = 'RDP disconnected (reasonCode=' + $logCode + ', ' + $hint + ').'
+                return -1
+            }
+        }
         Start-Sleep -Milliseconds 200
     }
     [System.Windows.Forms.Application]::DoEvents()
     $last = [ChildSessionNative]::ChildSessionId()
     if (Test-ChildSessionConnectionReady -SessionId $last -PreviousSessionId $PreviousSessionId -RequireRdpConnected $requireClient) { return $last }
+    if ([string]::IsNullOrWhiteSpace($script:LastConnectError)) {
+        $lastState = Get-RdpConnectedState
+        $lastExt = 0
+        try { $lastExt = [int]$script:RdpOcx.ExtendedDisconnectReason } catch { }
+        $script:LastConnectError = 'Timed out waiting for child session connection (' + $TimeoutSeconds + 's) [sid=' + $last + ', prev=' + $PreviousSessionId + ', rdpState=' + $lastState + ', extReason=' + $lastExt + '].'
+    }
     return -1
+}
+
+function Reset-RdpClientState {
+    try {
+        if ($null -ne $script:RdpOcx -and [int]$script:RdpOcx.Connected -ne 0) {
+            $script:RdpOcx.Disconnect()
+            $end = [DateTime]::UtcNow.AddSeconds(3)
+            while ([DateTime]::UtcNow -lt $end -and [int]$script:RdpOcx.Connected -ne 0) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    } catch { }
 }
 
 function Set-RdpCredentials {
@@ -1009,16 +1119,23 @@ function Connect-ChildSession {
     $ocx = $script:Rdp.Ocx
     $enabled = [ChildSessionNative]::EnableChildSession($ocx)
     if (-not $enabled) { throw 'ConnectToChildSession could not be enabled.' }
+    $rdpPort = Get-ConfiguredRdpPort
     try {
         $script:RdpOcx.Server = 'localhost'
         $script:RdpOcx.DesktopWidth = $Width
         $script:RdpOcx.DesktopHeight = $Height
         $script:RdpOcx.ColorDepth = 32
+        $script:RdpOcx.AdvancedSettings2.RDPPort = $rdpPort
         $script:RdpOcx.AdvancedSettings2.SmartSizing = $true
         $script:RdpOcx.AdvancedSettings2.DisplayConnectionBar = $false
         $script:RdpOcx.AdvancedSettings2.RedirectDrives = $false
         $script:RdpOcx.AdvancedSettings2.RedirectPrinters = $false
+        $script:RdpOcx.AdvancedSettings2.EnableAutoReconnect = $false
     } catch { }
+    try { $script:RdpOcx.AdvancedSettings7.RDPPort = $rdpPort } catch { }
+    try { $script:RdpOcx.AdvancedSettings5.AuthenticationLevel = 0 } catch { }
+    try { $script:RdpOcx.AdvancedSettings9.AuthenticationLevel = 0 } catch { }
+    try { $script:RdpOcx.AdvancedSettings7.EnableCredSspSupport = $true } catch { }
     try { $script:RdpOcx.AdvancedSettings9.EnableCredSspSupport = $true } catch { }
     # Start the child session without explorer so the user's Run startup entries
     # (Steam, QQ, WeChat, ...) never launch in it and cannot displace the main
@@ -1031,21 +1148,31 @@ function Connect-ChildSession {
     $script:CredentialLevel = 'current-token'
     try { Set-RdpCredentials -UserName '' -Password '' } catch { }
     $script:LastConnectError = ''
+    $script:LastDisconnectCode = 0
+    $script:ConnectSawConnecting = $false
+    Remove-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue
     try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
     $waitPrevious = $existing
     if ($reuseExisting) { $waitPrevious = -1 }
-    $sid = Wait-ChildSessionConnected -TimeoutSeconds $ConnectTimeoutSeconds -PreviousSessionId $waitPrevious -RequireRdpConnected:$reuseExisting
+    $l1Timeout = [Math]::Min(8, $ConnectTimeoutSeconds)
+    $sid = Wait-ChildSessionConnected -TimeoutSeconds $l1Timeout -PreviousSessionId $waitPrevious -RequireRdpConnected:$reuseExisting
     if ($sid -gt 0) {
         if ($reuseExisting -and $sid -eq $existing) { $script:Reused = $true }
         return (Complete-ChildSessionConnect -SessionId $sid -Preview $Preview)
     }
+    Reset-RdpClientState
 
     # L2: saved credential from the tool-owned Credential Manager target, then CurrentUser DPAPI.
     $saved = Get-SavedCredential
     if ($null -ne $saved) {
         if ($saved['source'] -eq 'dpapi') { $script:CredentialLevel = 'dpapi' } else { $script:CredentialLevel = 'credential-manager' }
+        Reset-RdpClientState
         try { Set-RdpCredentials -UserName $saved['user'] -Password $saved['password'] } catch { }
         $previous = [ChildSessionNative]::ChildSessionId()
+        $script:LastConnectError = ''
+        $script:LastDisconnectCode = 0
+        $script:ConnectSawConnecting = $false
+        Remove-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue
         try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
         $waitPrevious = $previous
         if ($reuseExisting) { $waitPrevious = -1 }
@@ -1062,7 +1189,7 @@ function Connect-ChildSession {
     $attempt = 0
     while ($attempt -lt 3) {
         $attempt = $attempt + 1
-        $cred = Request-CredUiCredential -UserName $lockedName
+        $cred = Request-CredUiCredential -UserName $lockedName -Detail $script:LastConnectError
         if ($null -eq $cred) {
             $script:LastConnectError = 'Windows credential prompt was cancelled.'
             return $false
@@ -1074,8 +1201,13 @@ function Connect-ChildSession {
             }
         }
         $script:CredentialLevel = 'credential-ui'
+        Reset-RdpClientState
         try { Set-RdpCredentials -UserName $cred.user -Password $cred.password -Domain $cred.domain } catch { }
         $previous = [ChildSessionNative]::ChildSessionId()
+        $script:LastConnectError = ''
+        $script:LastDisconnectCode = 0
+        $script:ConnectSawConnecting = $false
+        Remove-Event -SourceIdentifier 'EvocuRdpDisconnected' -ErrorAction SilentlyContinue
         try { $script:RdpOcx.Connect() } catch { $script:LastConnectError = $_.Exception.Message }
         $waitPrevious = $previous
         if ($reuseExisting) { $waitPrevious = -1 }
@@ -1158,7 +1290,7 @@ try {
                         foreach ($k in $row.Keys) { $reply[$k] = $row[$k] }
                         Write-JsonLine $reply
                     } elseif ($command -eq 'disconnect') {
-                        try { if ($null -ne $script:Rdp) { $script:RdpOcx.Disconnect() } } catch { }
+                        if ($null -ne $script:Rdp) { Reset-RdpClientState }
                         $script:Connected = $false
                         $script:ChildSessionId = -1
                         $script:PreviewVisible = $false
@@ -1197,6 +1329,6 @@ try {
     Stop-ChromeWatch
     Restore-LoopbackCertificateTrust
     $script:AllowFormClose = $true
-    try { if ($null -ne $script:Rdp) { $script:RdpOcx.Disconnect() } } catch { }
+    if ($null -ne $script:Rdp) { Reset-RdpClientState }
     try { if ($null -ne $script:Form) { $script:Form.Close() } } catch { }
 }

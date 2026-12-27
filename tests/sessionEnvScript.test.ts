@@ -144,7 +144,7 @@ test('probe structure: top-level contract and evidence block keys are present', 
     wtsapi32: ['loaded', 'exports', 'allPresent', 'missingExports'],
     childSessions: ['enabled', 'enabledQueryOk', 'childSessionId', 'currentSessionId'],
     termServiceDll: ['raw', 'expanded', 'expected', 'exists', 'isNative', 'rdpWrapperDetected'],
-    rdp: ['fDenyTSConnections', 'fDenyTSConnectionsPolicy', 'fDenyTSConnectionsEffective', 'portNumber', 'fEnableWinStation', 'portListening', 'listeningAddresses', 'localhostResolvesLoopback', 'localhostAddresses'],
+    rdp: ['fDenyTSConnections', 'fDenyTSConnectionsPolicy', 'fDenyTSConnectionsEffective', 'portNumber', 'fEnableWinStation', 'portListening', 'listeningAddresses', 'localhostResolvesLoopback', 'localhostAddresses', 'securityLayer', 'certCount', 'certValid'],
     graphics: ['enumerateHwBeforeSw', 'avcHardwareEncodePreferred', 'imageQuality', 'dwmFrameInterval', 'sessionFrameRate'],
     login: ['devicePasswordLessBuildVersion', 'devicePasswordLessState', 'limitBlankPasswordUse', 'limitBlankPasswordUseEffective', 'blankPasswordBlocked', 'accountType', 'accountName', 'lastLoggedOnProvider', 'lastLogonProviderKind', 'helloPinConfigured', 'savedCredentialState', 'credentialSubkeyState'],
     mstscax: ['dllPath', 'dllExists', 'progId', 'clsid', 'available'],
@@ -152,9 +152,13 @@ test('probe structure: top-level contract and evidence block keys are present', 
     summary: ['isWindows64Bit', 'isSystemVersionSupported', 'systemVersionDisplay', 'isAdministrator', 'isChildSessionsEnabled', 'isRdpHardwareGpuEnabled', 'sessionFrameRate', 'termServiceStatus', 'isTermServiceRunning', 'scheduleServiceStatus', 'isScheduleServiceRunning', 'activeChildSessionId', 'isAgentConnected', 'diagnosticMessages'],
   };
   for (const [name, keys] of Object.entries(shapes)) assertObjectKeys(report[name], keys, name);
-  assertObjectKeys(report.services, ['termService', 'schedule'], 'services');
+  assertObjectKeys(report.services, ['termService', 'schedule', 'sessionEnv', 'umRdpService', 'lanmanServer', 'vaultSvc'], 'services');
   assertObjectKeys(report.services.termService, ['exists', 'status', 'startType'], 'services.termService');
   assertObjectKeys(report.services.schedule, ['exists', 'status', 'startType'], 'services.schedule');
+  assertObjectKeys(report.services.sessionEnv, ['exists', 'status', 'startType'], 'services.sessionEnv');
+  assertObjectKeys(report.services.umRdpService, ['exists', 'status', 'startType'], 'services.umRdpService');
+  assertObjectKeys(report.services.lanmanServer, ['exists', 'status', 'startType'], 'services.lanmanServer');
+  assertObjectKeys(report.services.vaultSvc, ['exists', 'status', 'startType'], 'services.vaultSvc');
   assert.deepEqual(Object.keys(report.wtsapi32.exports).sort(), ['WTSEnableChildSessions', 'WTSGetChildSessionId', 'WTSIsChildSessionsEnabled', 'WTSQueryUserToken'].sort());
   for (const value of Object.values(report.wtsapi32.exports)) assert.equal(typeof value, 'boolean');
   assert.equal(Array.isArray(report.issues), true);
@@ -279,8 +283,9 @@ test('regression: app-store pending renames never report a reboot, system files 
     { array: false, values: [] },
     { array: true, values: ['\\??\\C:\\Windows\\System32\\termsrv.dll', ''] },
     { array: true, values: [gaming, '\\??\\C:\\Windows\\System32\\termsrv.dll'] },
+    { array: true, values: ['*2\\??\\C:\\WINDOWS\\system32\\drivers\\360qpesv64.sys.886', ''] },
   ];
-  assert.deepEqual(runPendingRenameScenarios(scenarios), [false, false, false, false, false, true, true]);
+  assert.deepEqual(runPendingRenameScenarios(scenarios), [false, false, false, false, false, true, true, false]);
 });
 
 test('boundary: omitted -Action defaults to probe and all three -FrameRate values are accepted', () => {
