@@ -10,6 +10,7 @@ import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, run
 import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap, type Procedure } from './procedures/format.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { parseBatch, runBatch } from './desktop/batch.ts';
+import { parsePageBatch, runPageBatch } from './browser/pageBatch.ts';
 import { DESKTOP_MODES, isDesktopMode, type DesktopMode } from './desktop/mode.ts';
 
 /** 每一步都可以说为什么做：这句话原样写进审计，用户看得见 agent 的打算。 */
@@ -29,11 +30,11 @@ export interface ToolsDeps {
   /** Where what procedures read as messages is filed; without one the rows are only returned. */
   messages?: MessageSink;
   /** Background mode: one window, posted input. */
-  desktop?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
+  desktop?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
   /** Foreground mode is on: the desktop tool works the whole screen through these instead; saved operations still replay through `desktop`. */
-  screen?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
+  screen?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
   /** Session mode: the child-session container's desktop (real input); saved `where: 'session'` operations replay through these. */
-  session?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined };
+  session?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
   /** Per-app policies: which mode this one step should run in; absent when the host has no policies. */
   pick?(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined>;
   /** The mode the user's computer is in now; absent when the host does not offer desktop control at all. */
@@ -162,6 +163,25 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       execute: async () => ({ text: '这是专用浏览器当前页面的截图。', images: [{ data: await run(p => p.shot(), true), mediaType: 'image/png' }] }) }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS（可 return 一个能转成 JSON 的值），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
       execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000), true) }),
+    defineTool({ name: 'page_delta', description: '只读当前页面相对上次读取/增量观察的变化（+ 新增 / ~ 变更 / - 消失 的控件 ref），大幅减少 token 消耗；跳转或无基线时返回精简快照。', parameters: { reason: REASON },
+      execute: async () => run(async p => p.delta ? p.delta() : p.read({ page: 1 }), true) }),
+    defineTool({ name: 'page_batch', description: '一次 MCP 往返连跑多步网页操作（click/type/press/scroll/wait/expect/eval/open），支持 optional 与本地 expect 断言，遇到 outward:true（未传 confirm:true）或断言失败立刻停下；末尾默认只返回紧凑语义增量（不截图）。', parameters: {
+      steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"click","ref":1},{"action":"type","ref":2,"text":"hi"},{"action":"press","key":"Enter"}]' },
+      stopOnError: { type: 'boolean', description: '某步失败就停（默认 true）' },
+      confirm: { type: 'boolean', description: '允许执行标了 outward:true 的不可逆步骤（默认 false，遇边界强停）' },
+      returnDelta: { type: 'boolean', description: '结束时附带紧凑 DOM 增量（默认 true）' },
+      reason: REASON,
+    }, execute: async (input, context) => run(async p => {
+      const steps = parsePageBatch(input.steps);
+      const outcome = await runPageBatch(p, steps, {
+        signal: context.signal,
+        stopOnError: input.stopOnError !== false,
+        confirm: input.confirm === true,
+        returnDelta: input.returnDelta !== false,
+      });
+      if (!outcome.ok) throw new Error(outcome.text);
+      return outcome.text;
+    }) }),
   ];
   /** Best-effort fingerprint: when a desktop/screen operation's first step opens the program bound right now, record its exe/title. */
   function withWindow(json: string): string {
@@ -227,15 +247,19 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const wholeScreen = routed ? routed.screen : deps.screen !== undefined;
       return pictured(await (routed?.live ?? live).act(input), wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
     } }),
-    defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒）：前面各步不附图、只有最后一步附一张截图校验——比一步一次调用省往返。steps 是 JSON 字符串数组，只允许 click/drag/move/type/press/scroll/uia/paste/wait；不能含 open/close/finish/record/stop/review/shot/zoom/clipboard/offscreen/onscreen。失败照实说，不重试、不伪造。', parameters: {
+    defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验——比一步一次调用省往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
       steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"click","x":120,"y":80},{"action":"type","text":"你好"},{"action":"press","key":"enter"}]' },
-      verify: { type: 'boolean', description: '最后一步是否附图，默认 true' }, stopOnError: { type: 'boolean', description: '某步失败是否停下，默认 true' }, reason: REASON,
+      verify: { type: 'boolean', description: '最后一步是否附图，默认 true' },
+      stopOnError: { type: 'boolean', description: '某步失败是否停下，默认 true' },
+      confirm: { type: 'boolean', description: '允许执行标了 outward:true 的不可逆步骤，默认 false' },
+      abortOnPopup: { type: 'boolean', description: '步间检测到新窗口弹窗时立刻中止，默认 false' },
+      reason: REASON,
     }, execute: async (input, context) => {
       context.signal.throwIfAborted();
       const steps = parseBatch(input.steps);
       let target = live;
-      if (deps.pick) {
-        const runnable = steps.filter(step => step.action !== 'wait');
+      const runnable = steps.filter(step => step.action !== 'wait' && step.action !== 'expect');
+      if (deps.pick && runnable.length > 0) {
         const first = await deps.pick(runnable[0] as unknown as Record<string, unknown>);
         const screenMode = first ? first.screen : deps.screen !== undefined;
         if (first?.live) target = first.live;
@@ -246,7 +270,45 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           if (mode !== screenMode || !sameTarget) throw new Error('一批动作必须在同一个模式里（都后台、都子会话或都前台）：有一步被应用策略分到了另一个模式，请拆成两批');
         }
       }
-      const outcome = await runBatch(steps, { act: step => target.act(step), signal: context.signal, stopOnError: input.stopOnError !== false, verify: input.verify !== false, reason: typeof input.reason === 'string' ? input.reason : undefined });
+      let baselineHwnds: Set<number> | undefined;
+      if (input.abortOnPopup === true && typeof target.windows === 'function') {
+        try {
+          baselineHwnds = new Set((await target.windows()).map(w => w.hwnd));
+        } catch { /* popup detection is best-effort if listing fails */ }
+      }
+      const outcome = await runBatch(steps, {
+        act: step => target.act(step),
+        signal: context.signal,
+        stopOnError: input.stopOnError !== false,
+        verify: input.verify !== false,
+        confirm: input.confirm === true,
+        abortOnPopup: input.abortOnPopup === true,
+        checkPopup: baselineHwnds && typeof target.windows === 'function'
+          ? async () => {
+              const current = await target.windows!();
+              const fresh = current.find(w => !baselineHwnds!.has(w.hwnd));
+              return fresh ? `${fresh.title || fresh.exe || '未知新窗口'} (hwnd=${fresh.hwnd})` : undefined;
+            }
+          : undefined,
+        checkExpect: async step => {
+          const wantTitle = typeof step.title === 'string' && step.title.trim() ? step.title.trim() : '';
+          const wantText = typeof step.text === 'string' && step.text.trim() ? step.text.trim() : '';
+          if (wantTitle) {
+            const actual = target.about?.()?.title ?? '';
+            return actual.toLowerCase().includes(wantTitle.toLowerCase())
+              ? { ok: true, detail: `窗口标题含「${wantTitle}」` }
+              : { ok: false, detail: `当前窗口标题「${actual}」不含「${wantTitle}」` };
+          }
+          if (wantText) {
+            const listed = await target.act({ action: 'uia', op: 'list', shot: false, max: 200 });
+            return listed.text.includes(wantText)
+              ? { ok: true, detail: `控件树含「${wantText}」` }
+              : { ok: false, detail: `控件树未找到「${wantText}」` };
+          }
+          return { ok: false, detail: 'expect 需要 title 或 text' };
+        },
+        reason: typeof input.reason === 'string' ? input.reason : undefined,
+      });
       return outcome.image ? { text: outcome.text, images: [{ ...outcome.image, caption: '这是这一批最后一步之后用户电脑上的截图。' }] } : { text: outcome.text };
     } }),
     defineTool({ name: 'inspect_window', description: '先看一个窗口是什么程序、该怎么读它（无障碍文字 uia / 截图 / 网页 CDP），免得对没有可读控件的程序盲目截图、或对网页白列控件。只读，不点不动、不抢焦点。不传 app 就查当前绑定的窗口（后台）或最大的窗口（前台）。', parameters: { app: { type: 'string' }, reason: REASON },

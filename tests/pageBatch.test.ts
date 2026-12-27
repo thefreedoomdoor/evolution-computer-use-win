@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { parsePageBatch, runPageBatch, PAGE_BATCH_MAX } from '../src/browser/pageBatch.ts';
+import type { Page } from '../src/browser/page.ts';
+
+function fakePage(log: string[], options: { failOnClick?: number; deltaText?: string } = {}): Page {
+  let clicks = 0;
+  return {
+    async open(url) { log.push(`open:${url}`); },
+    async read() { return 'read'; },
+    async delta() { return options.deltaText ?? '示例 · https://example.com\n（无控件变化；未变 2）'; },
+    async brief() { return 'brief'; },
+    async location() { return '示例 · https://example.com'; },
+    async click(t) {
+      clicks += 1;
+      if (options.failOnClick === clicks) throw new Error('element missing');
+      log.push(`click:${JSON.stringify(t)}`);
+    },
+    async type(t, text) { log.push(`type:${JSON.stringify(t)}:${text}`); },
+    async press(key) { log.push(`press:${key}`); },
+    async scroll(dir) { log.push(`scroll:${dir}`); },
+    async wait() { log.push('wait'); },
+    async has() { return true; },
+    async extract() { return []; },
+    async evaluate(script) { log.push(`eval:${script}`); return 'ok'; },
+    async shot() { return Buffer.from('png'); },
+    async bringToFront() {},
+    takeDialogs() { return []; },
+  };
+}
+
+test('parsePageBatch validates shape, length and allowed actions', () => {
+  assert.throws(() => parsePageBatch(''), /JSON/);
+  assert.throws(() => parsePageBatch('[]'), /不能为空/);
+  assert.throws(() => parsePageBatch(JSON.stringify([{ action: 'bad' }])), /不支持/);
+  assert.throws(() => parsePageBatch(JSON.stringify(Array.from({ length: PAGE_BATCH_MAX + 1 }, () => ({ action: 'click', ref: 1 })))), /最多/);
+});
+
+test('runPageBatch executes chunk with expect/optional and returns single delta', async () => {
+  const log: string[] = [];
+  const steps = parsePageBatch(JSON.stringify([
+    { action: 'click', ref: 1 },
+    { action: 'click', ref: 99, optional: true },
+    { action: 'type', ref: 2, text: 'hello' },
+    { action: 'expect', condition: { text: 'OK' }, seconds: 0 },
+  ]));
+  const outcome = await runPageBatch(fakePage(log, { failOnClick: 2 }), steps);
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.completed, 3);
+  assert.ok(outcome.text.includes('optional 跳过'));
+  assert.ok(outcome.text.includes('expect：通过'));
+  assert.ok(outcome.text.includes('（无控件变化；未变 2）'));
+});
+
+test('runPageBatch stops at outward:true unless confirm:true', async () => {
+  const log: string[] = [];
+  const steps = parsePageBatch(JSON.stringify([
+    { action: 'click', ref: 1 },
+    { action: 'click', ref: 2, outward: true },
+  ]));
+  const halted = await runPageBatch(fakePage(log), steps);
+  assert.equal(halted.ok, false);
+  assert.equal(halted.haltedAtOutward, 2);
+  assert.equal(log.length, 1);
+
+  const ran = await runPageBatch(fakePage(log), steps, { confirm: true });
+  assert.equal(ran.ok, true);
+  assert.equal(ran.completed, 2);
+});

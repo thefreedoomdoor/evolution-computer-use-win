@@ -45,7 +45,7 @@ test('parseBatch rejects anything a batch must not do, with a sentence the model
     [JSON.stringify(Array.from({ length: BATCH_MAX + 1 }, () => ({ action: 'click' }))), `一批最多 ${BATCH_MAX} 步，这次给了 ${BATCH_MAX + 1} 步`],
     [JSON.stringify([1]), '第 1 步不是一个对象'],
     [JSON.stringify([{ x: 1 }]), '第 1 步缺少 action'],
-    [JSON.stringify([{ action: 'open' }]), '第 1 步的 action=open 不能在 batch 里用：batch 只做确定的一串输入动作（click/drag/move/type/press/scroll/uia/paste/wait）'],
+    [JSON.stringify([{ action: 'open' }]), '第 1 步的 action=open 不能在 batch 里用：batch 只做确定的一串输入动作（click/drag/move/type/press/scroll/uia/paste/wait/expect）'],
     [JSON.stringify([{ action: 'wait', seconds: 1 }]), '这一批全是 wait，没有要做的动作'],
   ];
   for (const [raw, message] of cases) assert.throws(() => parseBatch(raw), (error: Error) => error.message === message);
@@ -67,4 +67,40 @@ test('stopOnError false keeps going; verify false never returns a picture', asyn
   });
   assert.equal(outcome.text, '第 1 步 click：ok\n第 2 步 type 失败：不行\n第 3 步 press：ok');
   assert.equal(outcome.image, undefined, 'verify:false takes no picture, so every step stays quiet');
+});
+
+test('expect validates locally, optional skips failures, outward halts without confirm, abortOnPopup stops between steps', async () => {
+  const steps = parseBatch(JSON.stringify([
+    { action: 'click', x: 1, y: 2 },
+    { action: 'expect', title: '记事本' },
+    { action: 'click', x: 9, y: 9, optional: true },
+    { action: 'press', key: 'enter', outward: true },
+  ]));
+
+  await assert.rejects(
+    runBatch(steps, {
+      act: async step => { if (step.x === 9) throw new Error('弹窗不存在'); return { text: 'ok' }; },
+      checkExpect: async () => ({ ok: true, detail: '标题匹配' }),
+    }),
+    /已停在边界前/,
+  );
+
+  const ok = await runBatch(steps, {
+    confirm: true,
+    act: async step => { if (step.x === 9) throw new Error('弹窗不存在'); return { text: 'ok' }; },
+    checkExpect: async () => ({ ok: true, detail: '标题匹配' }),
+  });
+  assert.ok(ok.text.includes('第 2 步 expect：通过（标题匹配）'));
+  assert.ok(ok.text.includes('第 3 步 click（optional 跳过）：弹窗不存在'));
+  assert.ok(ok.text.includes('第 4 步 press：ok'));
+
+  let checks = 0;
+  await assert.rejects(
+    runBatch(parseBatch(JSON.stringify([{ action: 'click' }, { action: 'type', text: 'a' }])), {
+      abortOnPopup: true,
+      act: async () => ({ text: 'ok' }),
+      checkPopup: async () => (++checks === 1 ? '更新提示' : undefined),
+    }),
+    /检测到非预期弹窗：更新提示/,
+  );
 });

@@ -1,5 +1,7 @@
 import type { Cdp } from './cdp.ts';
 import { PAGE_LIB } from './pageLib.ts';
+import { diffControls, formatControlDelta } from '../shared/delta.ts';
+import { CLEAR_OBSERVER_DIRTY_SCRIPT, MUTATION_OBSERVER_SCRIPT, PageFastState, READ_OBSERVER_STATE_SCRIPT, type ObserverState } from './fastLoop.ts';
 import type { Anchor, Condition, ExtractSpec, Target } from '../procedures/format.ts';
 
 export interface Control { ref: number; role: string; name: string; view: boolean; value: string }
@@ -12,6 +14,8 @@ export interface DialogNote { type: string; message: string; accepted: boolean; 
 export interface Page {
   open(url: string): Promise<void>;
   read(options?: { page?: number; ref?: number }): Promise<string>;
+  /** Compact semantic diff (+ / ~ / -) of interactive controls since the previous read/delta on the same URL. */
+  delta?(): Promise<string>;
   brief(): Promise<string>;
   /** Just the current page's `title · url`, read cheaply; the same first line brief() gives, without walking the DOM. */
   location(): Promise<string>;
@@ -60,6 +64,10 @@ export function formatRead(snapshot: Snapshot, page = 1, perPage = PER_PAGE, tex
 export function createPage(cdp: Cdp): Page {
   // A new document restarts the page's numbering; carrying the highest number seen keeps an old number from ever naming another element.
   let highest = 0;
+  /** The last full snapshot taken on the current page, used to compute compact semantic deltas. */
+  let lastSnapshot: Snapshot | undefined;
+  /** Event-driven fast-loop cache keyed by document URL + MutationObserver version. */
+  const fastState = new PageFastState<Snapshot>();
   /** The last brief() and the URL it was taken at: a step that did not navigate reuses it instead of re-walking the DOM. */
   let briefCache: { url: string; text: string } | undefined;
   // A JS dialog blocks the page until it is answered; left alone it hangs every later Runtime.evaluate until the CDP
@@ -103,6 +111,8 @@ export function createPage(cdp: Cdp): Page {
   return {
     async open(url) {
       briefCache = undefined;
+      lastSnapshot = undefined;
+      fastState.invalidate();
       await cdp.send('Page.enable');
       let release = () => {};
       const loaded = new Promise<void>(resolve => {
@@ -116,7 +126,49 @@ export function createPage(cdp: Cdp): Page {
         await loaded;
       } finally { release(); }
     },
-    async read({ page = 1, ref } = {}) { return formatRead(await snapshot(ref), page); },
+    async read({ page = 1, ref } = {}) {
+      const snap = await snapshot(ref);
+      if (ref === undefined) lastSnapshot = snap;
+      return formatRead(snap, page);
+    },
+    async delta() {
+      // Fast-loop path: if a MutationObserver is installed and reports clean state at the same URL,
+      // skip re-walking the DOM and return in O(1) directly from memory.
+      let obs: ObserverState | null = null;
+      try {
+        const res = await cdp.send<{ result?: { value?: ObserverState | null } }>('Runtime.evaluate', {
+          expression: READ_OBSERVER_STATE_SCRIPT, returnByValue: true,
+        });
+        obs = res.result?.value ?? null;
+      } catch { /* fall back to direct snapshot */ }
+      if (obs && fastState.isFresh(obs) && fastState.cached) {
+        const header = `${fastState.cached.value.title || '（无标题）'} · ${fastState.cached.value.url}`;
+        return `${header}\n（无控件变化；未变 ${fastState.cached.value.controls.length}）`;
+      }
+
+      const prev = lastSnapshot;
+      const next = await snapshot();
+      lastSnapshot = next;
+      let storedVersion = obs?.version ?? 0;
+      try {
+        const installed = await cdp.send<{ result?: { value?: { version?: number } } }>('Runtime.evaluate', {
+          expression: MUTATION_OBSERVER_SCRIPT, returnByValue: true,
+        });
+        await cdp.send('Runtime.evaluate', { expression: CLEAR_OBSERVER_DIRTY_SCRIPT, returnByValue: true });
+        if (typeof installed.result?.value?.version === 'number') {
+          storedVersion = installed.result.value.version;
+        }
+      } catch { /* observer is best-effort optimization */ }
+      fastState.store(next.url, storedVersion, next);
+      const header = `${next.title || '（无标题）'} · ${next.url}`;
+      if (!prev || prev.url !== next.url) {
+        return formatRead(next, 1, 20, 400);
+      }
+      const diff = diffControls(prev.controls, next.controls);
+      return formatControlDelta(header, diff, {
+        titleChanged: { from: prev.title || '（无标题）', to: next.title || '（无标题）' },
+      });
+    },
     async brief() {
       // Within one URL the controls and text only change when the page itself does something; a click that navigates
       // changes the URL, so the cache is keyed by URL and a no-op step reuses the last brief instead of re-walking the DOM.

@@ -12,6 +12,7 @@ import { createRecording } from './recording.ts';
 import { createTurns, type DesktopResult } from './turns.ts';
 import { inspectWindow } from './inspect.ts';
 import { policyPerception } from '../policies.ts';
+import { diffControls, formatControlDelta, parseUiaElements, type ControlNode } from '../shared/delta.ts';
 import { errorText } from '../shared/faults.ts';
 import { watching } from './watching.ts';
 
@@ -168,6 +169,8 @@ export function createDesktop(deps: {
   let window: Window | undefined, view: View | undefined, shots = 0;
   /** The last picture's hash and whether an action (not just a look) preceded it, so an unchanged screen can be flagged. */
   let lastHash: string | undefined, expectChange = false;
+  /** Last UIA control list for semantic delta observation (zero-screenshot fast path). */
+  let lastUia: { hwnd: number; controls: ControlNode[] } | undefined;
   /** The agent browser's window, remembered so later pages keep being captured from the same background window. */
   let browseWindow: number | undefined;
   /** The program's windows as last seen, and the agent's last input: what changed after it, and how soon, is told to the agent. */
@@ -315,8 +318,25 @@ export function createDesktop(deps: {
    * agent skips the picture (and the settle wait) for a burst of sure actions and takes one shot at the end — fewer
    * images and fewer wasted tokens when it does not need to look between every step.
    */
-  async function after(done: string, clicked?: { x: number; y: number }, quiet = false): Promise<DesktopResult> {
-    if (quiet) return { text: done };
+  async function after(done: string, clicked?: { x: number; y: number }, quiet = false, observe?: DesktopInput['observe']): Promise<DesktopResult> {
+    if (quiet || observe === 'none') return { text: done };
+    if (observe === 'delta' && window) {
+      await pause(Math.min(settleMs, 80));
+      try {
+        const data = await call('uia', { hwnd: window.hwnd, op: 'list', max: 200 });
+        const nextControls = parseUiaElements(data.uia);
+        const header = `${done}${window.title ?? window.app}`;
+        if (!lastUia || lastUia.hwnd !== window.hwnd) {
+          lastUia = { hwnd: window.hwnd, controls: nextControls };
+          return { text: `${header}\n（已建立控件基线：${nextControls.length} 个；无附图）` };
+        }
+        const diff = diffControls(lastUia.controls, nextControls);
+        lastUia = { hwnd: window.hwnd, controls: nextControls };
+        return { text: formatControlDelta(header, diff) };
+      } catch (error) {
+        return { text: `${done}（delta 读取失败：${errorText(error)}；请改用 desktop shot 或 observe:"full"）` };
+      }
+    }
     await pause(settleMs);
     expectChange = true;
     return shot(done, clicked);
@@ -582,19 +602,19 @@ export function createDesktop(deps: {
       const at = onWindow(input.x, input.y);
       await refuseRealInputOnly(current().hwnd, '点击');
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
-      return after(pressed('点击', input.hold), at, input.quiet === true);
+      return after(pressed('点击', input.hold), at, input.quiet === true, input.observe);
     },
     drag: async input => {
       const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
       await refuseRealInputOnly(current().hwnd, '拖动');
       await call('drag', { hwnd: current().hwnd, x: from.x, y: from.y, x2: to.x, y2: to.y, right: input.right === true, hold: holdMs(input.hold) });
-      return after(dragged(input.hold), to, input.quiet === true);
+      return after(dragged(input.hold), to, input.quiet === true, input.observe);
     },
     move: async input => {
       const at = onWindow(input.x, input.y);
       await refuseRealInputOnly(current().hwnd, '移动鼠标');
       await call('move', { hwnd: current().hwnd, ...at });
-      return after('已把鼠标移过去，没有点击。', at, input.quiet === true);
+      return after('已把鼠标移过去，没有点击。', at, input.quiet === true, input.observe);
     },
     // UI Automation: the other road for programs that drop posted input. It only walks the open window's own subtree,
     // never activates it, never moves the real pointer, and never falls back to anything on its own.
@@ -608,6 +628,7 @@ export function createDesktop(deps: {
         const args: Record<string, unknown> = { hwnd: open.hwnd, op: 'list' };
         if (typeof input.max === 'number' && Number.isFinite(input.max)) args.max = Math.floor(input.max);
         const data = await call('uia', args);
+        lastUia = { hwnd: open.hwnd, controls: parseUiaElements(data.uia) };
         return { text: uiaListText(data.uia, open.title ?? open.app) };
       }
       const ref = typeof input.ref === 'string' ? input.ref.trim() : '';
@@ -695,7 +716,7 @@ export function createDesktop(deps: {
       if (at) await call('click', { hwnd: current().hwnd, ...at, right: false, count: 1 });
       await call('type', { hwnd: current().hwnd, text: input.text, delay: input.stream === true ? 45 : 0 });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
-      return after(input.submit ? '已输入并回车。' : '已输入。', at, input.quiet === true);
+      return after(input.submit ? '已输入并回车。' : '已输入。', at, input.quiet === true, input.observe);
     },
     // The user's shared text buffer: get is passive; set replaces what they copied; paste drops it into the window's
     // focused control. None of these moves the real pointer or takes the foreground.
@@ -719,7 +740,7 @@ export function createDesktop(deps: {
       if (input.x !== undefined || input.y !== undefined) await call('click', { hwnd: current().hwnd, ...onWindow(input.x, input.y), right: false, count: 1 });
       await call('paste', { hwnd: current().hwnd });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
-      return after(input.submit ? '已粘贴并回车。' : '已粘贴剪贴板的内容。', undefined, input.quiet === true);
+      return after(input.submit ? '已粘贴并回车。' : '已粘贴剪贴板的内容。', undefined, input.quiet === true, input.observe);
     },
     press: async input => {
       await refuseRealInputOnly(current().hwnd, '按键');
@@ -735,7 +756,7 @@ export function createDesktop(deps: {
         }
         throw error;
       }
-      return after(pressed(`按 ${rawKey}`, input.hold), undefined, input.quiet === true);
+      return after(pressed(`按 ${rawKey}`, input.hold), undefined, input.quiet === true, input.observe);
     },
     scroll: async input => {
       await refuseRealInputOnly(current().hwnd, '滚动');
@@ -744,7 +765,7 @@ export function createDesktop(deps: {
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
       const at = input.x === undefined && input.y === undefined ? onWindow(view.width / 2, view.height / 2) : onWindow(input.x, input.y);
       await call('scroll', { hwnd: current().hwnd, ...at, up: step[0], right: step[1] });
-      return after('已滚动。', undefined, input.quiet === true);
+      return after('已滚动。', undefined, input.quiet === true, input.observe);
     },
     // Progressive zoom: point at a region of the image you were just given (the full shot, or the last zoom frame) and
     // get a sharper crop of it. Coordinates read off the zoom frame are mapped back to the FULL image, which is what
@@ -861,7 +882,7 @@ export function createDesktop(deps: {
     /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
     endTask: (): Promise<string> => endTask(),
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
-    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; recording.clear(); turns.reset(); },
+    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; lastUia = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; recording.clear(); turns.reset(); },
   };
 }
 export interface DesktopInput {
@@ -888,6 +909,8 @@ export interface DesktopInput {
   max?: number;
   /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
   quiet?: boolean;
+  /** Observation mode hint (`none` skips waiting/shots; `delta`/`crop`/`full` select verbosity). Defaults to existing shot behavior. */
+  observe?: 'none' | 'delta' | 'crop' | 'full';
   /** For `uia`: also attach a picture (default is text-only). */
   shot?: boolean;
   /** For `registry`: the hive (default HKCU) and the value name; `path` (above) is the subkey. For `prockill`: `pid` or `name`. */

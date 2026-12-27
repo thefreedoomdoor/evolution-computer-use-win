@@ -8,11 +8,11 @@ import { errorText } from '../shared/faults.ts';
 import type { DesktopInput } from './desktop.ts';
 import type { DesktopResult } from './turns.ts';
 
-/** The actions a batch may contain. `wait` is a local pause, not a desktop action. */
-const ALLOWED = new Set(['click', 'drag', 'move', 'type', 'press', 'scroll', 'uia', 'paste', 'wait']);
+/** The actions a batch may contain. `wait` is a local pause and `expect` is a local zero-model assertion. */
+const ALLOWED = new Set(['click', 'drag', 'move', 'type', 'press', 'scroll', 'uia', 'paste', 'wait', 'expect']);
 export const BATCH_MAX = 25;
 /** Named in the error so the model knows the boundary. */
-const ALLOWED_HINT = 'click/drag/move/type/press/scroll/uia/paste/wait';
+const ALLOWED_HINT = 'click/drag/move/type/press/scroll/uia/paste/wait/expect';
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -55,6 +55,14 @@ export interface BatchOptions {
   stopOnError?: boolean;
   /** Take one picture after the last step (default true). With false the whole batch is text-only. */
   verify?: boolean;
+  /** Explicitly allow executing steps marked `outward: true` inside a batch. Default false (hard safety stop). */
+  confirm?: boolean;
+  /** Optional local assertion evaluator for `{ action: 'expect', ... }` steps. */
+  checkExpect?(step: DesktopInput): Promise<{ ok: boolean; detail?: string }>;
+  /** Optional popup/new-window check called between steps when `abortOnPopup` is true. */
+  checkPopup?(): Promise<string | undefined>;
+  /** Abort immediately when an unexpected popup/new window appears between steps. */
+  abortOnPopup?: boolean;
   /** Written into every step that did not bring its own reason. */
   reason?: string;
 }
@@ -69,24 +77,54 @@ const waitSeconds = (step: DesktopInput): number => {
 
 /**
  * Run the parsed steps in order. Every step but the last is `quiet` (no settle wait, no picture); the last takes one
- * picture unless `verify` is false. A failing step is reported, never faked: with `stopOnError` the whole batch fails
- * with the steps already done, so the model sees exactly how far it got.
+ * picture unless `verify` is false. Stops immediately on `outward: true` (unless `confirm: true`), failed `expect`,
+ * unexpected popup (`abortOnPopup`), or `AbortSignal`. Steps marked `optional: true` log and continue on failure.
  */
 export async function runBatch(steps: DesktopInput[], options: BatchOptions): Promise<BatchOutcome> {
   const stopOnError = options.stopOnError !== false;
   const verify = options.verify !== false;
-  const lastRunnable = steps.reduce((last, step, index) => (step.action === 'wait' ? last : index), -1);
+  const confirm = options.confirm === true;
+  const lastRunnable = steps.reduce((last, step, index) => (step.action === 'wait' || step.action === 'expect' ? last : index), -1);
   const total = steps.filter(step => step.action !== 'wait').length;
   const lines: string[] = [];
   let image: Image | undefined;
   let completed = 0;
   for (let i = 0; i < steps.length; i += 1) {
     options.signal?.throwIfAborted();
-    const step = steps[i]!;
+    const step = steps[i]! as DesktopInput & { optional?: boolean; outward?: boolean };
+    if (options.abortOnPopup && i > 0 && options.checkPopup) {
+      const popup = await options.checkPopup();
+      if (popup) {
+        throw new Error([...lines, `第 ${i + 1} 步前检测到非预期弹窗：${popup}`, `（已完成 ${completed}/${total} 步，后面的没有做）`].join('\n'));
+      }
+    }
+    if (step.outward && !confirm) {
+      throw new Error([...lines, `第 ${i + 1} 步 ${step.action} 标为 outward:true（不可逆操作），批处理已停在边界前；请确认后带 confirm:true 继续。`, `（已完成 ${completed}/${total} 步，后面的没有做）`].join('\n'));
+    }
     if (step.action === 'wait') {
       const seconds = waitSeconds(step);
       await pause(seconds * 1000);
       lines.push(`第 ${i + 1} 步：等待 ${seconds} 秒`);
+      continue;
+    }
+    if (step.action === 'expect') {
+      try {
+        if (!options.checkExpect) throw new Error('当前执行器不支持本地 expect 断言');
+        const check = await options.checkExpect(step);
+        if (!check.ok) throw new Error(check.detail || '断言未满足');
+        completed += 1;
+        lines.push(`第 ${i + 1} 步 expect：通过${check.detail ? `（${check.detail}）` : ''}`);
+      } catch (error) {
+        const line = `第 ${i + 1} 步 expect 失败：${errorText(error)}`;
+        if (step.optional) {
+          lines.push(`第 ${i + 1} 步 expect（optional 跳过）：${errorText(error)}`);
+          continue;
+        }
+        if (stopOnError) {
+          throw new Error([...lines, line, `（已完成 ${completed}/${total} 步，后面的没有做）`].join('\n'));
+        }
+        lines.push(line);
+      }
       continue;
     }
     const quiet = !(verify && i === lastRunnable);
@@ -98,6 +136,10 @@ export async function runBatch(steps: DesktopInput[], options: BatchOptions): Pr
       lines.push(`第 ${i + 1} 步 ${step.action}：${result.text}`);
       if (result.image) image = result.image;
     } catch (error) {
+      if (step.optional) {
+        lines.push(`第 ${i + 1} 步 ${step.action}（optional 跳过）：${errorText(error)}`);
+        continue;
+      }
       const line = `第 ${i + 1} 步 ${step.action} 失败：${errorText(error)}`;
       if (stopOnError) {
         throw new Error([...lines, line, `（已完成 ${completed}/${total} 步，后面的没有做）`].join('\n'));

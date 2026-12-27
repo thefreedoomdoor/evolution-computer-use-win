@@ -32,7 +32,7 @@ function setup(t: test.TestContext, options: { record?: () => Promise<never>; fa
 test('page tools act on its page and answer briefly; a page shot comes back as an image', async t => {
   const s = setup(t);
   const tools = s.tools();
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['computer_use', 'page_click', 'page_eval', 'page_open', 'page_press', 'page_read', 'page_scroll', 'page_shot', 'page_type', 'page_wait', 'procedure_note', 'procedure_routines', 'procedure_run', 'procedure_save']);
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['computer_use', 'page_batch', 'page_click', 'page_delta', 'page_eval', 'page_open', 'page_press', 'page_read', 'page_scroll', 'page_shot', 'page_type', 'page_wait', 'procedure_note', 'procedure_routines', 'procedure_run', 'procedure_save']);
   assert.match(await s.run(tools, 'page_open', { url: 'https://www.bilibili.com/' }), /\[1\] button 发送/);
   assert.match(await s.run(tools, 'page_click', { ref: 1 }), /已点击 \[1\]/);
   assert.deepEqual(s.calls, ['open https://www.bilibili.com/', 'click {"ref":1}']);
@@ -92,7 +92,7 @@ test('a saved operation is found with computer_use and run with procedure_run, w
   const s = setup(t);
   assert.match(await s.run(s.tools(), 'procedure_save', { json: dm() }), /^已保存 bilibili\/读私信（第 1 版）/);
   assert.match(await s.run(s.tools(), 'procedure_note', { category: 'bilibili', text: '网站：bilibili.com（B站）' }), /^已写好 bilibili 的说明（第 1 版）/);
-  assert.equal(s.tools().length, 14, 'saving never adds a tool');
+  assert.equal(s.tools().length, 16, 'saving never adds a tool');
   assert.match(await s.run(s.tools(), 'computer_use', { target: 'B站' }), /^bilibili\n网站：bilibili\.com（B站）\n操作：读私信\n/);
   assert.match(await s.run(s.tools(), 'computer_use', {}), /^现在能用：page_\*（专用浏览器）、procedure_\*（学会的操作）。\n学会的操作：bilibili（1 个）/, 'asked without a target, the modules come first');
   const out = await s.run(s.tools(), 'procedure_run', { path: 'bilibili/读私信', args: { uid: '42' } });
