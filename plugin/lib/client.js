@@ -2815,6 +2815,52 @@ window.__ModuleLoader__.load({
           .finally(() => { if (alive.current) setWorking(''); });
       };
 
+      const runHeaded = (opts, label) => {
+        if (working) return;
+        setWorking(label);
+        setError('');
+        setMessage('');
+        setOutput('');
+        fetchJson(API + '/browser/headed/install', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(opts || {}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.status) setStatus(data.status);
+            if (typeof data.output === 'string' && data.output) setOutput(data.output);
+            if (data.ok) setMessage(data.message || '操作已完成。');
+            else setError(data.message || '操作失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const setHeadedMode = (headed) => {
+        if (working) return;
+        setWorking('headed-mode');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/headed/mode', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ headed: Boolean(headed) }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.status) setStatus(data.status);
+            if (data.ok) setMessage(data.message || '已更新浏览器显示模式。');
+            else setError(data.message || '切换失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
       const runQuickSelftest = () => {
         if (working) return;
         setWorking('selftest');
@@ -2845,6 +2891,8 @@ window.__ModuleLoader__.load({
 
       const checks = status && Array.isArray(status.checks) ? status.checks : [];
       const browser = status && status.browser ? status.browser : null;
+      const headedBrowser = status && status.headedBrowser ? status.headedBrowser : null;
+      const headedEnabled = Boolean(status && status.headedEnabled);
       const lastSelftest = (quickResult && quickResult.summary) || (status && status.lastSelftest) || null;
       const busy = loading || Boolean(working);
 
@@ -2875,6 +2923,46 @@ window.__ModuleLoader__.load({
           ),
           message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, message) : null,
           error ? h(ErrorLine, { text: error }) : null
+        ),
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '专用浏览器图形界面（可视化观看）'),
+          h('div', { style: hintStyle }, '内置无头 Chromium 默认无窗口。按需安装固定版本 Chrome for Testing（159.0.8154.112）到用户数据目录（~/.evolution-computer-use/chromium-headed/，升级插件不会丢失），开启后可实时看到 Agent 操作的浏览器窗口；切换时保留同一份 profile 与登录态，下次网页操作生效。'),
+          h(
+            'div',
+            { style: { fontSize: '12px', opacity: 0.85 } },
+            (headedBrowser && headedBrowser.installed ? '✓ ' + headedBrowser.detail : '未安装图形界面浏览器')
+              + ' · 当前模式：' + (headedEnabled ? '有头（显示窗口）' : '无头（静默）')
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+            h('button', {
+              type: 'button',
+              style: Object.assign({}, buttonStyle, {
+                background: headedBrowser && headedBrowser.installed ? undefined : 'var(--dsw-alias-brand-primary, #5b8def)',
+                color: headedBrowser && headedBrowser.installed ? undefined : onBrandText,
+                borderColor: headedBrowser && headedBrowser.installed ? undefined : 'var(--dsw-alias-brand-primary, #5b8def)',
+              }),
+              disabled: busy || (status && status.canInstallHeaded === false),
+              onClick: () => runHeaded({ force: false }, 'headed-install'),
+            }, working === 'headed-install' ? '安装中…' : (headedBrowser && headedBrowser.installed ? '校验/修复图形界面' : '安装图形界面浏览器')),
+            h('button', {
+              type: 'button',
+              style: buttonStyle,
+              disabled: busy || !(headedBrowser && headedBrowser.installed),
+              onClick: () => setHeadedMode(!headedEnabled),
+            }, working === 'headed-mode' ? '切换中…' : (headedEnabled ? '切回无头模式' : '显示浏览器窗口（有头模式）')),
+            headedBrowser && headedBrowser.installed
+              ? h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy,
+                  onClick: () => runHeaded({ remove: true }, 'headed-remove'),
+                }, working === 'headed-remove' ? '移除中…' : '移除图形界面')
+              : null
+          )
         ),
         lastSelftest
           ? h(

@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createBrowser } from '../src/browser/browser.ts';
+import {
+  HEADED_ENTRY_REL,
+  HEADED_SOURCE_URL,
+  HEADED_VERSION,
+  effectiveHeadedMode,
+  headedRuntimeRoot,
+  headedRuntimeStatus,
+  readBrowserHeadedPref,
+  readBrowserRuntimeModeFile,
+  writeBrowserHeadedPref,
+} from '../src/browser/headed.ts';
+import { bundledLaunchArgs } from '../src/browser/runtime.ts';
+import { createComputerUse } from '../src/computer.ts';
+import { createMainDesktopSign } from '../src/desktop/sessionBanner.ts';
+import { Faults } from '../src/shared/faults.ts';
+import type { Cdp } from '../src/browser/cdp.ts';
+
+function fakeTempDir(t: test.TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-headed-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function installFakeHeaded(dataDir: string): string {
+  const root = headedRuntimeRoot(dataDir, {});
+  const exe = join(root, HEADED_ENTRY_REL);
+  mkdirSync(join(root, `win64-${HEADED_VERSION}`, 'chrome-win64'), { recursive: true });
+  writeFileSync(exe, Buffer.from('fake-chrome-binary'));
+  writeFileSync(join(root, 'manifest.json'), JSON.stringify({
+    schema: 1,
+    name: 'chrome-for-testing-headed',
+    version: HEADED_VERSION,
+    platform: 'win64',
+    entry: HEADED_ENTRY_REL,
+    entrySha256: 'a'.repeat(64),
+    archiveSha256: 'b'.repeat(64),
+    sourceUrl: HEADED_SOURCE_URL,
+  }), 'utf8');
+  return exe;
+}
+
+test('headedRuntimeStatus handles missing, corrupt, and valid installs cleanly', t => {
+  const dir = fakeTempDir(t);
+  const missing = headedRuntimeStatus(dir, {});
+  assert.equal(missing.installed, false);
+  assert.equal(missing.sourceUrl, HEADED_SOURCE_URL);
+
+  const root = headedRuntimeRoot(dir, {});
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'manifest.json'), '{not-json', 'utf8');
+  assert.equal(headedRuntimeStatus(dir, {}).installed, false);
+
+  // Path traversal entry must be rejected.
+  writeFileSync(join(root, 'manifest.json'), JSON.stringify({
+    schema: 1,
+    name: 'chrome-for-testing-headed',
+    version: HEADED_VERSION,
+    platform: 'win64',
+    entry: '../escape.exe',
+    entrySha256: 'a'.repeat(64),
+    archiveSha256: 'b'.repeat(64),
+    sourceUrl: HEADED_SOURCE_URL,
+  }), 'utf8');
+  assert.equal(headedRuntimeStatus(dir, {}).installed, false);
+
+  const exe = installFakeHeaded(dir);
+  const ok = headedRuntimeStatus(dir, {});
+  assert.equal(ok.installed, true);
+  assert.equal(ok.version, HEADED_VERSION);
+  assert.equal(ok.binary, exe);
+});
+
+test('browser headed preference defaults to false and respects env overrides', t => {
+  const dir = fakeTempDir(t);
+  assert.equal(readBrowserHeadedPref(dir), false);
+  assert.equal(effectiveHeadedMode(dir, {}), false);
+
+  writeBrowserHeadedPref(dir, true);
+  assert.equal(readBrowserHeadedPref(dir), true);
+  assert.equal(effectiveHeadedMode(dir, {}), true);
+  assert.equal(effectiveHeadedMode(dir, { EVOCU_BROWSER_HEADLESS: '1' }), false);
+
+  writeBrowserHeadedPref(dir, false);
+  assert.equal(effectiveHeadedMode(dir, { EVOCU_BROWSER_HEADLESS: '0' }), true);
+});
+
+test('bundledLaunchArgs adds --new-window only when headless is false', () => {
+  const policy = {
+    downloads: 'deny' as const,
+    maxUploadBytes: 10,
+    maxTabs: 8,
+    taskTimeoutMs: 1000,
+    launchTimeoutMs: 1000,
+    proxy: null,
+    ignoreCertificateErrors: false,
+    headless: true,
+  };
+  assert.equal(bundledLaunchArgs('C:/p', policy, { headless: true }).includes('--new-window'), false);
+  assert.equal(bundledLaunchArgs('C:/p', policy, { headless: false }).includes('--new-window'), true);
+});
+
+test('createBrowser uses headed Chromium when installed and enabled, and falls back to headless when missing', async t => {
+  const dir = fakeTempDir(t);
+  const profileDir = join(dir, 'browser');
+  mkdirSync(profileDir, { recursive: true });
+  const launched: Array<{ binary: string; headless: boolean | undefined }> = [];
+  const headlessBin = join(dir, 'headless.exe');
+  const fakeCdp: Cdp = {
+    async send() { return { result: { value: { url: 'about:blank', title: '', controls: [], text: '' } } } as never; },
+    on() { return () => {}; },
+    close() {},
+    closed: false,
+  };
+
+  let runningNow = 0;
+  const browser = createBrowser({
+    dataDir: dir,
+    profileDir,
+    faults: new Faults(),
+    running: async () => runningNow,
+    targets: async () => [{ id: 't1', type: 'page', url: 'about:blank', title: '', webSocketDebuggerUrl: 'ws://127.0.0.1/t1' }],
+    connect: async () => fakeCdp,
+    runtime: {
+      status: () => ({ state: 'ready', source: 'bundled', binary: headlessBin, version: HEADED_VERSION }),
+      verify: async () => ({
+        source: 'bundled', binary: headlessBin, version: HEADED_VERSION, root: dir, manifestPath: join(dir, 'm.json'),
+        manifest: { schema: 1, name: 'chromium-headless-shell', version: HEADED_VERSION, platform: 'win64', entry: 'headless.exe', entrySha256: 'a'.repeat(64), archiveSha256: 'b'.repeat(64), sourceUrl: 'https://example.com', license: 'LICENSE', sbom: 'SBOM.json' },
+      }),
+      launch: async (binary, _p, opts) => {
+        launched.push({ binary, headless: opts?.headless });
+        runningNow = 9222;
+        return 9222;
+      },
+    },
+  });
+
+  // Preference enabled before headed is installed -> safely falls back to headless shell.
+  writeBrowserHeadedPref(dir, true);
+  await browser.run(async p => p.location());
+  assert.deepEqual(launched[0], { binary: headlessBin, headless: true });
+  assert.equal(readBrowserRuntimeModeFile(profileDir), false);
+  assert.equal(browser.status().headed, false);
+
+  // Install headed Chromium -> next call hot-switches to headed binary while keeping the same profileDir.
+  const headedExe = installFakeHeaded(dir);
+  await browser.run(async p => p.location());
+  assert.deepEqual(launched[1], { binary: headedExe, headless: false });
+  assert.equal(readBrowserRuntimeModeFile(profileDir), true);
+  assert.equal(browser.status().headed, true);
+
+  // Switch back to headless -> hot-switches back cleanly.
+  writeBrowserHeadedPref(dir, false);
+  await browser.run(async p => p.location());
+  assert.deepEqual(launched[2], { binary: headlessBin, headless: true });
+  assert.equal(readBrowserRuntimeModeFile(profileDir), false);
+  assert.equal(browser.status().headed, false);
+  browser.dispose();
+});
+
+test('createMainDesktopSign plain mode renders DSH正在操作专用浏览器 with glow disabled', async () => {
+  const calls: Array<{ op: string; args: Record<string, unknown> }> = [];
+  const sign = createMainDesktopSign({
+    call: async (op, args = {}) => { calls.push({ op, args }); },
+  });
+  await sign(true, '专用浏览器', undefined, 'plain');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.op, 'sign');
+  assert.equal(calls[0]!.args.hwnd, 0);
+  assert.equal(calls[0]!.args.glow, false);
+  assert.equal(calls[0]!.args.text, 'DSH正在操作专用浏览器');
+  await sign(false);
+  assert.deepEqual(calls[1]!.args, { show: false });
+});
+
+test('computer.call shows browser banner for page_* calls and hides on stop without failing tools', async t => {
+  const dir = fakeTempDir(t);
+  const events: Array<{ show: boolean; app?: string }> = [];
+  const fakeBrowser = {
+    run: async <T>(work: (page: never, signal: AbortSignal) => Promise<T>) => work({
+      open: async () => {},
+      read: async () => '页 · http://example.com',
+      takeDialogs: () => [],
+    } as never, new AbortController().signal),
+    show: async () => {},
+    tabs: async () => [],
+    switchTab: async () => {},
+    closePage: async () => ({ closed: false, id: null }),
+    status: () => ({ state: 'stopped' as const, binary: null }),
+    stop: () => {},
+  };
+  const computer = createComputerUse({
+    dataDir: dir,
+    browser: fakeBrowser as never,
+    messages: false,
+    browserSign: async (show, app) => {
+      events.push({ show, app });
+      if (show) throw new Error('overlay busy');
+    },
+  });
+  const res = await computer.call('page_read', {});
+  assert.equal(res.text, '页 · http://example.com');
+  assert.deepEqual(events[0], { show: true, app: '专用浏览器' });
+  computer.stop();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(events[1], { show: false, app: undefined });
+});
+
+test('fetch-chromium-headed.mjs prints help and refuses unsafe short dest', () => {
+  const help = execFileSync(process.execPath, ['scripts/fetch-chromium-headed.mjs', '--help'], { encoding: 'utf8' });
+  assert.match(help, /chrome-win64\.zip/);
+  assert.throws(() => {
+    execFileSync(process.execPath, ['scripts/fetch-chromium-headed.mjs', '--dest', 'C:\\'], { encoding: 'utf8', stdio: 'pipe' });
+  });
+});

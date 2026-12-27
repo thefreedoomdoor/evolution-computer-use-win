@@ -205,6 +205,8 @@ export interface ComputerUseOptions {
   sessionAutostartDeps?: StartupGuardDeps;
   /** 仅供测试注入：子会话存续期间画在主桌面上的横幅；默认走主桌面的辅助进程。 */
   sessionSign?: MainDesktopSign;
+  /** 仅供测试注入：操作专用浏览器（page_*）时画在主桌面顶部的胶囊横幅；默认在真实 Windows + 非注入浏览器下复用主桌面辅助进程。 */
+  browserSign?: (show: boolean, app?: string) => Promise<void>;
 }
 
 /** The mailbox keeps at most this many unread inbox words; older ones give way. */
@@ -221,7 +223,7 @@ const MAILBOX = 20;
 export function createComputerUse(options: ComputerUseOptions) {
   const faults = options.faults ?? new Faults();
   const library = createProcedureLibrary(options.proceduresDir ?? join(options.dataDir, 'procedures'), { faults });
-  const browser = options.browser ?? createBrowser({ profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
+  const browser = options.browser ?? createBrowser({ dataDir: options.dataDir, profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
   const routines = createRoutines({ library, browser });
   const companion = () => options.name?.trim() || 'DSH';
@@ -400,6 +402,53 @@ export function createComputerUse(options: ComputerUseOptions) {
     const banner = sessionSignDriver;
     sessionSignDriver = undefined;
     if (banner && banner !== desktopUse?.driver) { try { banner.stop(); } catch { /* ignore */ } }
+  }
+  /** 专用浏览器顶部胶囊横幅（DSH正在操作专用浏览器）：连续 page_* 期间常驻，空闲 8s 后自动收起；绝不抢焦点，不覆盖子会话横幅。 */
+  const BROWSER_BANNER_IDLE_MS = 8_000;
+  const BROWSER_BANNER_APP = '专用浏览器';
+  let browserBannerShown = false;
+  let browserBannerInFlight = 0;
+  let browserBannerTimer: ReturnType<typeof setTimeout> | undefined;
+  const browserSignEnabled = () => Boolean(options.browserSign) || ((options.platform ?? process.platform) === 'win32' && !options.browser && !sessionMocked());
+  async function emitBrowserBanner(show: boolean): Promise<void> {
+    if (!browserSignEnabled()) return;
+    if (show && sessionBannerShown) return;
+    try {
+      if (options.browserSign) {
+        await options.browserSign(show, show ? BROWSER_BANNER_APP : undefined);
+      } else {
+        await sessionSignerOf()(show, show ? BROWSER_BANNER_APP : undefined, undefined, 'plain');
+      }
+    } catch { /* 提示失败绝不影响浏览器操作 */ }
+  }
+  function clearBrowserBannerTimer(): void {
+    if (browserBannerTimer) { clearTimeout(browserBannerTimer); browserBannerTimer = undefined; }
+  }
+  async function beginBrowserBanner(): Promise<void> {
+    browserBannerInFlight += 1;
+    clearBrowserBannerTimer();
+    if (!browserBannerShown && !sessionBannerShown && browserSignEnabled()) {
+      browserBannerShown = true;
+      await emitBrowserBanner(true);
+    }
+  }
+  function finishBrowserBanner(): void {
+    browserBannerInFlight = Math.max(0, browserBannerInFlight - 1);
+    if (browserBannerInFlight > 0 || !browserBannerShown) return;
+    clearBrowserBannerTimer();
+    browserBannerTimer = setTimeout(() => {
+      browserBannerTimer = undefined;
+      if (browserBannerInFlight > 0 || !browserBannerShown) return;
+      browserBannerShown = false;
+      if (!sessionBannerShown) void emitBrowserBanner(false);
+    }, BROWSER_BANNER_IDLE_MS);
+    browserBannerTimer.unref?.();
+  }
+  async function closeBrowserBanner(): Promise<void> {
+    clearBrowserBannerTimer();
+    if (!browserBannerShown) return;
+    browserBannerShown = false;
+    if (!sessionBannerShown) await emitBrowserBanner(false);
   }
   /** 退出、空闲、halt 或换模式：关控制桥、拆预览与事件、停 helper、断开并释放宿主，再清记录、注销本次子会话与孤儿记录。 */
   function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
@@ -1037,9 +1086,16 @@ export function createComputerUse(options: ComputerUseOptions) {
       const tool = tools().find(entry => entry.name === name);
       if (!tool) throw new Error(`没有 ${name} 这个工具${name === 'desktop' ? '：桌面控制没有打开，要请用户打开' : ''}`);
       const asked = (args ?? {}) as Record<string, unknown>;
+      const isPageTool = name.startsWith('page_');
+      if (isPageTool) await beginBrowserBanner();
       let result: ToolResult;
       try { result = await tool.execute(args as Record<string, unknown>, { signal }); }
-      catch (error) { auditedTool(name, asked, false, errorText(error)); throw new Error(errorText(error) + asides(), { cause: error }); }
+      catch (error) {
+        if (isPageTool) finishBrowserBanner();
+        auditedTool(name, asked, false, errorText(error));
+        throw new Error(errorText(error) + asides(), { cause: error });
+      }
+      if (isPageTool) finishBrowserBanner();
       auditedTool(name, asked, true, result.text);
       return { ...result, text: result.text + asides() };
     },
@@ -1075,7 +1131,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     show: () => browser.show(),
     /** Uninstall/explicit cleanup: kill the managed browser tree and remove its isolated profile/cache. */
     cleanupBrowser: () => { if (typeof (browser as unknown as { cleanup?: () => void }).cleanup === 'function') (browser as unknown as { cleanup: () => void }).cleanup(); },
-    stop: () => { stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
+    stop: () => { void closeBrowserBanner(); stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
 /** 去掉 URL 查询串与片段，避免把 token/code 等凭据写进审计 action。 */

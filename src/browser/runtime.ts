@@ -270,8 +270,8 @@ export function bundledLaunchArgs(profileDir: string, policy: BrowserRuntimePoli
   ];
   if (policy.proxy) args.push(`--proxy-server=${policy.proxy}`, '--proxy-bypass-list=127.0.0.1;localhost;::1');
   if (policy.ignoreCertificateErrors) args.push('--ignore-certificate-errors');
-  // The bundled entry is the headless shell (already headless); a future headedEntry is launched without a headless flag.
-  void headless;
+  // Headed Chromium opens a visible window so the user can watch the agent work; the bundled headless shell has no UI.
+  if (!headless) args.push('--new-window');
   args.push('about:blank');
   return args;
 }
@@ -346,9 +346,10 @@ export async function launchBundledBrowser(binary: string, profileDir: string, o
   if (!existsSync(marker)) writeFileSync(marker, JSON.stringify({ managedBy: 'evolution-computer-use-win', createdAt: new Date().toISOString() }), 'utf8');
   cleanupOrphanRuntime(profileDir);
   rmSync(portFile(profileDir), { force: true });
-  const args = bundledLaunchArgs(profileDir, policy, options.headless === undefined ? {} : { headless: options.headless });
+  const headless = options.headless ?? policy.headless;
+  const args = bundledLaunchArgs(profileDir, policy, { headless });
   let childError: Error | undefined;
-  const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: headless });
   child.once('error', error => { childError = error; });
   child.unref();
   if (child.pid) { try { writeFileSync(join(profileDir, RUNTIME_PID_FILE), String(child.pid), 'utf8'); } catch { /* best effort */ } }

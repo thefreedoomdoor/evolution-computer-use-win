@@ -80,6 +80,7 @@
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test",
     "start": "node --experimental-strip-types --disable-warning=ExperimentalWarning src/cli.ts",
     "fetch:chromium": "node scripts/fetch-chromium.mjs",
+    "fetch:chromium:headed": "node scripts/fetch-chromium-headed.mjs",
     "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
     "cleanup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-cleanup.ps1 -DryRun",
     "prepare": "npm run build",

@@ -132,7 +132,7 @@ test('the default browser path is the bundled runtime, not a system browser look
   assert.deepEqual(tabs.map(entry => entry.id), ['a']);
   assert.deepEqual(calls, ['verify', 'launch:bundled.exe:P', 'targets:4321']);
   assert.equal(statusCalls, 1);
-  assert.deepEqual(browser.status(), { state: 'stopped', binary: 'bundled.exe', source: 'bundled', version: '1.0.0' });
+  assert.deepEqual(browser.status(), { state: 'stopped', binary: 'bundled.exe', source: 'bundled', version: '1.0.0', headed: false });
 });
 
 test('a missing bundled runtime fails with its exact code and hint instead of falling back to the system browser', async () => {

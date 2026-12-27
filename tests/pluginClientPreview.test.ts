@@ -1149,7 +1149,7 @@ test('设置页选中态文字取页面底色，浅色主题下不会黑底黑�
   assert.equal(match[1], 'var(--dsw-alias-bg-base, #ffffff)');
   assert.ok(!CLIENT_SOURCE.includes('var(--dsw-alias-brand-foreground'), '选中态文字不能再用浅色主题下同为深色的 brand-foreground');
   const uses = CLIENT_SOURCE.split('\n').filter((line) => line.includes('onBrandText') && !line.includes('const onBrandText'));
-  assert.equal(uses.length, 6, '应有 6 处选中态/主按钮使用 onBrandText');
+  assert.equal(uses.length, 7, '应有 7 处选中态/主按钮使用 onBrandText');
   for (const line of uses) assert.ok(/color\s*:/.test(line), 'onBrandText 只能用于文字颜色：' + line.trim());
 });
 
@@ -1206,4 +1206,60 @@ test('状态检测面板：展示最近自测摘要并可触发快速自检', as
   await root.settle();
   assert.ok(textOf(harness.view(root)).includes('快速自检通过（3 通过 / 0 跳过）。'));
   assert.ok(textOf(harness.view(root)).includes('3 通过 / 0 失败 / 0 跳过'));
+});
+
+test('PluginStatusPanel handles headed Chromium install, toggle, and remove controls', async () => {
+  let installed = false;
+  let headedEnabled = false;
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const makeStatus = () => ({
+    ok: true,
+    checkedAt: '2026-12-27T17:00:00.000Z',
+    verifyHashes: false,
+    browser: { ready: true, version: '159.0.8154.112', detail: 'ok' },
+    headedBrowser: {
+      installed,
+      version: installed ? '159.0.8154.112' : null,
+      binary: installed ? 'C:/data/chromium-headed/chrome.exe' : null,
+      sizeMB: installed ? 340 : null,
+      detail: installed ? '已安装 159.0.8154.112（chrome.exe 340 MB）' : '未安装',
+    },
+    headedEnabled,
+    checks: [],
+    canInstallBrowser: true,
+    canInstallHeaded: true,
+  });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    const body = init && init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url, body });
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/headed/install') {
+      if (body && body.remove) { installed = false; headedEnabled = false; }
+      else installed = true;
+      return jsonResponse({ ok: true, message: installed ? '图形界面浏览器已安装，可开启「显示浏览器窗口」。' : '已移除图形界面浏览器并切回无头模式。', status: makeStatus() });
+    }
+    if (url === API + '/browser/headed/mode') {
+      headedEnabled = Boolean(body && body.headed);
+      return jsonResponse({ ok: true, message: headedEnabled ? '已开启有头模式' : '已切回无头模式', status: makeStatus() });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  const initialText = textOf(harness.view(root));
+  assert.ok(initialText.includes('专用浏览器图形界面（可视化观看）'));
+  assert.ok(initialText.includes('安装图形界面浏览器'));
+  assert.ok(initialText.includes('显示浏览器窗口（有头模式）'));
+  assert.equal(initialText.includes('移除图形界面'), false);
+
+  clickButton(harness, root, '安装图形界面浏览器');
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('图形界面浏览器已安装'));
+  assert.ok(textOf(harness.view(root)).includes('移除图形界面'));
+
+  clickButton(harness, root, '显示浏览器窗口（有头模式）');
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('切回无头模式'));
+  assert.deepEqual(calls.find(c => c.url === API + '/browser/headed/mode')?.body, { headed: true });
 });

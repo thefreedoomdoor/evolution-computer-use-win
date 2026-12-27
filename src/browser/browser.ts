@@ -1,8 +1,10 @@
+import { dirname } from 'node:path';
 import { errorText, type Faults } from '../shared/faults.ts';
 import { createQueue } from '../shared/queue.ts';
 import { closeTarget, connectCdp, newTarget, pageTargets, windowIdsForTargets, type Cdp, type Target } from './cdp.ts';
 import { findBrowser, launchBrowser, runningPort } from './edge.ts';
 import { createPage, type Page } from './page.ts';
+import { clearBrowserRuntimeModeFile, effectiveHeadedMode, headedRuntimeStatus, readBrowserRuntimeModeFile, writeBrowserRuntimeModeFile } from './headed.ts';
 import {
   BrowserRuntimeError, MAX_TABS, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, launchBundledBrowser, readBrowserPolicy, runtimeStatus, verifyBundledRuntime,
   type BrowserRuntimeCode, type BundledRuntimeInfo, type RuntimeStatus,
@@ -14,6 +16,8 @@ export interface BrowserStatus {
   /** Where the binary came from: the bundled runtime is the only normal source; system is an explicit fallback. */
   source?: 'bundled' | 'system' | null;
   version?: string | null;
+  /** True when the managed browser is configured/running with a visible GUI window. */
+  headed?: boolean;
   code?: BrowserRuntimeCode;
   detail?: string;
   hint?: string;
@@ -22,6 +26,8 @@ export type Browser = ReturnType<typeof createBrowser>;
 
 export interface BrowserDeps {
   profileDir: string; faults: Faults; timeoutMs?: number;
+  /** Data directory holding optional headed Chromium and `browser-ui.json`; defaults to `dirname(profileDir)`. */
+  dataDir?: string;
   /** Test/embedding hooks: when supplied, the historical provider path is used. Production uses the bundled runtime. */
   find?: () => string | undefined; running?: (profileDir: string) => Promise<number>; launch?: (binary: string, profileDir: string) => Promise<number>;
   targets?: (port: number) => Promise<Target[]>; open?: (port: number) => Promise<Target>; close?: (port: number, id: string) => Promise<void>; connect?: (url: string) => Promise<Cdp>;
@@ -30,7 +36,7 @@ export interface BrowserDeps {
   /** System Edge/Chrome is only an explicit fallback; it is never a prerequisite for page_*. */
   allowSystemFallback?: boolean;
   /** Test hook for runtime resolution. */
-  runtime?: { status?: () => RuntimeStatus; verify?: () => Promise<BundledRuntimeInfo>; launch?: (binary: string, profileDir: string) => Promise<number>; configure?: (port: number) => Promise<void> };
+  runtime?: { status?: () => RuntimeStatus; verify?: () => Promise<BundledRuntimeInfo>; launch?: (binary: string, profileDir: string, options?: { headless?: boolean }) => Promise<number>; configure?: (port: number) => Promise<void> };
 }
 
 /**
@@ -41,6 +47,7 @@ export interface BrowserDeps {
  */
 export function createBrowser(deps: BrowserDeps) {
   const injected = Boolean(deps.find || deps.launch);
+  const dataDir = deps.dataDir ?? dirname(deps.profileDir);
   const find = deps.find ?? (() => findBrowser());
   const running = deps.running ?? runningPort;
   const fallbackLaunch = deps.launch ?? launchBrowser;
@@ -52,7 +59,15 @@ export function createBrowser(deps: BrowserDeps) {
   let runtimeInfo: BundledRuntimeInfo | undefined;
   let source: 'bundled' | 'system' | null = injected ? 'system' : null;
   let lastRuntimeStatus: RuntimeStatus | undefined;
+  let activeHeaded: boolean | undefined;
 
+  function desiredHeadedBinary(): { headed: boolean; binary?: string; version?: string | null } {
+    if (injected) return { headed: false };
+    if (!effectiveHeadedMode(dataDir)) return { headed: false };
+    const headed = headedRuntimeStatus(dataDir);
+    if (headed.installed && headed.binary) return { headed: true, binary: headed.binary, version: headed.version };
+    return { headed: false };
+  }
   function statusNow(): RuntimeStatus {
     if (deps.runtime?.status) return deps.runtime.status();
     return runtimeStatus();
@@ -60,21 +75,27 @@ export function createBrowser(deps: BrowserDeps) {
   function fallbackAllowed(): boolean {
     return deps.allowSystemFallback ?? process.env['EVOCU_BROWSER_ALLOW_SYSTEM'] === '1';
   }
-  async function provider(): Promise<{ binary: string; launch: (binary: string, profileDir: string) => Promise<number> }> {
+  async function provider(): Promise<{ binary: string; headed: boolean; launch: (binary: string, profileDir: string) => Promise<number> }> {
     if (injected) {
       const binary = find();
       if (!binary) throw new Error('这台电脑上找不到 Edge 或 Chrome');
       source = 'system';
-      return { binary, launch: fallbackLaunch };
+      return { binary, headed: false, launch: fallbackLaunch };
+    }
+    const launchWithMode = (headed: boolean) => deps.runtime?.launch
+      ? (binary: string, profileDir: string) => deps.runtime!.launch!(binary, profileDir, { headless: !headed })
+      : (binary: string, profileDir: string) => launchBundledBrowser(binary, profileDir, { headless: !headed, configure: deps.runtime?.configure ?? configureBrowserPolicy });
+    const want = desiredHeadedBinary();
+    if (want.headed && want.binary) {
+      source = 'bundled';
+      runtimeInfo = undefined;
+      return { binary: want.binary, headed: true, launch: launchWithMode(true) };
     }
     if (runtimeInfo) {
       const current = statusNow();
       lastRuntimeStatus = current;
       if (current.state === 'ready' && current.binary === runtimeInfo.binary) {
-        return {
-          binary: runtimeInfo.binary,
-          launch: deps.runtime?.launch ?? ((binary, profileDir) => launchBundledBrowser(binary, profileDir, { configure: deps.runtime?.configure ?? configureBrowserPolicy })),
-        };
+        return { binary: runtimeInfo.binary, headed: false, launch: launchWithMode(false) };
       }
       runtimeInfo = undefined;
     }
@@ -83,29 +104,40 @@ export function createBrowser(deps: BrowserDeps) {
     if (status.state === 'ready') {
       runtimeInfo = deps.runtime?.verify ? await deps.runtime.verify() : await verifyBundledRuntime();
       source = 'bundled';
-      return {
-        binary: runtimeInfo.binary,
-        launch: deps.runtime?.launch ?? ((binary, profileDir) => launchBundledBrowser(binary, profileDir, { configure: deps.runtime?.configure ?? configureBrowserPolicy })),
-      };
+      return { binary: runtimeInfo.binary, headed: false, launch: launchWithMode(false) };
     }
     if (fallbackAllowed()) {
       const binary = find();
-      if (binary) { source = 'system'; return { binary, launch: fallbackLaunch }; }
+      if (binary) { source = 'system'; return { binary, headed: false, launch: fallbackLaunch }; }
     }
     const code = status.code ?? 'BROWSER_RUNTIME_MISSING';
     throw new BrowserRuntimeError(code, `${status.detail ?? '内置 Chromium 运行时不可用'}${status.hint ? `；修复：${status.hint}` : ''}`);
   }
-  async function port(): Promise<number> {
-    const adopted = await running(deps.profileDir);
+  async function port(forceFresh = false): Promise<number> {
+    const want = desiredHeadedBinary();
+    const adopted = forceFresh ? 0 : await running(deps.profileDir);
     if (adopted) {
-      if (!injected && source === null) {
-        const s = statusNow();
-        if (s.state === 'ready') source = 'bundled';
+      const recorded = activeHeaded ?? readBrowserRuntimeModeFile(deps.profileDir);
+      // Hot-switch between headless shell and headed Chromium when the user toggles the settings switch.
+      if (!injected && recorded !== undefined && recorded !== want.headed) {
+        dropMain();
+        cleanupOrphanRuntime(deps.profileDir);
+        clearBrowserRuntimeModeFile(deps.profileDir);
+        activeHeaded = undefined;
+      } else {
+        if (!injected && source === null) {
+          const s = statusNow();
+          if (s.state === 'ready') source = 'bundled';
+        }
+        activeHeaded = recorded ?? want.headed;
+        return adopted;
       }
-      return adopted;
     }
-    const { binary, launch } = await provider();
-    return await launch(binary, deps.profileDir);
+    const { binary, headed, launch } = await provider();
+    const launched = await launch(binary, deps.profileDir);
+    activeHeaded = headed;
+    if (!injected) writeBrowserRuntimeModeFile(deps.profileDir, headed);
+    return launched;
   }
   /** Failures to reach the browser itself are faults; a page that refuses a click is not. */
   async function reach<T>(work: () => Promise<T>): Promise<T> {
@@ -127,10 +159,10 @@ export function createBrowser(deps: BrowserDeps) {
     if (list.length >= MAX_TABS) throw new Error(`[BROWSER_TAB_LIMIT] 标签页已达上限 ${MAX_TABS} 个，先用 page_close 关闭不用的标签页。`);
   }
   /** Connect to one page target — prefer the same target id as before (a reconnect should stay on the same tab). */
-  async function connectMain(preferredId?: string): Promise<Page> {
+  async function connectMain(preferredId?: string, forceFresh = false): Promise<Page> {
     const mine = generation;
     const cdp = await reach(async () => {
-      const at = await port();
+      const at = await port(forceFresh);
       const list = await targets(at);
       let target = (preferredId ? list.find(entry => entry.id === preferredId) : undefined)
         ?? list.find(entry => entry.url && entry.url !== 'about:blank') ?? list[0];
@@ -143,7 +175,17 @@ export function createBrowser(deps: BrowserDeps) {
     return main.page;
   }
   async function mainPage(): Promise<Page> {
-    if (main && !main.cdp.closed) return main.page;
+    if (main && !main.cdp.closed) {
+      if (!injected && activeHeaded !== undefined && desiredHeadedBinary().headed !== activeHeaded) {
+        dropMain();
+        cleanupOrphanRuntime(deps.profileDir);
+        clearBrowserRuntimeModeFile(deps.profileDir);
+        activeHeaded = undefined;
+        return connectMain(undefined, true);
+      } else {
+        return main.page;
+      }
+    }
     return connectMain();
   }
   /** The socket/target dropped out from under a call (not a page that refused something). */
@@ -242,11 +284,13 @@ export function createBrowser(deps: BrowserDeps) {
     /** Kill the managed bundled browser process tree (for plugin dispose/uninstall; not for a normal stop). */
     dispose(): void {
       generation++; queue.stop(); dropMain();
-      if (!injected) cleanupOrphanRuntime(deps.profileDir);
+      activeHeaded = undefined;
+      if (!injected) { cleanupOrphanRuntime(deps.profileDir); clearBrowserRuntimeModeFile(deps.profileDir); }
     },
     /** Remove the isolated profile/cache on uninstall or explicit cleanup. */
     cleanup(): void {
       generation++; queue.stop(); dropMain();
+      activeHeaded = undefined;
       cleanupRuntimeData(deps.profileDir);
       runtimeInfo = undefined;
       source = null;
@@ -258,7 +302,8 @@ export function createBrowser(deps: BrowserDeps) {
       }
       const runningNow = Boolean(main && !main.cdp.closed);
       if (runtimeInfo || source === 'bundled') {
-        return { state: runningNow ? 'running' : 'stopped', binary: runtimeInfo?.binary ?? null, source: 'bundled', version: runtimeInfo?.version ?? null };
+        const want = desiredHeadedBinary();
+        return { state: runningNow ? 'running' : 'stopped', binary: want.headed && want.binary ? want.binary : (runtimeInfo?.binary ?? null), source: 'bundled', version: runtimeInfo?.version ?? want.version ?? null, headed: activeHeaded ?? want.headed };
       }
       if (source === 'system') {
         const binary = find() ?? null;
@@ -266,7 +311,7 @@ export function createBrowser(deps: BrowserDeps) {
       }
       const status = statusNow();
       lastRuntimeStatus = status;
-      if (status.state === 'ready') return { state: runningNow ? 'running' : 'stopped', binary: status.binary, source: 'bundled', version: status.version };
+      if (status.state === 'ready') return { state: runningNow ? 'running' : 'stopped', binary: status.binary, source: 'bundled', version: status.version, headed: desiredHeadedBinary().headed };
       if (fallbackAllowed()) {
         const binary = find() ?? null;
         if (binary) return { state: runningNow ? 'running' : 'stopped', binary, source: 'system', version: null };

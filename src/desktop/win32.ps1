@@ -1797,6 +1797,7 @@ public static class Sign {
       if (next != pointerTarget) { if (pointerVisible) HidePointer(); pointerTarget = next; }
       if (pointerVisible) { pointerFade.Stop(); pointerFade.Start(); }
       // Set every time: the elevated helper's first sign is on the whole screen, which is no change from where it starts.
+      capsule.TopMost = true;
       glow.TopMost = target == IntPtr.Zero && showGlow;
       name = who; hint = help; stopText = stop; stoppedText = stopped;
       ApplyStyle(styleJson);

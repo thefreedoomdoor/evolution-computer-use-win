@@ -998,8 +998,64 @@ export function createSettingsApi(options) {
 
   const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const FETCH_CHROMIUM_SCRIPT = join(REPO_ROOT, 'scripts', 'fetch-chromium.mjs');
+  const FETCH_CHROMIUM_HEADED_SCRIPT = join(REPO_ROOT, 'scripts', 'fetch-chromium-headed.mjs');
+  const BROWSER_UI_PREF_FILE = join(dataDir, 'browser-ui.json');
+  const HEADED_SOURCE_URL = 'https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-win64.zip';
   let browserInstallBusy = false;
+  let headedInstallBusy = false;
   let quickSelftestBusy = false;
+
+  function headedChromiumRoot() {
+    const override = process.env.EVOCU_CHROMIUM_HEADED_ROOT && process.env.EVOCU_CHROMIUM_HEADED_ROOT.trim();
+    return override ? override : join(dataDir, 'chromium-headed');
+  }
+  function readHeadedPref() {
+    try {
+      const raw = JSON.parse(readFileSync(BROWSER_UI_PREF_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      return Boolean(raw && typeof raw === 'object' && raw.headed === true);
+    } catch { return false; }
+  }
+  function writeHeadedPref(headed) {
+    mkdirSync(dataDir, { recursive: true });
+    const tmp = BROWSER_UI_PREF_FILE + '.' + process.pid + '.' + Date.now() + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ headed: Boolean(headed) }, null, 2) + '\n', 'utf8');
+    renameSync(tmp, BROWSER_UI_PREF_FILE);
+  }
+  function readHeadedStatus(verifyHashes) {
+    const root = headedChromiumRoot();
+    const manifestPath = join(root, 'manifest.json');
+    const info = { installed: false, version: null, binary: null, sizeMB: null, hashOk: null, root, manifestPath, sourceUrl: HEADED_SOURCE_URL, detail: '未安装（可选：安装后可在设置页开启「显示浏览器窗口」观看 Agent 操作）' };
+    if (!existsSync(manifestPath)) return info;
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+      info.version = manifest.version || null;
+      const entryRel = typeof manifest.entry === 'string' ? manifest.entry : '';
+      const entryPath = entryRel ? join(root, entryRel) : '';
+      info.binary = entryPath || null;
+      if (!entryPath || !existsSync(entryPath)) {
+        info.detail = `清单已存在（${info.version || '?'}），但未找到 chrome.exe，请重新安装`;
+        return info;
+      }
+      info.sizeMB = Math.round((statSync(entryPath).size / (1024 * 1024)) * 10) / 10;
+      if (verifyHashes && manifest.entrySha256) {
+        const actual = fileSha256(entryPath);
+        info.hashOk = actual === String(manifest.entrySha256).toLowerCase();
+        if (!info.hashOk) {
+          info.detail = '已安装图形界面浏览器 SHA-256 不匹配，请重新安装';
+          return info;
+        }
+        info.installed = true;
+        info.detail = `已安装 ${info.version}（chrome.exe ${info.sizeMB} MB），SHA-256 校验通过`;
+        return info;
+      }
+      info.installed = true;
+      info.detail = `已安装 ${info.version}（chrome.exe ${info.sizeMB} MB）`;
+      return info;
+    } catch (error) {
+      info.detail = '图形界面浏览器清单解析失败：' + messageOf(error);
+      return info;
+    }
+  }
 
   function readLastSelftestSummary() {
     const candidates = ['init-report.json', 'startup-report.json']
@@ -1133,6 +1189,17 @@ export function createSettingsApi(options) {
     }
     checks.push({ id: 'browser', label: '专用浏览器（Chromium headless shell）', status: browser.ready ? 'ok' : 'error', detail: browser.detail });
 
+    const headedBrowser = readHeadedStatus(verifyHashes);
+    const headedEnabled = readHeadedPref();
+    checks.push({
+      id: 'browser-headed',
+      label: '专用浏览器图形界面（有头模式，按需）',
+      status: 'ok',
+      detail: headedBrowser.installed
+        ? `${headedBrowser.detail} · 当前偏好：${headedEnabled ? '有头（显示窗口）' : '无头（静默）'}`
+        : headedBrowser.detail,
+    });
+
     const desktopMode = currentMode();
     const stopFile = join(dataDir, 'desktop-stopped');
     const stopped = existsSync(stopFile);
@@ -1149,9 +1216,12 @@ export function createSettingsApi(options) {
       checkedAt: new Date().toISOString(),
       verifyHashes: Boolean(verifyHashes),
       browser,
+      headedBrowser,
+      headedEnabled,
       checks,
       lastSelftest: readLastSelftestSummary(),
       canInstallBrowser: existsSync(FETCH_CHROMIUM_SCRIPT),
+      canInstallHeaded: existsSync(FETCH_CHROMIUM_HEADED_SCRIPT),
     };
   }
 
@@ -1303,6 +1373,96 @@ export function createSettingsApi(options) {
     }
   }
 
+  async function browserHeadedInstallRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (headedInstallBusy) {
+      writeJson(res, 409, { ok: false, code: 'busy', message: '正在下载、校验或移除图形界面浏览器，请稍候。' });
+      return;
+    }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const verifyOnly = payload.verifyOnly === true;
+    const force = payload.force === true;
+    const remove = payload.remove === true;
+    if (!existsSync(FETCH_CHROMIUM_HEADED_SCRIPT)) {
+      writeJson(res, 500, { ok: false, message: '找不到 scripts/fetch-chromium-headed.mjs，无法安装图形界面浏览器。' });
+      return;
+    }
+    const dest = headedChromiumRoot();
+    const args = [FETCH_CHROMIUM_HEADED_SCRIPT, '--dest', dest];
+    if (remove) args.push('--remove');
+    else if (verifyOnly) args.push('--verify');
+    else if (force) args.push('--force');
+
+    headedInstallBusy = true;
+    try {
+      const outcome = await new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          args,
+          { cwd: REPO_ROOT, windowsHide: true, timeout: 600_000, maxBuffer: 4 * 1024 * 1024 },
+          (error, stdout, stderr) => {
+            const output = [String(stdout || ''), String(stderr || '')].filter(Boolean).join('\n').trim().slice(-4000);
+            if (!error) resolve({ ok: true, code: 0, output });
+            else resolve({ ok: false, code: typeof error.code === 'number' ? error.code : 1, output: output || messageOf(error) });
+          },
+        );
+      });
+      if (outcome.ok && remove) {
+        try { writeHeadedPref(false); } catch { /* best effort */ }
+      }
+      const status = collectPluginStatus(!remove);
+      if (outcome.ok) {
+        writeJson(res, 200, {
+          ok: true,
+          message: remove ? '已移除图形界面浏览器并切回无头模式。' : verifyOnly ? '图形界面浏览器校验通过。' : '图形界面浏览器已安装，可开启「显示浏览器窗口」。',
+          output: outcome.output,
+          status,
+        });
+      } else {
+        writeJson(res, 500, {
+          ok: false,
+          code: 'headed-install-failed',
+          message: remove ? '移除图形界面浏览器失败。' : verifyOnly ? '图形界面浏览器校验失败。' : '图形界面浏览器安装失败。',
+          output: outcome.output,
+          status,
+        });
+      }
+    } finally {
+      headedInstallBusy = false;
+    }
+  }
+
+  async function browserHeadedModeRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (typeof payload.headed !== 'boolean') {
+      writeJson(res, 400, { ok: false, message: '参数 headed 必须是布尔值。' });
+      return;
+    }
+    if (payload.headed) {
+      const headed = readHeadedStatus(false);
+      if (!headed.installed) {
+        writeJson(res, 400, { ok: false, message: '尚未安装图形界面浏览器，请先点击「安装图形界面浏览器」。' });
+        return;
+      }
+    }
+    writeHeadedPref(payload.headed);
+    const status = collectPluginStatus(false);
+    writeJson(res, 200, {
+      ok: true,
+      message: payload.headed
+        ? '已开启「显示浏览器窗口（有头模式）」，将在下次网页操作时生效（保留同一份 profile 与登录态）。'
+        : '已切回无头模式，将在下次网页操作时生效。',
+      status,
+    });
+  }
+
   const guarded = (handler) =>
     function guardedHandler(req, res) {
       const method = String(req.method || 'GET').toUpperCase();
@@ -1354,6 +1514,8 @@ export function createSettingsApi(options) {
       { path: '/foreground-sound/upload', handler: guarded(foregroundSoundUploadRoute) },
       { path: '/plugin-status', handler: guarded(pluginStatusRoute) },
       { path: '/browser/install', handler: guarded(browserInstallRoute) },
+      { path: '/browser/headed/install', handler: guarded(browserHeadedInstallRoute) },
+      { path: '/browser/headed/mode', handler: guarded(browserHeadedModeRoute) },
       { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },
     ],
   };

@@ -6,7 +6,7 @@
 // 不抢焦点、不改用户的前台窗口。显隐只由子会话存续决定，不因每个动作闪。
 import { bannerText, readAppearance } from '../appearance.ts';
 
-export type MainDesktopSign = (show: boolean, app?: string, task?: string) => Promise<void>;
+export type MainDesktopSign = (show: boolean, app?: string, task?: string, mode?: 'plain' | 'session') => Promise<void>;
 
 export interface MainDesktopSignDeps {
   /** 主桌面 helper 的调用口（win32.ps1 的 sign 命令）。 */
@@ -15,13 +15,13 @@ export interface MainDesktopSignDeps {
   signFault?(text: string | undefined): void;
 }
 
-/** 子会话存续期间的常驻横幅。文本与样式读当前外观设置；show=false 只收提示，不再画。 */
+/** 常驻顶部胶囊横幅（默认子会话模式；传 mode='plain' 用于专用浏览器等普通提示）。文本与样式读当前外观设置；show=false 只收提示。 */
 export function createMainDesktopSign(deps: MainDesktopSignDeps): MainDesktopSign {
-  return async (show, app, task) => {
+  return async (show, app, task, mode = 'session') => {
     try {
       const banner = readAppearance().banner;
       const args: Record<string, unknown> = show
-        ? { show: true, hwnd: 0, text: bannerText(app, { mode: 'session', task }), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner, glow: false }
+        ? { show: true, hwnd: 0, text: bannerText(app, { mode, task }), hint: banner.hint, stop: banner.stop, stopped: banner.stopped, style: banner, glow: false }
         : { show: false };
       await deps.call('sign', args);
       deps.signFault?.(undefined);
