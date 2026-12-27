@@ -2,6 +2,17 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.6.3 (2026-12-27)
+
+### Added (verified live on Win11 VM)
+- **Top operation banner for dedicated browser (`page_*`)** (`src/computer.ts`, `src/desktop/sessionBanner.ts`, `src/desktop/win32.ps1`): reuses the main desktop capsule banner (`hwnd: 0, glow: false`) to display `DSH正在操作专用浏览器` during `page_*` calls without stealing focus or adding a full-screen border. Stays visible across consecutive steps, auto-hides after 8s idle, hides immediately on `stop()`, never overrides an active child-session banner, and explicitly re-asserts `capsule.TopMost = true` on `Show()`.
+- **On-demand headed (GUI) Chromium installer & hot-switch** (`src/browser/headed.ts`, `scripts/fetch-chromium-headed.mjs`, `src/browser/runtime.ts`, `src/browser/browser.ts`): downloads pinned official Chrome for Testing `159.0.8154.112` (`win64/chrome-win64.zip`) into `~/.evolution-computer-use/chromium-headed/` (keeps the Release tarball lean and survives plugin upgrades). Supports `--dest` / `--verify` / `--force` / `--zip` / `--remove` (also removes empty root dir). Toggling headless ↔ headed hot-switches on the next `page_*` call while preserving the same `profileDir` and logins/localStorage. `BrowserStatus` adds `headed?: boolean`.
+- **Settings UI & routes** (`plugin/lib/routes.js`, `plugin/lib/client.js`): added `POST /browser/headed/install` and `POST /browser/headed/mode` (rejects enabling headed before install with HTTP 400), plus the `专用浏览器图形界面（可视化观看）` card with install/verify, headed/headless toggle, and remove buttons. Uninstalled state reports `ok` (not an error).
+
+### Verified
+- Win11 VM live acceptance: banner text/no-focus/8s auto-hide, uninstalled HTTP 400 guard, live Chrome for Testing download (307 files / 694.6 MB) + SHA-256 verification, side-by-side visible GUI Chrome window + top banner, `localStorage` (`kept-123`) persisted across headless → headed → headless switches, clean removal.
+- Automated tests: **1,032 tests / 1,030 pass / 0 fail / 2 skipped**; targeted re-check after final polish: `browserClose` + `browserHeaded` + `nativeLoader` (`26/26`), `win32.ps1` pure ASCII & AST (`11/11`).
+
 ## 0.6.2 (2026-12-27)
 
 ### Fixed & Improved (verified with real Win11 VM + `deepseek-flash` LLM retest)

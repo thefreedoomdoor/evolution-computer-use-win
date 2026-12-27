@@ -71,7 +71,7 @@
 Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需编译、无需另装浏览器：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.2/evolution-computer-use-win-0.6.2.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
 ```
 
 （若使用 web profile，把 `desktop` 换成 `web`。）安装完成后**完整重启 DSH**。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
@@ -79,7 +79,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 ### 方式二：从 GitHub 仓库直接安装（自动编译 `lib/`）
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.2"
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.3"
 ```
 
 此方式体积小，安装后 `prepare` 脚本会自动执行 `npm run build`；重启 DSH 后到插件设置页 **「状态检测」→「下载并安装专用浏览器」** 拉取并校验预编译 Chromium（也可在包目录手动运行 `npm run fetch:chromium`）。若宿主 pnpm 默认跳过构建脚本，请按提示放行构建或改用方式一的 Release `.tgz`。
@@ -458,6 +458,8 @@ npm run build        # 输出到 lib/
 ## 更新记录
 
 完整发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+
+**0.6.3**：操作专用浏览器（`page_*`）时自动显示顶部胶囊横幅 `DSH正在操作专用浏览器`（不抢焦点、无边缘光框、空闲 8s 自动收起、`Sign.Show` 显式置顶）；设置页「状态检测」新增按需安装图形界面 Chromium（Chrome for Testing `159.0.8154.112`，存入 `~/.evolution-computer-use/chromium-headed/`，升级不丢、Release 包不膨胀）与有头/无头热切换开关（保留同一份 `profileDir` 和登录态）。
 
 **0.6.2**：补齐 `page_delta` / `page_batch` 新增文字增量（`diffTextLines`）；`page_eval` 拦截未调用的函数表达式并提示写 `return`；`desktop` 描述与参数 schema 写明 `observe:"delta" | "none"`；包含 `ff10982`（本地账户 `DevicePasswordLessBuildVersion=2` 不再红字误报）。Win11 VM + 真实 `deepseek-flash` LLM（T1–T3）合计：轮数 `25→16`（vs `0.6.0` `20→16`）、图片 `2→0`、`promptTokens` `740K→444K`（T3 `10→5` 轮 / 0 图 / `−51.9%` tokens）。
 
