@@ -66,23 +66,29 @@
 
 ## 安装
 
-### 方式一：DSH 命令安装 Release 完整包（推荐）
+### 方式一：GitHub 简短命令安装（推荐）
 
-Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需编译、无需另装浏览器：
+`dsh plugin add` 底层透传给 `pnpm add`，无需填写长 URL，直接用 `owner/repo` 即可安装（也可省略 `#v0.6.3` 安装默认分支最新代码）：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
+# 锁定版本（推荐）
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.3
+
+# 最新版本
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win
 ```
 
 （若使用 web profile，把 `desktop` 换成 `web`。）安装完成后**完整重启 DSH**。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
 
-### 方式二：从 GitHub 仓库直接安装（自动编译 `lib/`）
+此方式需本机装有 `git`，安装时 `prepare` 脚本会自动执行 `npm run build`；若仓库包未带预编译 Chromium，重启 DSH 后到插件设置页 **「状态检测」→「下载并安装专用浏览器」** 拉取并校验（也可在包目录手动运行 `npm run fetch:chromium`）。若宿主 pnpm 默认跳过构建脚本，请按提示放行构建，或改用方式二的 Release 完整包。
+
+### 方式二：安装 Release 离线完整包（免构建、自带 Chromium）
+
+Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需 `git`、无需编译、无需另装浏览器：
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.3"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
 ```
-
-此方式体积小，安装后 `prepare` 脚本会自动执行 `npm run build`；重启 DSH 后到插件设置页 **「状态检测」→「下载并安装专用浏览器」** 拉取并校验预编译 Chromium（也可在包目录手动运行 `npm run fetch:chromium`）。若宿主 pnpm 默认跳过构建脚本，请按提示放行构建或改用方式一的 Release `.tgz`。
 
 ### 方式三：本地目录 / 开发联调
 

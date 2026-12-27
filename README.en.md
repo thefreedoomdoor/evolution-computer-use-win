@@ -66,23 +66,29 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 
 ## Install
 
-### Option 1: Install the Release bundle via `dsh plugin` (recommended)
+### Option 1: Short GitHub shorthand via `dsh plugin` (recommended)
 
-The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no build step and no separate browser required:
+`dsh plugin add` forwards directly to `pnpm add`, so you can install with `owner/repo` instead of a full URL (omit `#v0.6.3` to track the latest default branch):
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
+# Pinned release tag (recommended)
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.3
+
+# Latest default branch
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win
 ```
 
 (Replace `desktop` with `web` if you use the web profile.) **Fully restart DSH** after installing. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to `@deepseek-ai/dsh-mcp-client` if the host has no manager), so it shows under Connectors → Custom MCP servers.
 
-### Option 2: Install directly from GitHub (builds `lib/` via `prepare`)
+This method requires `git` and runs `npm run build` via `prepare`. If your checkout does not include the prebuilt Chromium headless shell, open Settings → **状态检测** → **下载并安装专用浏览器** (or run `npm run fetch:chromium` inside the package folder). If pnpm blocks dependency build scripts in your profile, approve the build or use the Release bundle in Option 2.
+
+### Option 2: Install the Release offline bundle (no build step, Chromium included)
+
+The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no `git`, no build step, and no separate browser required:
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.3"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.3/evolution-computer-use-win-0.6.3.tgz"
 ```
-
-After restarting DSH, open Settings → **状态检测** → **下载并安装专用浏览器** (or run `npm run fetch:chromium` inside the package folder) to fetch and verify the prebuilt Chromium headless shell. If pnpm blocks dependency build scripts in your profile, approve the build or use the Release tarball in Option 1.
 
 ### Option 3: Local checkout / development
 
