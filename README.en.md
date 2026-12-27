@@ -71,7 +71,7 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no build step and no separate browser required:
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.1/evolution-computer-use-win-0.6.1.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.2/evolution-computer-use-win-0.6.2.tgz"
 ```
 
 (Replace `desktop` with `web` if you use the web profile.) **Fully restart DSH** after installing. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to `@deepseek-ai/dsh-mcp-client` if the host has no manager), so it shows under Connectors → Custom MCP servers.
@@ -79,7 +79,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 ### Option 2: Install directly from GitHub (builds `lib/` via `prepare`)
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.1"
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.2"
 ```
 
 After restarting DSH, open Settings → **状态检测** → **下载并安装专用浏览器** (or run `npm run fetch:chromium` inside the package folder) to fetch and verify the prebuilt Chromium headless shell. If pnpm blocks dependency build scripts in your profile, approve the build or use the Release tarball in Option 1.
@@ -457,6 +457,8 @@ The test suite has 1,020 cases (1,018 pass, 2 env-gated live tests skipped) and 
 ## Update notes
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
+
+**0.6.2**: adds visible text-line delta (`diffTextLines`) to `page_delta` / `page_batch`; guards `page_eval` against uninvoked arrow/function expressions returning `undefined`; documents `observe: "delta" | "none"` on `desktop`; includes `ff10982` (stops red-alarming `DevicePasswordLessBuildVersion=2` on local `PasswordProvider` accounts). Verified on Win11 VM with real `deepseek-flash` LLM (T1–T3 totals): turns `25→16` (`20→16` vs `0.6.0`), images `2→0`, `promptTokens` `740K→444K` (T3: `10→5` turns, 0 PNG, `−51.9%` tokens).
 
 **0.6.1**: turn-reduction patch driven by real LLM (`deepseek-flash`) A/B results: `page_batch` explicitly marks its trailing delta so models skip redundant `page_read` calls and nudges bare `wait` > 2s toward `expect` / conditional `wait`; `desktop(open)` supports `observe: "none" | "delta"` (`delta` lists UIA controls and sets the baseline with 0 screenshots); `batch` adds a concrete UIA combo example.
 

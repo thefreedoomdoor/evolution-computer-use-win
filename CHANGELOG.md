@@ -2,6 +2,21 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.6.2 (2026-12-27)
+
+### Fixed & Improved (verified with real Win11 VM + `deepseek-flash` LLM retest)
+- **Visible text delta in `page_delta` / `page_batch`** (`src/shared/delta.ts`, `src/browser/page.ts`): added `diffTextLines(prev, next)` so non-interactive added text (e.g. search results and newly loaded rows) is appended under `—— 新增文字 ——` even when no controls change (deterministic frequency accounting, capped at 12 lines / 600 chars / 160 chars per line).
+- **`page_eval` uninvoked-function guard** (`src/browser/page.ts`, `src/tools.ts`): rejects standalone `() => ...` / `async () => ...` / `function() ...` expressions that evaluate to `undefined` with a clear `return` hint instead of silently returning `null`; updated description to state that `script` runs as an async function body.
+- **`desktop` `observe` discoverability** (`src/tools.ts`): documented `observe: "delta"` (0 PNG + UIA list & baseline on `open`) and `observe: "none"` (0 PNG) directly in `desktop`'s description and parameter schema; updated `page_delta` description to mention added text.
+- **Session-env local-account false alarm** (`src/desktop/sessionEnv.ts`, `plugin/lib/client.js`, from `ff10982`): when `accountType === 'local'`, no Windows Hello PIN is configured, and the last logon used `PasswordProvider`, `DevicePasswordLessBuildVersion=2` now reports `info` instead of a red repairable `block`, with Autologon guidance on the settings card (Win11 VM red warning pixels: `1360 → 0`).
+
+### Verified (Win11 VM, real `deepseek-flash` LLM across T1–T3)
+- **T1–T3 totals** (`v0.6.0` → `v0.6.1` → `v0.6.2`): LLM turns `20 → 25 → 16` (**−36.0%** vs `v0.6.1`, **−20.0%** vs `v0.6.0`); tool calls `17 → 21 → 13` (**−38.1%** vs `v0.6.1`); images `1 (1,956B) → 2 (18,475B) → 0 (0B)` (**−100%**); `promptTokens` `554,587 → 740,078 → 444,290` (**−40.0%** vs `v0.6.1`, **−19.9%** vs `v0.6.0`); tool latency `18,145 → 5,324 → 4,087 ms`; end-to-end latency `52,062 → 47,204 → 31,695 ms` (**−32.9%** vs `v0.6.1`, **−39.1%** vs `v0.6.0`).
+- **T3 highlight** (desktop WinForms): model adopted `desktop(open, observe="delta")` + `batch[uia:setValue, uia:invoke, uia:getText, verify:false]`, cutting turns **`10 → 5` (−50%)**, tool calls **`9 → 4`**, images **`1 → 0`**, `promptTokens` **`258,327 → 124,171` (−51.9%)**, and end-to-end **`15,298 → 8,503 ms`**.
+- **T1 highlight** (web form/search): `page_eval` worked on first try (no `page_shot`), cutting turns **`10 → 6`**, images **`1 (16,519B) → 0`**, `promptTokens` **`357,843 → 195,247` (−45.4%)**, and end-to-end **`24,174 → 15,240 ms`**.
+- **T2** (dynamic list): held at `5 turns / 4 calls / 0 images` (`NEW-TITLE-BETA-A1/B2` returned directly in `page_batch` delta; `t2-irreversible.log` absent).
+- Full test suite: **1,024 tests / 1,022 pass / 0 fail / 2 skipped**.
+
 ## 0.6.1 (2026-12-27)
 
 ### Improved (driven by real LLM A/B testing with `deepseek-flash`)
