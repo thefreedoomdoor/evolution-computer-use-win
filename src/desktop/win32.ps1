@@ -697,6 +697,16 @@ public static class Desk {
     row["enabled"] = now.IsEnabled;
     row["offscreen"] = now.IsOffscreen;
     row["patterns"] = patterns;
+    if (patterns.Contains("Value")) {
+      try {
+        object vp;
+        if (element.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) {
+          string val = UiaText(((ValuePattern)vp).Current.Value);
+          if (val.Length > 200) val = val.Substring(0, 200);
+          row["value"] = val;
+        }
+      } catch { }
+    }
     System.Windows.Rect box = now.BoundingRectangle;
     int x = 0, y = 0, width = 0, height = 0;
     if (!box.IsEmpty) { x = (int)Math.Round(box.X); y = (int)Math.Round(box.Y); width = (int)Math.Round(box.Width); height = (int)Math.Round(box.Height); }

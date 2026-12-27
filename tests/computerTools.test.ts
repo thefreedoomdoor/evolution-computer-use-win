@@ -155,6 +155,9 @@ test('the desktop tool is there only when its switch is on; its screenshot comes
   assert.equal(shot.text, '微信 的截图附在结果里');
   assert.deepEqual(shot.images?.map(image => image.caption), ['这是用户电脑上当前窗口的截图。']);
   assert.deepEqual(await on.result(on.tools(), 'desktop', { action: 'press', key: 'tab' }), { text: '已按 tab。' });
+  assert.deepEqual(await on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'none' }), { text: '已按 tab。' });
+  assert.deepEqual(await on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'delta' }), { text: '已按 tab。' });
+  await assert.rejects(on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'bogus' }), /observe 只能是 none、delta、crop 或 full/);
   assert.match(on.tools().find(tool => tool.name === 'desktop')!.description, /后台模式/);
   const front = setup(t, { extra: { desktop, screen: desktop } });
   assert.match(front.tools().find(tool => tool.name === 'desktop')!.description, /前台模式/);

@@ -238,14 +238,19 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   const desktop: ToolSpec[] = !live ? [] : [
     defineTool({ name: 'desktop', description: (deps.screen ? SCREEN_NOTE : deps.mode?.() === 'session' ? SESSION_NOTE : DESKTOP_NOTE) + (deps.pick ? POLICY_NOTE : ''), parameters: {
       action: { type: 'string', required: true }, app: { type: 'string' }, url: { type: 'string' }, path: { type: 'string' }, file: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' },
-      double: { type: 'boolean' }, right: { type: 'boolean' }, hold: { type: 'number' }, text: { type: 'string' }, stream: { type: 'boolean' }, submit: { type: 'boolean' }, key: { type: 'string' }, direction: { type: 'string' }, op: { type: 'string' }, ref: { type: 'string' }, value: { type: 'string' }, max: { type: 'number' }, quiet: { type: 'boolean' }, shot: { type: 'boolean' },
+      double: { type: 'boolean' }, right: { type: 'boolean' }, hold: { type: 'number' }, text: { type: 'string' }, stream: { type: 'boolean' }, submit: { type: 'boolean' }, key: { type: 'string' }, direction: { type: 'string' }, op: { type: 'string' }, ref: { type: 'string' }, value: { type: 'string' }, max: { type: 'number' }, quiet: { type: 'boolean' }, observe: { type: 'string' }, shot: { type: 'boolean' },
       hive: { type: 'string' }, name: { type: 'string' }, pid: { type: 'number' }, title: { type: 'string' },
       seconds: { type: 'number' }, every: { type: 'number' }, from: { type: 'number' }, to: { type: 'number' }, at: { type: 'number' }, pause: { type: 'boolean' }, reason: REASON,
     }, execute: async (input, context) => {
       context.signal.throwIfAborted();
-      const routed = deps.pick ? await deps.pick(input) : undefined;
+      const rawObserve = input.observe;
+      if (rawObserve !== undefined && rawObserve !== 'none' && rawObserve !== 'delta' && rawObserve !== 'crop' && rawObserve !== 'full') {
+        throw new Error(`observe 只能是 none、delta、crop 或 full，收到：${rawObserve}`);
+      }
+      const step: DesktopInput = { ...input, ...(rawObserve !== undefined ? { observe: rawObserve } : { observe: undefined }) };
+      const routed = deps.pick ? await deps.pick(step as unknown as Record<string, unknown>) : undefined;
       const wholeScreen = routed ? routed.screen : deps.screen !== undefined;
-      return pictured(await (routed?.live ?? live).act(input), wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
+      return pictured(await (routed?.live ?? live).act(step), wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
     } }),
     defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验——比一步一次调用省往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
       steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"click","x":120,"y":80},{"action":"type","text":"你好"},{"action":"press","key":"enter"}]' },
