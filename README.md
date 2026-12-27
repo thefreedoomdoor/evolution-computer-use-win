@@ -71,7 +71,7 @@
 Release 安装包已预编译 `lib/`、3 个原生 DLL 与固定版本 Chromium headless shell（`159.0.8154.112`），无需编译、无需另装浏览器：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.0/evolution-computer-use-win-0.6.0.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.1/evolution-computer-use-win-0.6.1.tgz"
 ```
 
 （若使用 web profile，把 `desktop` 换成 `web`。）安装完成后**完整重启 DSH**。一次安装就同时加上设置页并自动注册 MCP 服务——不需要再写 `mcpServers`，也不需要配套插件。MCP 以 `@deepseek-ai/dsh-mcp-manager/server` 声明（宿主没有该管理器时自动回退到 `@deepseek-ai/dsh-mcp-client` 桥），因此在「连接器 → 自定义 MCP 服务器」里能看到它。
@@ -79,7 +79,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 ### 方式二：从 GitHub 仓库直接安装（自动编译 `lib/`）
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.0"
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.1"
 ```
 
 此方式体积小，安装后 `prepare` 脚本会自动执行 `npm run build`；重启 DSH 后到插件设置页 **「状态检测」→「下载并安装专用浏览器」** 拉取并校验预编译 Chromium（也可在包目录手动运行 `npm run fetch:chromium`）。若宿主 pnpm 默认跳过构建脚本，请按提示放行构建或改用方式一的 Release `.tgz`。
@@ -453,13 +453,15 @@ npm test             # node --test
 npm run build        # 输出到 lib/
 ```
 
-测试共 1,019 个用例（1,017 通过、2 个需真实环境变量的 live 用例跳过），覆盖 MCP 协议与懒加载、语义 Delta/感知哈希/快环缓存、断言分块（`batch`/`page_batch`）与微宏、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、后台护栏与启动安全回落、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
+测试共 1,020 个用例（1,018 通过、2 个需真实环境变量的 live 用例跳过），覆盖 MCP 协议与懒加载、语义 Delta/感知哈希/快环缓存、断言分块（`batch`/`page_batch`）与微宏、操作格式与操作库、外观与策略解析、审计与脱敏、消息加密、设置接口跨站防护、原生桌面原语、后台护栏与启动安全回落、用假 helper 测的桌面驱动，以及 session 容器、trace 编解码、视觉差分与“需要前台操作”提示音。`npm run prepack` 会在发布前跑类型检查与构建；GitHub Actions（`.github/workflows/ci.yml`）跑 typecheck 与 build（test 为建议性，因部分用例需要交互式桌面）。
 
 ## 更新记录
 
 完整发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 
-**0.6.0**：新增语义 Delta diff（`src/shared/delta.ts`）、感知哈希与脏区裁剪（`src/shared/perceptual.ts`）、网页 `page_delta` 与 `MutationObserver` 快环内存缓存（`src/browser/fastLoop.ts`）、网页同构断言分块 `page_batch`（`src/browser/pageBatch.ts`）；桌面 `batch` 升级支持 `expect` / `optional` / `outward` 强停 / `abortOnPopup` 弹窗熔断；`desktop` 新增 `observe: "none" | "delta" | "crop" | "full"` 且 `UiaRow` 补回传 `ValuePattern` 值；新增局部微宏 `microMacro.ts` 与基准对比 `benchMetrics.ts`。本地工具层 VM 实测往返减少 78.59%、耗时减少 89.29%、截图数减少 100%、平均文本字节减少 74.0%。
+**0.6.1**：基于真实 LLM（`deepseek-flash`）A/B 实测做的减轮补丁：`page_batch` 末尾增量显式标注「无需再调 `page_read`」、裸 `wait` > 2s 提示改用 `expect` / 条件 `wait`；`desktop(open)` 支持 `observe: "none" | "delta"`（`delta` 直接返回 UIA 列表并建立基线、0 图）；`batch` 描述补充 UIA 组合示例。
+
+**0.6.0**：新增语义 Delta diff（`src/shared/delta.ts`）、感知哈希与脏区裁剪（`src/shared/perceptual.ts`）、网页 `page_delta` 与 `MutationObserver` 快环内存缓存（`src/browser/fastLoop.ts`）、网页同构断言分块 `page_batch`（`src/browser/pageBatch.ts`）；桌面 `batch` 升级支持 `expect` / `optional` / `outward` 强停 / `abortOnPopup` 弹窗熔断；`desktop` 新增 `observe: "none" | "delta" | "crop" | "full"` 且 `UiaRow` 补回传 `ValuePattern` 值；新增局部微宏 `microMacro.ts` 与基准对比 `benchMetrics.ts`。本地工具层脚本基准（无 LLM 参与）往返减少 78.59%、耗时减少 89.29%、截图数减少 100%、平均文本字节减少 74.0%。
 
 **0.5.0**：网页操作改用随包内置、版本固定的 Chromium 无头 shell（159.0.8154.112，独立 profile，默认无头，完全内置 CDP），系统 Edge/Chrome 仅显式 `EVOCU_BROWSER_ALLOW_SYSTEM=1` fallback；新增 L3 前台授权；新增子会话容器（session 模式）并移除全局 `WH_MOUSE_LL` 钩子；新增 `Desk.Key` 纯后台 `PostMessage` 护栏（修饰键报 `MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND` 并附替代建议）；新增 `resolveBootDesktopMode` 启动安全回落（不自动拉起 `session`/`foreground`）；新增设置页「状态检测」页签（预编译浏览器校验/下载安装、最近自测摘要、隔离快速自检）与「当前运行时 vs 已保存」提示条；新增后台桌面原语 `displays` / `registry` / `prockill` / `notify` / `waitfor` 与 `trace` / 视觉差分 / 原生 DLL 快路径 / 前台提示音。
 

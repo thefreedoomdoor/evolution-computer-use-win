@@ -2,6 +2,20 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.6.1 (2026-12-27)
+
+### Improved (driven by real LLM A/B testing with `deepseek-flash`)
+- **`page_batch` trailing delta header** (`src/browser/pageBatch.ts`): explicitly notes that the final page state delta is already included so models skip redundant trailing `page_read` calls.
+- **Bare `wait` guidance** (`src/browser/pageBatch.ts`, `src/tools.ts`): adds a hint when a bare `wait` without `condition` exceeds 2s and updates tool descriptions to prefer `expect` / conditional `wait` (returns immediately when ready instead of sleeping 10s).
+- **`desktop(open)` `observe` support** (`src/desktop/desktop.ts`): supports `observe: "none"` (0 PNG) and `observe: "delta"` (fetches `uia op=list`, initializes `lastUia` baseline, 0 PNG — collapsing `open → uia:list` into 1 turn).
+- **UIA `batch` example** (`src/tools.ts`): added a concrete `uia setValue → uia invoke → expect` example in the `batch` description to encourage batched desktop sequences.
+
+### Verified
+- Full test suite: **1,020 tests / 1,018 pass / 0 fail / 2 skipped**.
+
+### Note on `v0.6.0` benchmark numbers
+- The `−78.59%` round-trips / `−89.29%` latency / `−100%` screenshots numbers below were measured on an **isolated local tool-layer scripted benchmark (no LLM in loop)**. Real LLM (`deepseek-flash`) A/B results on T1–T4 showed **−15.8%** tool text bytes, **−8.0%** tool calls (T2: **−33.3%**), hot-session cache hit rate **94.50% → 95.34% (+0.84 pp)**, and verified honest screenshot fallback on Canvas (`T4`).
+
 ## 0.6.0 (2026-12-27)
 
 ### Added

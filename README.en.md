@@ -71,7 +71,7 @@ Computer use for **DeepSeek Harness** over the Model Context Protocol (stdio): t
 The GitHub Release tarball ships prebuilt `lib/`, all 3 precompiled native DLLs, and the pinned Chromium headless shell (`159.0.8154.112`) — no build step and no separate browser required:
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.0/evolution-computer-use-win-0.6.0.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.1/evolution-computer-use-win-0.6.1.tgz"
 ```
 
 (Replace `desktop` with `web` if you use the web profile.) **Fully restart DSH** after installing. One install adds the settings page and registers the MCP server automatically — there is no separate `mcpServers` entry and no companion plugin. The MCP is declared with `@deepseek-ai/dsh-mcp-manager/server` (falling back to `@deepseek-ai/dsh-mcp-client` if the host has no manager), so it shows under Connectors → Custom MCP servers.
@@ -79,7 +79,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 ### Option 2: Install directly from GitHub (builds `lib/` via `prepare`)
 
 ```powershell
-dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.0"
+dsh plugin --profile desktop add "github:thefreedoomdoor/evolution-computer-use-win#v0.6.1"
 ```
 
 After restarting DSH, open Settings → **状态检测** → **下载并安装专用浏览器** (or run `npm run fetch:chromium` inside the package folder) to fetch and verify the prebuilt Chromium headless shell. If pnpm blocks dependency build scripts in your profile, approve the build or use the Release tarball in Option 1.
@@ -452,13 +452,15 @@ npm test             # node --test
 npm run build        # emit lib/
 ```
 
-The test suite has 1,019 cases (1,017 pass, 2 env-gated live tests skipped) and covers the MCP protocol and lazy tools, semantic delta / perceptual hash / fast-loop caching, assertion batching (`batch` / `page_batch`) and micro-macros, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, background modifier guards and safe boot fallback, the desktop driver against a fake helper, the session container, trace codec, visual diff, and the foreground-request sound. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
+The test suite has 1,020 cases (1,018 pass, 2 env-gated live tests skipped) and covers the MCP protocol and lazy tools, semantic delta / perceptual hash / fast-loop caching, assertion batching (`batch` / `page_batch`) and micro-macros, the procedure format and library, appearance and policy parsing, audit redaction, message encryption, the settings API's cross-site guard, the native desktop primitives, background modifier guards and safe boot fallback, the desktop driver against a fake helper, the session container, trace codec, visual diff, and the foreground-request sound. `npm run prepack` runs typecheck and build before publishing; GitHub Actions (`.github/workflows/ci.yml`) runs typecheck and build (test is advisory because some cases need an interactive desktop).
 
 ## Update notes
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
 
-**0.6.0**: semantic delta diff (`src/shared/delta.ts`), perceptual block hash and dirty-region bounding box (`src/shared/perceptual.ts`), browser `page_delta` with an idempotent `MutationObserver` fast-loop cache (`src/browser/fastLoop.ts`), browser action chunking `page_batch` (`src/browser/pageBatch.ts`); upgraded desktop `batch` (`expect`, `optional`, `outward` hard stop, `abortOnPopup` new-window detection); `desktop` `observe: "none" | "delta" | "crop" | "full"` with `UiaRow` emitting `ValuePattern` values; built-in non-outward micro-macros (`microMacro.ts`) and A/B benchmark aggregator (`benchMetrics.ts`). Local tool-layer VM benchmarks measured −78.59% round-trips, −89.29% latency, −100% screenshots, and −74.0% average text bytes.
+**0.6.1**: turn-reduction patch driven by real LLM (`deepseek-flash`) A/B results: `page_batch` explicitly marks its trailing delta so models skip redundant `page_read` calls and nudges bare `wait` > 2s toward `expect` / conditional `wait`; `desktop(open)` supports `observe: "none" | "delta"` (`delta` lists UIA controls and sets the baseline with 0 screenshots); `batch` adds a concrete UIA combo example.
+
+**0.6.0**: semantic delta diff (`src/shared/delta.ts`), perceptual block hash and dirty-region bounding box (`src/shared/perceptual.ts`), browser `page_delta` with an idempotent `MutationObserver` fast-loop cache (`src/browser/fastLoop.ts`), browser action chunking `page_batch` (`src/browser/pageBatch.ts`); upgraded desktop `batch` (`expect`, `optional`, `outward` hard stop, `abortOnPopup` new-window detection); `desktop` `observe: "none" | "delta" | "crop" | "full"` with `UiaRow` emitting `ValuePattern` values; built-in non-outward micro-macros (`microMacro.ts`) and A/B benchmark aggregator (`benchMetrics.ts`). Local tool-layer scripted benchmarks (no LLM in loop) measured −78.59% round-trips, −89.29% latency, −100% screenshots, and −74.0% average text bytes.
 
 **0.5.0**: browser control now uses a bundled, pinned Chromium headless shell (159.0.8154.112, own profile, headless by default, fully built-in CDP) with system Edge/Chrome only as an explicit `EVOCU_BROWSER_ALLOW_SYSTEM=1` fallback; L3 foreground authorization; child-session container (`session` mode) with the global `WH_MOUSE_LL` hook removed; pure background `PostMessage` `Desk.Key` guard (`MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND` with zero-focus hints); `resolveBootDesktopMode` safe boot fallback (never auto-starts `session`/`foreground`); Settings `状态检测` diagnostics tab (prebuilt Chromium hash check/download, latest selftest summary, isolated quick self-check) and runtime-vs-saved fallback banner; background primitives `displays` / `registry` / `prockill` / `notify` / `waitfor`, `trace` / visual diff CAS, precompiled native DLL fast path, and foreground-request sound.
 
