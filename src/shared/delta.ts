@@ -88,14 +88,60 @@ export function diffControls(prev: readonly ControlNode[], next: readonly Contro
   return { added, changed, removed, unchanged };
 }
 
+export interface TextDiff {
+  added: string[];
+  omitted: number;
+}
+
 export interface FormatDeltaOptions {
   maxLines?: number;
   maxText?: number;
   titleChanged?: { from: string; to: string };
+  textDiff?: TextDiff;
 }
 
 function cut(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + '…' : text;
+}
+
+/**
+ * Returns newly added non-empty trimmed lines in `next` compared with `prev`, preserving document order.
+ * Uses a frequency map so repeated lines (e.g. two identical status badges) are counted accurately.
+ */
+export function diffTextLines(
+  prev: string,
+  next: string,
+  options: { maxLines?: number; maxChars?: number; maxLineLength?: number } = {},
+): TextDiff {
+  const maxLines = options.maxLines ?? 12;
+  const maxChars = options.maxChars ?? 600;
+  const maxLineLength = options.maxLineLength ?? 160;
+  const before = new Map<string, number>();
+  for (const raw of prev.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    before.set(line, (before.get(line) ?? 0) + 1);
+  }
+  const added: string[] = [];
+  let chars = 0;
+  let omitted = 0;
+  for (const raw of next.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const seen = before.get(line) ?? 0;
+    if (seen > 0) {
+      before.set(line, seen - 1);
+      continue;
+    }
+    const clipped = cut(line, maxLineLength);
+    if (added.length >= maxLines || chars + clipped.length > maxChars) {
+      omitted += 1;
+      continue;
+    }
+    added.push(clipped);
+    chars += clipped.length + 1;
+  }
+  return { added, omitted };
 }
 
 /**
@@ -113,28 +159,33 @@ export function formatControlDelta(header: string, diff: ControlDiff, options: F
   const totalChanges = diff.added.length + diff.changed.length + diff.removed.length;
   if (totalChanges === 0) {
     lines.push(`（无控件变化；未变 ${diff.unchanged}）`);
-    return cut(lines.join('\n'), maxText);
+  } else {
+    const entries: string[] = [];
+    for (const node of diff.added) {
+      const val = node.value ? ` = ${cut(node.value, 60)}` : '';
+      const off = node.view === false ? '（屏外）' : '';
+      entries.push(`+ [${node.ref}] ${node.role} ${node.name}${val}${off}`.trimEnd());
+    }
+    for (const item of diff.changed) {
+      entries.push(`~ [${item.ref}] ${item.role} ${item.name}: ${cut(item.from, 40)} -> ${cut(item.to, 40)}`.trimEnd());
+    }
+    for (const node of diff.removed) {
+      entries.push(`- [${node.ref}] ${node.role} ${node.name}`.trimEnd());
+    }
+
+    const shown = entries.slice(0, maxLines);
+    lines.push(...shown);
+    if (entries.length > maxLines) {
+      lines.push(`（另有 ${entries.length - maxLines} 条变化已省略）`);
+    }
+    lines.push(`（+${diff.added.length} / ~${diff.changed.length} / -${diff.removed.length} / 未变 ${diff.unchanged}）`);
   }
 
-  const entries: string[] = [];
-  for (const node of diff.added) {
-    const val = node.value ? ` = ${cut(node.value, 60)}` : '';
-    const off = node.view === false ? '（屏外）' : '';
-    entries.push(`+ [${node.ref}] ${node.role} ${node.name}${val}${off}`.trimEnd());
+  const textDiff = options.textDiff;
+  if (textDiff && textDiff.added.length > 0) {
+    lines.push('—— 新增文字 ——', ...textDiff.added);
+    if (textDiff.omitted > 0) lines.push(`（另有 ${textDiff.omitted} 行新增文字已省略）`);
   }
-  for (const item of diff.changed) {
-    entries.push(`~ [${item.ref}] ${item.role} ${item.name}: ${cut(item.from, 40)} -> ${cut(item.to, 40)}`.trimEnd());
-  }
-  for (const node of diff.removed) {
-    entries.push(`- [${node.ref}] ${node.role} ${node.name}`.trimEnd());
-  }
-
-  const shown = entries.slice(0, maxLines);
-  lines.push(...shown);
-  if (entries.length > maxLines) {
-    lines.push(`（另有 ${entries.length - maxLines} 条变化已省略）`);
-  }
-  lines.push(`（+${diff.added.length} / ~${diff.changed.length} / -${diff.removed.length} / 未变 ${diff.unchanged}）`);
   return cut(lines.join('\n'), maxText);
 }
 

@@ -158,7 +158,13 @@ test('the desktop tool is there only when its switch is on; its screenshot comes
   assert.deepEqual(await on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'none' }), { text: '已按 tab。' });
   assert.deepEqual(await on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'delta' }), { text: '已按 tab。' });
   await assert.rejects(on.result(on.tools(), 'desktop', { action: 'type', text: 'hi', observe: 'bogus' }), /observe 只能是 none、delta、crop 或 full/);
-  assert.match(on.tools().find(tool => tool.name === 'desktop')!.description, /后台模式/);
+  const desktopTool = on.tools().find(tool => tool.name === 'desktop')!;
+  assert.match(desktopTool.description, /后台模式/);
+  assert.match(desktopTool.description, /observe:"delta"/);
+  assert.match(desktopTool.description, /observe:"none"/);
+  assert.match(String((desktopTool.inputSchema.properties as Record<string, { description?: string }>).observe?.description ?? ''), /none（0 图/);
+  assert.match(on.tools().find(tool => tool.name === 'page_eval')!.description, /必须写 return/);
+  assert.match(on.tools().find(tool => tool.name === 'page_delta')!.description, /新增文字/);
   const front = setup(t, { extra: { desktop, screen: desktop } });
   assert.match(front.tools().find(tool => tool.name === 'desktop')!.description, /前台模式/);
 });

@@ -1,7 +1,7 @@
 // tests/computerPage.test.ts
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatRead } from '../src/browser/page.ts';
+import { formatRead, isUninvokedFunction } from '../src/browser/page.ts';
 
 const controls = Array.from({ length: 45 }, (_, index) => ({ ref: index + 1, role: index % 2 ? 'button' : 'link', name: `控件${index + 1}`, view: index < 40, value: '' }));
 
@@ -80,4 +80,43 @@ test('a wait stops polling when its signal aborts', async () => {
   const started = Date.now();
   await assert.rejects(createPage(cdp).wait({ text: 'x' }, 10_000, controller.signal), /stopped/);
   assert.ok(Date.now() - started < 2000);
+});
+
+test('delta includes newly added visible text even when controls do not change', async () => {
+  let step = 0;
+  const { cdp } = fakeCdp((_method, params) => {
+    const expr = String(params.expression ?? '');
+    if (expr.includes('window.__evolutionCU.snapshot')) {
+      step += 1;
+      return value(step === 1
+        ? { url: 'http://127.0.0.1/s', title: 'Search', controls: [{ ref: 1, role: 'textbox', name: 'Query', view: true, value: 'alpha' }], text: 'Search\n0 results' }
+        : { url: 'http://127.0.0.1/s', title: 'Search', controls: [{ ref: 1, role: 'textbox', name: 'Query', view: true, value: 'alpha' }], text: 'Search\nTARGET-ALPHA-417\n1 result found' });
+    }
+    return value({ version: step });
+  });
+  const page = createPage(cdp);
+  await page.read();
+  const out = await page.delta!();
+  assert.equal(out, 'Search · http://127.0.0.1/s\n（无控件变化；未变 1）\n—— 新增文字 ——\nTARGET-ALPHA-417\n1 result found');
+});
+
+test('page_eval rejects uninvoked function expressions returning undefined', async () => {
+  assert.equal(isUninvokedFunction('() => document.title'), true);
+  assert.equal(isUninvokedFunction('async () => { return 1; }'), true);
+  assert.equal(isUninvokedFunction('function() { return 1; }'), true);
+  assert.equal(isUninvokedFunction('(() => 1)()'), false);
+  assert.equal(isUninvokedFunction('return document.title'), false);
+  assert.equal(isUninvokedFunction('const f = () => 1; return f();'), false);
+
+  const undef = fakeCdp(() => ({ result: { type: 'undefined' } }));
+  await assert.rejects(
+    createPage(undef.cdp).evaluate('() => document.body.innerText', {}),
+    /page_eval 按 async 函数体执行，不要传未调用的 \(\) => \.\.\. 或 function\(\)；请直接写语句并用 return 返回值（例如：return document\.body\.innerText）。/,
+  );
+
+  // Explicit `return null` or a function helper that returns a value must keep working.
+  const explicitNull = fakeCdp(() => ({ result: { type: 'object', subtype: 'null', value: null } }));
+  assert.equal(await createPage(explicitNull.cdp).evaluate('return null;', {}), null);
+  const okHelper = fakeCdp(() => value(7));
+  assert.equal(await createPage(okHelper.cdp).evaluate('function helper() { return 7; } return helper();', {}), 7);
 });

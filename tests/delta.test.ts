@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diffControls, formatControlDelta, parseUiaElements } from '../src/shared/delta.ts';
+import { diffControls, diffTextLines, formatControlDelta, parseUiaElements } from '../src/shared/delta.ts';
 
 test('diffControls reports added, changed, removed and unchanged deterministically', () => {
   const prev = [
@@ -47,4 +47,22 @@ test('parseUiaElements accepts top-level and nested elements', () => {
   assert.deepEqual(parseUiaElements({ uia: { elements: [{ ref: '0/2', type: 'Edit', name: 'Box', value: 'hi' }] } }), [
     { ref: '0/2', role: 'Edit', name: 'Box', value: 'hi' },
   ]);
+});
+
+test('diffTextLines tracks newly added lines with frequency accounting and caps', () => {
+  const diff = diffTextLines('Header\nOK\n\n', 'Header\nOK\nOK\nTARGET-ALPHA-417\n1 result found\n');
+  assert.deepEqual(diff, { added: ['OK', 'TARGET-ALPHA-417', '1 result found'], omitted: 0 });
+
+  const unchanged = diffTextLines('A\nB', '  A  \n\nB\n');
+  assert.deepEqual(unchanged, { added: [], omitted: 0 });
+
+  const capped = diffTextLines('', 'L1\nL2\nL3\nL4', { maxLines: 2 });
+  assert.deepEqual(capped, { added: ['L1', 'L2'], omitted: 2 });
+
+  const rendered = formatControlDelta(
+    'Search · https://example.com',
+    diffControls([{ ref: 1, role: 'textbox', name: 'Search' }], [{ ref: 1, role: 'textbox', name: 'Search' }]),
+    { textDiff: capped },
+  );
+  assert.equal(rendered, 'Search · https://example.com\n（无控件变化；未变 1）\n—— 新增文字 ——\nL1\nL2\n（另有 2 行新增文字已省略）');
 });

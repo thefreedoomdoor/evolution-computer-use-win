@@ -1,6 +1,6 @@
 import type { Cdp } from './cdp.ts';
 import { PAGE_LIB } from './pageLib.ts';
-import { diffControls, formatControlDelta } from '../shared/delta.ts';
+import { diffControls, diffTextLines, formatControlDelta } from '../shared/delta.ts';
 import { CLEAR_OBSERVER_DIRTY_SCRIPT, MUTATION_OBSERVER_SCRIPT, PageFastState, READ_OBSERVER_STATE_SCRIPT, type ObserverState } from './fastLoop.ts';
 import type { Anchor, Condition, ExtractSpec, Target } from '../procedures/format.ts';
 
@@ -31,6 +31,12 @@ export interface Page {
   bringToFront(): Promise<void>;
   /** JavaScript dialogs that opened since the last call; each was already dismissed so the page does not hang. */
   takeDialogs(): DialogNote[];
+}
+
+const UNINVOKED_FUNCTION_RE = /^(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/;
+/** True when `script` looks like a standalone arrow/function expression passed instead of a function body. */
+export function isUninvokedFunction(script: string): boolean {
+  return UNINVOKED_FUNCTION_RE.test(script.trim());
 }
 
 const PER_PAGE = 40, TEXT_BUDGET = 1200;
@@ -165,8 +171,10 @@ export function createPage(cdp: Cdp): Page {
         return formatRead(next, 1, 20, 400);
       }
       const diff = diffControls(prev.controls, next.controls);
+      const textDiff = diffTextLines(prev.text, next.text);
       return formatControlDelta(header, diff, {
         titleChanged: { from: prev.title || '（无标题）', to: next.title || '（无标题）' },
+        textDiff,
       });
     },
     async brief() {
@@ -224,6 +232,9 @@ export function createPage(cdp: Cdp): Page {
         expression: `(() => { let t; return Promise.race([(async (args) => {\n${script}\n})(${JSON.stringify(args)}), new Promise((_, reject) => { t = setTimeout(() => reject(new Error('页面脚本超过十秒没有结束')), 10000); })]).finally(() => clearTimeout(t)); })()`, returnByValue: true, awaitPromise: true, timeout: 10_000,
       });
       if (result.exceptionDetails) throw new Error(`页面脚本出错：${result.exceptionDetails.exception?.description ?? result.exceptionDetails.text}`);
+      if (result.result.value === undefined && isUninvokedFunction(script)) {
+        throw new Error('page_eval 按 async 函数体执行，不要传未调用的 () => ... 或 function()；请直接写语句并用 return 返回值（例如：return document.body.innerText）。');
+      }
       return result.result.value ?? null;
     },
     async shot() { return Buffer.from((await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' })).data, 'base64'); },
