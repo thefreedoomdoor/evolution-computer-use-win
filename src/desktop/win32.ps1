@@ -1234,6 +1234,10 @@ public static class Sign {
   [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
   [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
   [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+  [DllImport("dwmapi.dll")] static extern int DwmFlush();
+  [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
+  static void DisableTransitions(IntPtr h) { int on = 1; try { DwmSetWindowAttribute(h, 3, ref on, 4); } catch { } }
+  static bool hidCapsule, hidGlow, hidPointer;
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int ht, uint flags);
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
@@ -1761,6 +1765,7 @@ public static class Sign {
       glow = new Layer { Through = true, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, ShowInTaskbar = false };
       pointer = new Layer { Through = true, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, ShowInTaskbar = false };
       var made = capsule.Handle; made = glow.Handle; made = pointer.Handle;
+      DisableTransitions(capsule.Handle); DisableTransitions(glow.Handle); DisableTransitions(pointer.Handle);
       // WDA_EXCLUDEFROMCAPTURE: the agent's screenshots of the screen do not show the sign over what the agent is looking at.
       captureExcluded = SetWindowDisplayAffinity(capsule.Handle, 0x11); SetWindowDisplayAffinity(glow.Handle, 0x11); SetWindowDisplayAffinity(pointer.Handle, 0x11);
       follow = new System.Windows.Forms.Timer { Interval = 150 };
@@ -1808,6 +1813,43 @@ public static class Sign {
       follow.Start(); breathe.Start();
       Follow();
     });
+  }
+  public static bool IsCaptureExcluded() { return captureExcluded; }
+  public static void HideForCapture() {
+    if (capsule != null) {
+      OnUi(delegate {
+        hidCapsule = capsule.Visible;
+        hidGlow = glow != null && glow.Visible;
+        hidPointer = pointer != null && pointer.Visible;
+        if (hidCapsule) capsule.Hide();
+        if (hidGlow) glow.Hide();
+        if (hidPointer) pointer.Hide();
+      });
+    }
+    try {
+      using (var ack = EventWaitHandle.OpenExisting("Local\\EVO-CU-HIDE-OVERLAYS-ACK"))
+      using (var hide = EventWaitHandle.OpenExisting("Local\\EVO-CU-HIDE-OVERLAYS")) {
+        ack.Reset();
+        hide.Set();
+        ack.WaitOne(120);
+      }
+    } catch { }
+    try { DwmFlush(); } catch { }
+  }
+  public static void RestoreAfterCapture() {
+    try {
+      using (var show = EventWaitHandle.OpenExisting("Local\\EVO-CU-SHOW-OVERLAYS")) {
+        show.Set();
+      }
+    } catch { }
+    if (capsule != null) {
+      OnUi(delegate {
+        if (hidCapsule) capsule.Show();
+        if (hidGlow && glow != null) glow.Show();
+        if (hidPointer && pointer != null) pointer.Show();
+        hidCapsule = false; hidGlow = false; hidPointer = false;
+      });
+    }
   }
   public static void Hide() {
     if (capsule == null) return;
@@ -2154,7 +2196,15 @@ function Run($op, $a) {
     'refocus' { return @{ refocused = [Desk]::Refocus([long]$a.hwnd) } }
     'tray' { return @{ result = [Desk]::Tray([string]$a.name); cursor = [Desk]::Cursor() } }
     'cursor' { return @{ cursor = [Desk]::Cursor() } }
-    'screen' { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    'screen' {
+      $hideFallback = ($env:EVOCU_FORCE_HIDE_OVERLAYS -eq '1') -or ($script:signLoaded -and -not [Sign]::IsCaptureExcluded())
+      if ($hideFallback) {
+        if ($script:signLoaded) { [Sign]::HideForCapture() }
+        try { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+        finally { if ($script:signLoaded) { [Sign]::RestoreAfterCapture() } }
+      }
+      return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY)
+    }
     'drag' { UseCursor([long]$a.hwnd); [Desk]::Drag([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rdrag' { [Desk]::RealDrag([int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rclick' { [Desk]::RealClick([int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }

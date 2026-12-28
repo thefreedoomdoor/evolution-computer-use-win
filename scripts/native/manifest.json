@@ -5,8 +5,8 @@
     "helpers":  {
                     "takeover":  {
                                      "file":  "wcu-takeover-netfx.dll",
-                                     "sourceHash":  "bd1ae6ffcda6726e",
-                                     "sha256":  "936792735a812dd922051a9662bd8129a06e50902122e09caf13d6789d05b1ad"
+                                     "sourceHash":  "e751dc06b15f9dd6",
+                                     "sha256":  "1f6b320256f0a06b93d46209cd5f10c26d6d6411a7bbdb17ccde61392ad5de4a"
                                  },
                     "win32":  {
                                   "file":  "wcu-win32-netfx.dll",

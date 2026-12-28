@@ -19,9 +19,9 @@
  * 环境变量：EVOCU_ACTIVITY_FILE（默认 ~/.evolution-computer-use/activity.json）
  */
 import { spawn, type ChildProcess, type SpawnOptionsWithoutStdio } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, watch, writeFileSync, writeSync, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { auditDir, appearanceFile, readAppearance } from '../appearance.ts';
 import { helperStrings } from './overlay-strings.ts';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +29,8 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(HERE, '..', '..', 'scripts', 'windows-takeover.ps1');
 const DEFAULT_ACTIVITY = join(homedir(), '.evolution-computer-use', 'activity.json');
-const POLL_MS = 1000;
+export const HEARTBEAT_MS = 3000;
+export const WATCH_DEBOUNCE_MS = 50;
 /**
  * 写侧（plugin/lib/activity.mjs）一秒刷一次 activity.json，回合结束后还留 LINGER_MS=20s 的收尾。
  * 读侧按同样的阈值兜底：回合结束后最多再显示 20s 收尾状态；超过 30s 没有任何刷新就当成
@@ -418,15 +419,39 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
     }
   };
 
-  const timer = setInterval(tick, POLL_MS);
+  const timer = setInterval(tick, HEARTBEAT_MS);
   timer.unref();
-  const initialTimer = setTimeout(tick, 500);
+  const initialTimer = setTimeout(tick, 100);
   initialTimer.unref();
+
+  let watchTimer: ReturnType<typeof setTimeout> | undefined;
+  let watcher: FSWatcher | undefined;
+  const activityName = basename(activityFile).toLowerCase();
+  const appearanceName = basename(appearanceFile()).toLowerCase();
+  const scheduleTick = () => {
+    if (stopping || givingUp) return;
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => { watchTimer = undefined; tick(); }, WATCH_DEBOUNCE_MS);
+    watchTimer.unref?.();
+  };
+  try {
+    mkdirSync(dirname(activityFile), { recursive: true });
+    watcher = watch(dirname(activityFile), (_event, filename) => {
+      if (!filename) { scheduleTick(); return; }
+      const name = String(filename).toLowerCase();
+      if (name === activityName || name === appearanceName) scheduleTick();
+    });
+    watcher.on('error', () => { /* fallback heartbeat timer stays active */ });
+    watcher.unref?.();
+  } catch { /* fs.watch unavailable: heartbeat timer still drives refreshes */ }
 
   const stop = () => {
     stopping = true;
     clearInterval(timer);
     clearTimeout(initialTimer);
+    if (watchTimer) { clearTimeout(watchTimer); watchTimer = undefined; }
+    try { watcher?.close(); } catch { /* ignore */ }
+    watcher = undefined;
     const running = helper;
     helper = undefined;
     child = undefined;

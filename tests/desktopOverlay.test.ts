@@ -300,3 +300,33 @@ test('stdin write errors are listened for, settle pending commands, and stop sti
     rmSync(d, { recursive: true, force: true });
   }
 });
+
+test('fs.watch pushes activity.json updates far faster than the 3s heartbeat timer', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const activityFile = join(d, 'activity.json');
+  const fake = makeFakeHelper();
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile,
+      lockFile: lock,
+      spawn: () => fake.proc,
+    });
+    await waitFor(() => fake.messages.some((m) => m.command === 'progress'));
+    const start = Date.now();
+    writeFileSync(activityFile, JSON.stringify({
+      active: true,
+      updatedAt: start,
+      sessionId: 's1',
+      turn: 1,
+      progress: { status: 'running', step: 2, action: 'watch-fast' },
+    }), 'utf8');
+    await waitFor(() => fake.messages.some((m) => m.command === 'progress' && m.enabled === true && (m.progress as { action?: string })?.action === 'watch-fast'), 1200);
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 1200, `expected fs.watch push < 1200ms, got ${elapsed}ms`);
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
+});

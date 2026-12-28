@@ -62,9 +62,23 @@ test('progress.Show immediately re-asserts topmost after SyncAudit', () => {
   assert.ok(HOST.includes('            if(fresh||(enabled&&!progress.Visible))progress.Show();\n            SyncAudit(settings);\n            EnsureOverlayTopMost(true);'));
 });
 
-test('progress window keeps the capture-exclusion display affinity rule', () => {
+test('progress window keeps the capture-exclusion display affinity rule and disables DWM transitions', () => {
   assert.ok(HOST.includes('internal static bool ApplyDisplayAffinity(Form window, bool visible){if(window==null||!window.IsHandleCreated)return true;bool ok=SetWindowDisplayAffinity(window.Handle,visible?0u:0x11u);if(!ok&&!visible&&window.Visible)window.Hide();return ok;}'));
-  assert.ok(HOST.includes('    protected override void OnHandleCreated(EventArgs e){base.OnHandleCreated(e);RefreshDpi();Native.ApplyDisplayAffinity(this,remoteVisible);}'));
+  assert.ok(HOST.includes('internal static void DisableTransitions(Form window){if(window==null||!window.IsHandleCreated)return;int on=1;try{DwmSetWindowAttribute(window.Handle,3,ref on,4);}catch{}}'));
+  assert.ok(HOST.includes('    protected override void OnHandleCreated(EventArgs e){base.OnHandleCreated(e);RefreshDpi();Native.DisableTransitions(this);Native.ApplyDisplayAffinity(this,remoteVisible);}'));
+});
+
+test('full-screen capture fallback synchronizes hide/DwmFlush/restore across Sign and takeover overlays', () => {
+  const win32 = read('src/desktop/win32.ps1');
+  assert.ok(win32.includes('public static void HideForCapture()'));
+  assert.ok(win32.includes('public static void RestoreAfterCapture()'));
+  assert.ok(win32.includes('Local\\\\EVO-CU-HIDE-OVERLAYS-ACK'));
+  assert.ok(win32.includes('EVOCU_FORCE_HIDE_OVERLAYS'));
+  assert.ok(win32.includes('DwmFlush()'));
+  assert.ok(HOST.includes('Local\\\\EVO-CU-HIDE-OVERLAYS'));
+  assert.ok(HOST.includes('Local\\\\EVO-CU-SHOW-OVERLAYS'));
+  assert.ok(HOST.includes('void HideAllForCapture()'));
+  assert.ok(HOST.includes('void RestoreAllAfterCapture()'));
 });
 
 test('overlay thresholds mirror the writer: 30s idle, 20s linger', () => {

@@ -121,6 +121,8 @@ namespace DshTakeover {
     [DllImport("user32.dll")] internal static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
     internal static bool ApplyDisplayAffinity(Form window, bool visible){if(window==null||!window.IsHandleCreated)return true;bool ok=SetWindowDisplayAffinity(window.Handle,visible?0u:0x11u);if(!ok&&!visible&&window.Visible)window.Hide();return ok;}
     [DllImport("dwmapi.dll")] internal static extern int DwmFlush();
+    [DllImport("dwmapi.dll")] internal static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+    internal static void DisableTransitions(Form window){if(window==null||!window.IsHandleCreated)return;int on=1;try{DwmSetWindowAttribute(window.Handle,3,ref on,4);}catch{}}
     [DllImport("user32.dll")] internal static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
     [DllImport("user32.dll")] internal static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
     [StructLayout(LayoutKind.Sequential)] internal struct ScrollInfo {public uint size,mask;public int minimum,maximum;public uint page;public int position,track;}
@@ -352,6 +354,11 @@ namespace DshTakeover {
     readonly EventWaitHandle cancel;
     readonly KeyboardWatch keyboard;
     readonly StopBus stopBus;
+    readonly ManualResetEvent captureStop = new ManualResetEvent(false);
+    EventWaitHandle hideEvent, showEvent, hideAck;
+    Thread captureWatchThread;
+    bool hidProgress, hidAudit, hidPointer;
+    readonly List<Form> hidFrames = new List<Form>();
     readonly object keyState=new object();
     // The user's last letter (pinyin and other input-method text) and last key
     // that commits or cancels it (space, Enter, a digit, punctuation, Esc,
@@ -409,6 +416,7 @@ namespace DshTakeover {
       stopBus=new StopBus(group,()=>{if(armed&&!paused&&!shuttingDown)Stop("shared-stop",false);});
       keyboard=new KeyboardWatch(eventName,HandleKey,TestStopForced);
       timer.Interval = 35;
+      if (!tests) StartCaptureWatch();
       timer.Tick += delegate {
         // A window the user is moving or resizing goes once they are done.
         if(progress!=null&&progressPreviewUntil!=DateTime.MaxValue&&DateTime.UtcNow>progressPreviewUntil&&!progress.Adjusting){progressPreviewUntil=DateTime.MinValue;CloseProgress();}
@@ -809,9 +817,66 @@ namespace DshTakeover {
       bool userPointer=pointerWatch.Latest(out moved)&&Math.Abs(moved.x-cursor.x)<=2&&Math.Abs(moved.y-cursor.y)<=2;
       progress.TrackPointer(cursor,userPointer);
     }
+    void StartCaptureWatch() {
+      try {
+        hideEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\EVO-CU-HIDE-OVERLAYS");
+        showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\EVO-CU-SHOW-OVERLAYS");
+        hideAck = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\EVO-CU-HIDE-OVERLAYS-ACK");
+        captureWatchThread = new Thread(CaptureWatchLoop) { IsBackground = true, Name = "DSH capture hide watch" };
+        captureWatchThread.Start();
+      } catch { }
+    }
+    void CaptureWatchLoop() {
+      WaitHandle[] handles = new WaitHandle[] { captureStop, hideEvent, showEvent };
+      while (!shuttingDown) {
+        int idx;
+        try { idx = WaitHandle.WaitAny(handles); } catch { break; }
+        if (idx == 0) break;
+        if (idx == 1) {
+          try {
+            dispatcher.Invoke((Action)HideAllForCapture);
+          } catch { }
+          try { Native.DwmFlush(); } catch { }
+          try { hideAck.Set(); } catch { }
+        } else if (idx == 2) {
+          try {
+            dispatcher.Invoke((Action)RestoreAllAfterCapture);
+          } catch { }
+        }
+      }
+    }
+    void HideAllForCapture() {
+      hidProgress = progress != null && !progress.IsDisposed && progress.Visible;
+      hidAudit = audit != null && !audit.IsDisposed && audit.Visible;
+      hidPointer = pointer != null && !pointer.IsDisposed && pointer.Visible;
+      hidFrames.Clear();
+      foreach (var frame in frames) {
+        if (frame != null && !frame.IsDisposed && frame.Visible) { hidFrames.Add(frame); frame.Hide(); }
+      }
+      if (hidProgress) progress.Hide();
+      if (hidAudit) audit.Hide();
+      if (hidPointer) pointer.Hide();
+    }
+    void RestoreAllAfterCapture() {
+      foreach (var frame in hidFrames) {
+        if (frame != null && !frame.IsDisposed) { frame.Show(); Native.KeepOnTop(frame.Handle); }
+      }
+      hidFrames.Clear();
+      if (hidProgress && progress != null && !progress.IsDisposed) { progress.Show(); Native.KeepOnTop(progress.Handle); }
+      if (hidAudit && audit != null && !audit.IsDisposed) { audit.Show(); Native.KeepOnTop(audit.Handle); }
+      if (hidPointer && pointer != null && !pointer.IsDisposed) { pointer.Show(); Native.KeepOnTop(pointer.Handle); }
+      hidProgress = false; hidAudit = false; hidPointer = false;
+    }
     protected override void Dispose(bool disposing) {
       if (disposing && !shuttingDown) {
-        shuttingDown = true; cancel.Set(); timer.Stop(); timer.Dispose(); HideFrames(); HidePointer(); CloseProgress();
+        shuttingDown = true; cancel.Set();
+        try { captureStop.Set(); } catch { }
+        try { if (captureWatchThread != null) captureWatchThread.Join(500); } catch { }
+        try { if (hideEvent != null) hideEvent.Dispose(); } catch { }
+        try { if (showEvent != null) showEvent.Dispose(); } catch { }
+        try { if (hideAck != null) hideAck.Dispose(); } catch { }
+        try { captureStop.Dispose(); } catch { }
+        timer.Stop(); timer.Dispose(); HideFrames(); HidePointer(); CloseProgress();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplaysChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= SessionChanged;
         Microsoft.Win32.SystemEvents.UserPreferenceChanged -= PreferencesChanged;
@@ -954,7 +1019,7 @@ namespace DshTakeover {
     }
     protected override bool ShowWithoutActivation {get{return true;}}
     protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x80000|0x80|0x08000000;if(Locked)p.ExStyle|=0x20;return p;}}
-    protected override void OnHandleCreated(EventArgs e){base.OnHandleCreated(e);RefreshDpi();Native.ApplyDisplayAffinity(this,remoteVisible);}
+    protected override void OnHandleCreated(EventArgs e){base.OnHandleCreated(e);RefreshDpi();Native.DisableTransitions(this);Native.ApplyDisplayAffinity(this,remoteVisible);}
     protected override void OnShown(EventArgs e){base.OnShown(e);Present();}
     internal bool ClickThrough {get{return (Native.GetWindowLong(Handle,-20)&0x08000020)==0x08000020;}}
     static string TextValue(Dictionary<string,object> data,string key){object v;if(data==null||!data.TryGetValue(key,out v)||v==null)return "";string s=Convert.ToString(v);return s.Length>1200?s.Substring(s.Length-1200):s;}
@@ -1333,6 +1398,7 @@ namespace DshTakeover {
     protected override void OnHandleCreated(EventArgs e) {
       base.OnHandleCreated(e);
       RefreshDpi();
+      Native.DisableTransitions(this);
       SetCaptureExcluded();
     }
     protected override void OnShown(EventArgs e) {
@@ -1836,7 +1902,7 @@ namespace DshTakeover {
     protected override CreateParams CreateParams {
       get { var value=base.CreateParams; value.ExStyle|=0x80000|0x20|0x80|0x08000000; return value; }
     }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); SetRemoteVisible(remoteVisible); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.DisableTransitions(this); SetRemoteVisible(remoteVisible); }
     internal void SetRemoteVisible(bool visible) {remoteVisible=visible;Native.ApplyDisplayAffinity(this,visible);}
     internal bool ClickThrough { get { return (Native.GetWindowLong(Handle,-20)&0x08080020)==0x08080020; } }
     internal bool CaptureExcluded { get { uint affinity; return Native.GetWindowDisplayAffinity(Handle,out affinity)&&affinity==0x11; } }
@@ -1977,7 +2043,7 @@ namespace DshTakeover {
     protected override CreateParams CreateParams {
       get { var value = base.CreateParams; value.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000; return value; }
     }
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); SetRemoteVisible(remoteVisible); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.DisableTransitions(this); SetRemoteVisible(remoteVisible); }
     internal void SetRemoteVisible(bool visible) {remoteVisible=visible;Native.ApplyDisplayAffinity(this,visible);}
     internal Rectangle DisplayBounds {get{return rectangle;}}
     internal bool CaptureExcluded { get { uint affinity;return Native.GetWindowDisplayAffinity(Handle,out affinity)&&affinity==0x11; } }
