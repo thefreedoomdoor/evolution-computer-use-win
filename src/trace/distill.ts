@@ -155,7 +155,7 @@ export function distillProcedure(records: readonly AuditRecord[], options: Disti
   };
   if (options.window !== undefined) draft.window = options.window;
   const parsed = parseProcedure(draft);
-  if (parsed.where === undefined) throw new DistillError('轨迹蒸馏结果不是桌面 procedure');
+  if (parsed.where === undefined || parsed.where === 'mixed') throw new DistillError('轨迹蒸馏结果不是桌面 procedure');
   return parsed;
 }
 

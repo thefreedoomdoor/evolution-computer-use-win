@@ -134,7 +134,7 @@ test('a kept script value that is empty is a failure; one without as is not chec
   for (const kept of [0, false, 'x', { a: 1 }]) assert.equal((await script(kept)).ok, true, JSON.stringify(kept));
   assert.equal((await script(null, {})).ok, true);
   assert.equal((await script(null, { as: 'counts', allowEmpty: true })).ok, true);
-  assert.throws(() => parseProcedure({ name: 'count', description: 'c', params: {}, steps: [{ script: 'return 1', allowEmpty: true }] }), /allowEmpty：只用在带 as 的脚本上/);
+  assert.throws(() => parseProcedure({ name: 'count', description: 'c', params: {}, steps: [{ script: 'return 1', allowEmpty: true }] }), /allowEmpty：只用在带 as 或 saveAs 的脚本上/);
   assert.throws(() => parseProcedure({ name: 'count', description: 'c', params: {}, steps: [{ open: 'https://example.com/', allowEmpty: true }] }), /open 这一步不认识 allowEmpty/);
 });
 
@@ -169,4 +169,22 @@ test('when every version fails, the newest one is what she is told', async () =>
   assert.equal(outcome.result.ok, false);
   assert.equal(outcome.fallback, undefined);
   assert.match(failureText('bili_read', outcome.result as never), /第 2 步（提取 选择器 \.item）一条都没有提取到/);
+});
+
+test('saveAs binds step output into {{vars.*}} for downstream steps and summary', async () => {
+  const proc = parseProcedure({
+    name: 'chain_vars', description: '变量串联', params: {}, summary: '标题 {{vars.title}}',
+    steps: [
+      { script: 'return "hello-vars"', saveAs: 'title' },
+      { type: { into: { role: 'textbox' }, text: '{{vars.title}}' } },
+      { check: { text: '{{vars.title}}' } },
+    ],
+  });
+  const { driver, calls } = fakeDriver({ evaluate: async () => 'hello-vars' });
+  const result = await runProcedure(proc, {}, driver);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.values, { title: 'hello-vars' });
+  assert.deepEqual(calls, ['type {"anchor":{"role":"textbox"}} hello-vars', 'wait 3000']);
+  assert.equal(summaryLine(proc, result), '未分类/chain_vars：标题 hello-vars');
 });

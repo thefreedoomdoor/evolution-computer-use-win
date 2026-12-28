@@ -4,7 +4,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { catalogText } from '../src/procedures/catalog.ts';
+import { catalogText, tokenize } from '../src/procedures/catalog.ts';
 import { createProcedureLibrary } from '../src/procedures/library.ts';
 
 const op = (category: string, name: string, description: string, extra: object = {}) =>
@@ -44,7 +44,7 @@ test('operations come newest first: the last saved or edited by hand leads', t =
   assert.match(catalogText(lib, '微信'), /^操作：发送消息、打开微信$/m);
 });
 
-test('only the object is matched: the category name and her note, never what an operation is called', t => {
+test('operation names and descriptions are recalled alongside category and guide; exact object queries stay scoped', t => {
   const lib = library(t);
   lib.save(op('bilibili', '发送消息', '给 UP 主发私信'));
   const wechat = catalogText(lib, '微信');
@@ -53,7 +53,26 @@ test('only the object is matched: the category name and her note, never what an 
   assert.match(catalogText(lib, 'B站'), /^bilibili\n/);
   assert.match(catalogText(lib, 'weixin'), /^wechat\n/, 'case does not matter');
   assert.match(catalogText(lib, 'bilibili'), /^bilibili\n/, 'the category name itself');
-  assert.match(catalogText(lib, '发送消息'), /^没有对得上「发送消息」的分类/, 'an operation name is not an object');
+  assert.equal(catalogText(lib, '发送消息'), [
+    '「发送消息」对得上不止一类：',
+    '- wechat：匹配操作 发送消息（给某人发一句话）',
+    '- bilibili：匹配操作 发送消息（给 UP 主发私信）',
+    '用 computer_use 说出其中一类的名字，或直接用 procedure_run("分类/操作名", 参数)。',
+  ].join('\n'));
+});
+
+test('tokenizer handles Chinese bigrams, ASCII words, and mixed boundaries; BM25 ranks and caps close candidates at Top 3', t => {
+  assert.deepEqual(tokenize('B站私信 Weixin.exe 打开微信'), ['b站', '站私', '私信', 'weixin', 'exe', '打开', '开微', '微信']);
+  const lib = library(t);
+  assert.match(catalogText(lib, '发一句话'), /^wechat\n/, 'recalled by procedure description');
+  lib.save(op('qq', '导出报表', '把每周销售报表导出为 CSV'));
+  lib.save(op('excel', '导出报表', '把每月销售报表导出为 XLSX'));
+  lib.save(op('notion', '导出报表', '把项目销售报表导出为 PDF'));
+  lib.save(op('feishu', '导出报表', '把季度销售报表导出为 DOCX'));
+  const top = catalogText(lib, '导出报表');
+  const rows = top.split('\n').filter(line => line.startsWith('- '));
+  assert.equal(rows.length, 3, 'close candidates are capped at Top 3');
+  assert.match(top, /导出报表（/);
 });
 
 test('the object is matched fuzzily: run together with other words, in another case, or misspelt', t => {

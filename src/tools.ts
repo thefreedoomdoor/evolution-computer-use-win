@@ -6,7 +6,7 @@ import type { Browser } from './browser/browser.ts';
 import type { ProcedureLibrary } from './procedures/library.ts';
 import { catalogText } from './procedures/catalog.ts';
 import { messageRecords, type MessageSink } from './procedures/messages.ts';
-import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, runVersions, type Args } from './procedures/run.ts';
+import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, runVersions, type Args, type MixedRuntime } from './procedures/run.ts';
 import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap, type Procedure } from './procedures/format.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { parseBatch, runBatch } from './desktop/batch.ts';
@@ -389,12 +389,14 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     if (procedure.where === undefined) return [];
     const outline: string[] = [];
     procedure.steps.forEach((step, index) => {
+      if (procedure.where === 'mixed' && 'surface' in step && step.surface === 'page') return;
       if (!('outward' in step) || step.outward !== true) return;
       const at = `第 ${index + 1} 步`;
       if ('click' in step) outline.push(`${at} 点击`);
       else if ('type' in step) outline.push(`${at} 输入`);
       else if ('press' in step) outline.push(`${at} 按键 ${step.press}`);
       else if ('drag' in step) outline.push(`${at} 拖动`);
+      else if ('uia' in step) outline.push(`${at} UIA ${step.uia.op}`);
       else outline.push(at);
     });
     return outline;
@@ -406,6 +408,45 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     if (!procedure) throw new Error(`没有 ${path} 这个操作，先用 computer_use 看看有哪些`);
     checkArgs(procedure, input);
     const kept = deps.library.kept(path);
+    if (procedure.where === 'mixed') {
+      const surfaces = new Set(procedure.steps.map(s => s.surface));
+      const needsDesktop = surfaces.has('desktop') || surfaces.has('screen') || surfaces.has('session');
+      if (surfaces.has('desktop') && !deps.desktop) throw new Error(`${path} 的混合步骤需要后台桌面控制（desktop），要用户先打开桌面控制`);
+      if (surfaces.has('screen') && !deps.screen) throw new Error(`${path} 的混合步骤需要前台模式（screen），要请用户把桌面控制切到前台模式`);
+      if (surfaces.has('session') && !deps.session) throw new Error(`${path} 的混合步骤需要子会话容器（session），要请用户把桌面控制切到 session 模式并等子会话就绪`);
+      if (needsDesktop && !confirm) {
+        const outline = [procedure, ...kept.map(version => version.procedure)].flatMap(outwardOutline);
+        if (outline.length) throw new Error(`${path} 回放会把东西真的点下去/发出去（${outline.join('；')}）。回放照着存下来的像素坐标盲点，窗口位置或大小变了就可能点到别处；确认现在还是那个界面、就是要这么做，带 confirm:true 再跑一次。`);
+      }
+      let outcome: Awaited<ReturnType<typeof runVersions>>, last: DesktopResult['image'];
+      const wrapHands = (target: ToolsDeps['desktop']) => target && ({
+        act: async (step: DesktopInput) => { const result = await target.act(step); last = result.image ?? last; return result; },
+        about: () => target.about?.(),
+      });
+      const executeMixed = async (page?: Parameters<Parameters<typeof run>[0]>[0], queued?: AbortSignal) => {
+        const runtime: MixedRuntime = {
+          ...(page ? { page } : {}),
+          ...(surfaces.has('desktop') ? { desktop: wrapHands(deps.desktop) } : {}),
+          ...(surfaces.has('screen') ? { screen: wrapHands(deps.screen) } : {}),
+          ...(surfaces.has('session') ? { session: wrapHands(deps.session) } : {}),
+        };
+        const mergedSignal = queued ? AbortSignal.any([queued, signal]) : signal;
+        return runVersions(procedure, kept, input, runtime, mergedSignal, deps.isHalted);
+      };
+      try {
+        const runBody = () => surfaces.has('page')
+          ? run((p, queued) => executeMixed(p, queued))
+          : executeMixed();
+        outcome = needsDesktop && deps.withDesktopLock ? await deps.withDesktopLock(runBody) : await runBody();
+      } catch (error) { noteRun(deps.library, path, { thrown: error }); throw error; }
+      noteRun(deps.library, path, outcome);
+      const { result, ran, fallback } = outcome;
+      const images: Image[] = last ? [{ ...last, caption: '这是操作跑完时用户电脑上的截图。' }] : [];
+      const seen = last ? '\n最后一张截图附在结果里，看看做成了没有。' : '';
+      if (!result.ok) return { text: failureWithHint(path, result, result.wanted) + seen, images };
+      const body = Object.keys(result.values).length || result.rows.length ? resultText(result) : '做完了。';
+      return { text: body + seen + (fallback ? `\n（${fallbackText(fallback)}）` : ''), images };
+    }
     // Each mode replays what was found in it: one window in the background, the whole screen in the foreground.
     const live = procedure.where === 'screen' ? deps.screen : procedure.where === 'desktop' ? deps.desktop : procedure.where === 'session' ? deps.session : undefined;
     if (procedure.where === 'desktop' && !live) throw new Error(`${path} 是用户电脑上的操作（后台模式），要用户先打开桌面控制`);
@@ -434,7 +475,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     if (!result.ok) return { text: failureWithHint(path, result, result.wanted) + seen, images };
     if (procedure.where !== undefined) return { text: '做完了。' + (fallback ? `（${fallbackText(fallback)}趁现在用 desktop 把最新版走通再存。）` : '') + (seen || '（没有截图，用 desktop shot 看看结果）'), images };
     // The version that ran declares what it read, and its own arguments are what fill the records.
-    const messages = ran.messages && result.rows.length ? await filed(path, ran.messages, result.rows, checkArgs(ran, input)) : '';
+    const messages = ran.where === undefined && ran.messages && result.rows.length ? await filed(path, ran.messages, result.rows, checkArgs(ran, input)) : '';
     return { text: resultText(result) + messages + (fallback ? `\n（${fallbackText(fallback)}页面可能改了，或新旧页面并存。趁现在修：用 page_* 看看现在的页面，改好再 procedure_save，新旧页面都要能跑。）` : '') };
   }
 }

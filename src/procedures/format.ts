@@ -1,5 +1,5 @@
 import { PAGE_KEYS } from '../browser/page.ts';
-import { desktopKey, holdMs } from '../desktop/desktop.ts';
+import { desktopKey, holdMs, UIA_OPS } from '../desktop/desktop.ts';
 
 /** Finds an element by what a person sees: its role and name, text it shows, or a CSS selector; `nth` picks among several. */
 export interface Anchor { role?: string; name?: string; text?: string; css?: string; nth?: number }
@@ -13,8 +13,8 @@ export type Step =
   | { press: string; outward?: boolean }
   | { wait: Condition & { seconds?: number } }
   | { check: Condition }
-  | { extract: ExtractSpec; allowEmpty?: boolean }
-  | { script: string; as?: string; outward?: boolean; allowEmpty?: boolean };
+  | { extract: ExtractSpec; allowEmpty?: boolean; saveAs?: string }
+  | { script: string; as?: string; saveAs?: string; outward?: boolean; allowEmpty?: boolean };
 export interface Param { type: 'string' | 'number' | 'boolean'; required?: boolean; description?: string }
 /** How the rows of the last `extract` become message records; every value is a template over the row and the arguments. */
 export interface MessageMap {
@@ -28,6 +28,7 @@ export interface Point { x: number; y: number }
 export type Direction = 'up' | 'down' | 'left' | 'right';
 /** Steps on the user's computer, the `desktop` actions written down: nothing to read there, only pictures. */
 // 每一步都可以加 reason（为什么做这一步）：原样写进审计，用户看得见 agent 的打算。
+export type UiaOp = (typeof UIA_OPS)[number];
 export type DesktopStep =
   | { open: string; reason?: string }
   | { click: Point & { double?: boolean; right?: boolean; hold?: number }; outward?: boolean; reason?: string }
@@ -35,13 +36,20 @@ export type DesktopStep =
   | { type: { text: string } & Partial<Point>; outward?: boolean; reason?: string }
   | { press: string; hold?: number; outward?: boolean; reason?: string }
   | { scroll: { direction: Direction } & Partial<Point>; reason?: string }
-  | { wait: { seconds: number }; reason?: string };
+  | { wait: { seconds: number }; reason?: string }
+  | { uia: { op: UiaOp; ref?: string; value?: string; max?: number }; saveAs?: string; outward?: boolean; reason?: string };
+/** Execution surface for each step inside a mixed browser+desktop procedure. */
+export type Surface = 'page' | Computer;
+export type MixedStep =
+  | ({ surface: 'page' } & Step)
+  | ({ surface: Computer } & DesktopStep);
 interface Common { name: string; category: string; description: string; params: Record<string, Param> }
 export interface PageProcedure extends Common { where?: undefined; steps: Step[]; onAlarm?: boolean; summary?: string; messages?: MessageMap }
 /** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input), `session` in a child session container (a full session desktop). */
 export type Computer = 'desktop' | 'screen' | 'session';
 export interface DesktopProcedure extends Common { where: Computer; steps: DesktopStep[]; onAlarm?: undefined; summary?: undefined; messages?: undefined; window?: { exe?: string; title?: string } }
-export type Procedure = PageProcedure | DesktopProcedure;
+export interface MixedProcedure extends Common { where: 'mixed'; steps: MixedStep[]; onAlarm?: undefined; summary?: string; messages?: undefined; window?: { exe?: string; title?: string } }
+export type Procedure = PageProcedure | DesktopProcedure | MixedProcedure;
 
 export class ProcedureError extends Error { override name = 'ProcedureError'; }
 const fail = (path: string, why: string): never => { throw new ProcedureError(`${path}：${why}`); };
@@ -53,14 +61,28 @@ export const GUIDE_NAME = '目录';
 /** Where files the development build left flat in `procedures/` belong. */
 export const UNSORTED = '未分类';
 const FIELD_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,30}$/;
-const TEMPLATE = /\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g;
+const TEMPLATE = /\{\{(vars\.[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*)\}\}/g;
 const ACTIONS = ['open', 'click', 'type', 'press', 'wait', 'check', 'extract', 'script'] as const;
-const EXTRAS: Record<(typeof ACTIONS)[number], string[]> = { open: [], click: ['outward'], type: ['outward'], press: ['outward'], wait: [], check: [], extract: ['allowEmpty'], script: ['as', 'outward', 'allowEmpty'] };
+const EXTRAS: Record<(typeof ACTIONS)[number], string[]> = { open: [], click: ['outward'], type: ['outward'], press: ['outward'], wait: [], check: [], extract: ['allowEmpty', 'saveAs'], script: ['as', 'saveAs', 'outward', 'allowEmpty'] };
+const SURFACES: readonly Surface[] = ['page', 'desktop', 'screen', 'session'];
 const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 const ANCHOR_KEYS = ['role', 'name', 'text', 'css', 'nth'];
 const MAX_STEPS = 40, MAX_SCRIPT = 4000, MAX_TEXT = 500;
 
-export const substitute = (text: string, values: Record<string, unknown>) => text.replace(TEMPLATE, (_all, key: string) => Object.hasOwn(values, key) ? String(values[key] ?? '') : '');
+const stringifyValue = (value: unknown): string =>
+  value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+
+export const substitute = (text: string, values: Record<string, unknown>) => text.replace(TEMPLATE, (_all, key: string) => {
+  if (Object.hasOwn(values, key)) return stringifyValue(values[key]);
+  if (key.startsWith('vars.') && Object.hasOwn(values, 'vars')) {
+    const vars = values.vars;
+    const varName = key.slice(5);
+    if (vars && typeof vars === 'object' && !Array.isArray(vars) && Object.hasOwn(vars, varName)) {
+      return stringifyValue((vars as Record<string, unknown>)[varName]);
+    }
+  }
+  return '';
+});
 /** The agent's browser reads the web, not the computer: no file:, chrome:, edge:, javascript: or data: pages. */
 export const WEB_ONLY = '只能打开 http 或 https 地址';
 export const isWebAddress = (url: string) => /^https?:\/\//i.test(url.trim()) || url.trim() === 'about:blank';
@@ -78,7 +100,13 @@ function identifier(value: string, path: string, what: string): string {
 }
 function text(value: unknown, path: string, max = MAX_TEXT, known?: ReadonlySet<string>): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max) return fail(path, `应该是 1 到 ${max} 字的文字`);
-  if (known) for (const name of names(value)) if (!known.has(name)) fail(path, `{{${name}}} 不是已声明的参数或字段`);
+  if (known) for (const name of names(value)) {
+    if (!known.has(name)) {
+      fail(path, name.startsWith('vars.')
+        ? `{{${name}}} 不是已声明的变量（前面的步骤没有 saveAs: "${name.slice(5)}"）`
+        : `{{${name}}} 不是已声明的参数或字段`);
+    }
+  }
   return value;
 }
 const optionalText = (value: unknown, path: string, known?: ReadonlySet<string>) => value === undefined ? undefined : text(value, path, MAX_TEXT, known);
@@ -120,8 +148,16 @@ function extract(value: unknown, path: string, known: ReadonlySet<string>): Extr
   if (input.limit !== undefined) { if (!Number.isSafeInteger(input.limit) || (input.limit as number) < 1 || (input.limit as number) > 20) fail(`${path}.limit`, '应该是 1 到 20 的整数'); out.limit = input.limit as number; }
   return out;
 }
-/** `taken` holds the names a `script` result may not reuse; a step that names a result adds it. */
-function step(value: unknown, path: string, known: ReadonlySet<string>, taken: Set<string>): Step {
+function parseSaveAs(value: unknown, path: string, savedVars: Set<string>, known: Set<string>): string | undefined {
+  if (value === undefined) return undefined;
+  const varName = identifier(String(value), `${path}.saveAs`, '变量名');
+  if (savedVars.has(varName)) fail(`${path}.saveAs`, `${varName} 已经被前面的步骤保存过了`);
+  savedVars.add(varName);
+  known.add(`vars.${varName}`);
+  return varName;
+}
+/** `taken` holds the names a `script` result may not reuse; `savedVars` tracks `saveAs` variables in `vars.*`. */
+function step(value: unknown, path: string, known: Set<string>, taken: Set<string>, savedVars: Set<string>): Step {
   const input = record(value, path);
   const actions = ACTIONS.filter(action => action in input);
   if (actions.length !== 1) return fail(path, `每一步只能有一个动作（${ACTIONS.join('、')}）`);
@@ -149,17 +185,22 @@ function step(value: unknown, path: string, known: ReadonlySet<string>, taken: S
       return { wait: { ...condition(input.wait, `${path}.wait`, known, ['seconds']), ...(seconds === undefined ? {} : { seconds: seconds as number }) } };
     }
     case 'check': return { check: condition(input.check, `${path}.check`, known) };
-    case 'extract': return { extract: extract(input.extract, `${path}.extract`, known), ...empty };
+    case 'extract': {
+      const spec = extract(input.extract, `${path}.extract`, known);
+      const saveAs = parseSaveAs(input.saveAs, path, savedVars, known);
+      return { extract: spec, ...empty, ...(saveAs === undefined ? {} : { saveAs }) };
+    }
     case 'script': {
       const as = input.as === undefined ? undefined : identifier(String(input.as), `${path}.as`, '结果名');
       if (as !== undefined) { if (taken.has(as)) fail(`${path}.as`, `${as} 已经被参数、count 或前面的步骤用了`); taken.add(as); }
-      // Only a kept value is checked for emptiness, so the flag means nothing without `as`.
-      if (allowEmpty !== undefined && as === undefined) fail(`${path}.allowEmpty`, '只用在带 as 的脚本上');
-      return { script: text(input.script, `${path}.script`, MAX_SCRIPT), ...(as === undefined ? {} : { as }), ...extra, ...empty };
+      const saveAs = parseSaveAs(input.saveAs, path, savedVars, known);
+      // Only a kept value is checked for emptiness, so the flag means nothing without `as` or `saveAs`.
+      if (allowEmpty !== undefined && as === undefined && saveAs === undefined) fail(`${path}.allowEmpty`, '只用在带 as 或 saveAs 的脚本上');
+      return { script: text(input.script, `${path}.script`, MAX_SCRIPT), ...(as === undefined ? {} : { as }), ...(saveAs === undefined ? {} : { saveAs }), ...extra, ...empty };
     }
   }
 }
-const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'wait'] as const;
+const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'wait', 'uia'] as const;
 const DIRECTIONS: Direction[] = ['up', 'down', 'left', 'right'];
 function coordinate(value: unknown, path: string): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 4000 ? value : fail(path, '应该是截图上的像素（0 到 4000 的数）');
@@ -175,16 +216,16 @@ function optionalPoint(input: Record<string, unknown>, path: string): Partial<Po
   if (input.x === undefined && input.y === undefined) return {};
   return { x: coordinate(input.x, `${path}.x`), y: coordinate(input.y, `${path}.y`) };
 }
-function desktopStep(value: unknown, path: string, known: ReadonlySet<string>): DesktopStep {
+function desktopStep(value: unknown, path: string, known: Set<string>, savedVars: Set<string>): DesktopStep {
   const input = record(value, path);
   const actions = DESKTOP_ACTIONS.filter(action => action in input);
   if (actions.length !== 1) return fail(path, `每一步只能有一个动作（${DESKTOP_ACTIONS.join('、')}）`);
   const action = actions[0]!;
-  const canGoOut = action === 'click' || action === 'drag' || action === 'type' || action === 'press';
-  for (const key of Object.keys(input)) if (key !== action && key !== 'reason' && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold')) fail(path, `${action} 这一步不认识 ${key}`);
+  const canGoOut = action === 'click' || action === 'drag' || action === 'type' || action === 'press' || action === 'uia';
+  for (const key of Object.keys(input)) if (key !== action && key !== 'reason' && !(canGoOut && key === 'outward') && !(action === 'press' && key === 'hold') && !(action === 'uia' && key === 'saveAs')) fail(path, `${action} 这一步不认识 ${key}`);
   const outward = flag(input.outward, `${path}.outward`), extra = outward === undefined ? {} : { outward };
   // 为什么做这一步：审计会原样记下来，用户看得见 agent 的打算。
-  const named = input.reason === undefined ? {} : { reason: text(input.reason, `${path}.reason`, 300) };
+  const named = input.reason === undefined ? {} : { reason: text(input.reason, `${path}.reason`, 300, known) };
   switch (action) {
     case 'open': return { open: text(input.open, `${path}.open`, 200, known), ...named };
     case 'click': {
@@ -220,6 +261,37 @@ function desktopStep(value: unknown, path: string, known: ReadonlySet<string>): 
       only(body, ['seconds'], `${path}.wait`);
       if (typeof body.seconds !== 'number' || !Number.isFinite(body.seconds) || body.seconds <= 0 || body.seconds > 60) fail(`${path}.wait.seconds`, '桌面上只能等几秒：大于 0、不超过 60');
       return { wait: { seconds: body.seconds as number }, ...named };
+    }
+    case 'uia': {
+      const body = record(input.uia, `${path}.uia`);
+      only(body, ['op', 'ref', 'value', 'max'], `${path}.uia`);
+      const op = text(body.op, `${path}.uia.op`, 30) as UiaOp;
+      if (!UIA_OPS.includes(op)) fail(`${path}.uia.op`, `不认识 op ${op}，可用：${UIA_OPS.join('、')}`);
+      const ref = optionalText(body.ref, `${path}.uia.ref`, known);
+      let val: string | undefined;
+      if (body.value !== undefined) {
+        if (typeof body.value !== 'string' || body.value.length > 2000) fail(`${path}.uia.value`, '应该是 0 到 2000 字的文字');
+        for (const name of names(body.value as string)) {
+          if (!known.has(name)) {
+            fail(`${path}.uia.value`, name.startsWith('vars.')
+              ? `{{${name}}} 不是已声明的变量（前面的步骤没有 saveAs: "${name.slice(5)}"）`
+              : `{{${name}}} 不是已声明的参数或字段`);
+          }
+        }
+        val = body.value as string;
+      }
+      let max: number | undefined;
+      if (body.max !== undefined) {
+        if (!Number.isSafeInteger(body.max) || (body.max as number) < 1 || (body.max as number) > 500) fail(`${path}.uia.max`, '应该是 1 到 500 的整数');
+        max = body.max as number;
+      }
+      const saveAs = parseSaveAs(input.saveAs, path, savedVars, known);
+      return {
+        uia: { op, ...(ref === undefined ? {} : { ref }), ...(val === undefined ? {} : { value: val }), ...(max === undefined ? {} : { max }) },
+        ...(saveAs === undefined ? {} : { saveAs }),
+        ...extra,
+        ...named,
+      };
     }
   }
 }
@@ -262,9 +334,13 @@ export const isOpenTooSoon = (steps: DesktopStep[], index: number) => index > 0 
  */
 export function desktopAdvice(procedure: Procedure): string[] {
   if (procedure.where === undefined) return [];
-  const advice = procedure.steps.flatMap((step, index) => isOpenTooSoon(procedure.steps, index) && 'open' in step
+  const desktopSteps = procedure.where === 'mixed'
+    ? procedure.steps.filter((s): s is Extract<MixedStep, { surface: Computer }> => s.surface !== 'page')
+    : procedure.steps;
+  if (!desktopSteps.length) return [];
+  const advice = desktopSteps.flatMap((step, index) => isOpenTooSoon(desktopSteps, index) && 'open' in step
     ? [`第 ${index + 1} 步 open「${step.open}」紧跟在上一步后面，回放时中间不停；手动做时这个窗口是过一会儿才出来的，要的话在中间加 {"wait":{"seconds":1}}。`] : []);
-  if (!procedure.steps.some(step => 'outward' in step && step.outward)) advice.push('没有一步标 outward：会把东西发出去的那一步（发送、发表）要标 "outward": true，没跑通时才知道可能已经发出去了。');
+  if (!desktopSteps.some(step => 'outward' in step && step.outward)) advice.push('没有一步标 outward：会把东西发出去的那一步（发送、发表）要标 "outward": true，没跑通时才知道可能已经发出去了。');
   return advice;
 }
 export function entryName(value: unknown, path: string): string {
@@ -293,23 +369,45 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   const own = input.category === undefined ? category : entryName(input.category, 'category');
   const declared = params(input.params);
   const known = new Set(Object.keys(declared));
+  const savedVars = new Set<string>();
   if (!Array.isArray(input.steps) || !input.steps.length || input.steps.length > MAX_STEPS) fail('steps', `要有 1 到 ${MAX_STEPS} 步`);
-  if (input.where !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session') fail('where', '只能是 desktop（后台模式走通的）、screen（前台模式走通的）或 session（会话容器里走通的）；网页上的不写');
-  if (input.window !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session') fail('window', '只有桌面操作能写 window（保存时用于回放前校验是不是同一个程序）');
+  if (input.where !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session' && input.where !== 'mixed') fail('where', '只能是 desktop（后台模式走通的）、screen（前台模式走通的）、session（会话容器里走通的）或 mixed（浏览器+桌面混合）；网页上的不写');
+  if (input.window !== undefined && input.where !== 'desktop' && input.where !== 'screen' && input.where !== 'session' && input.where !== 'mixed') fail('window', '只有桌面操作能写 window（保存时用于回放前校验是不是同一个程序）');
+  if (input.where === 'mixed') {
+    for (const key of ['onAlarm', 'messages']) if (input[key] !== undefined) fail(key, '混合操作不能用');
+    const taken = new Set([...known, 'count']);
+    const mixedSteps = (input.steps as unknown[]).map((item, index): MixedStep => {
+      const obj = record(item, `steps[${index}]`);
+      const surface = obj.surface;
+      if (typeof surface !== 'string' || !SURFACES.includes(surface as Surface)) fail(`steps[${index}].surface`, `mixed 流程的每一步都必须声明 surface（${SURFACES.join('、')}）`);
+      const rest = { ...obj };
+      delete rest.surface;
+      if (surface === 'page') return { surface: 'page', ...step(rest, `steps[${index}]`, known, taken, savedVars) };
+      return { surface: surface as Computer, ...desktopStep(rest, `steps[${index}]`, known, savedVars) };
+    });
+    const win = input.window === undefined ? undefined : parseWindow(input.window);
+    const values = new Set([...known, 'count', ...mixedSteps.flatMap(item => 'script' in item && item.as ? [item.as] : []), ...[...savedVars].map(v => `vars.${v}`)]);
+    const summary = optionalText(input.summary, 'summary', values);
+    return {
+      name, category: own, description: text(input.description, 'description'), params: declared, where: 'mixed', steps: mixedSteps,
+      ...(summary === undefined ? {} : { summary }),
+      ...(win === undefined ? {} : { window: win }),
+    };
+  }
   if (input.where === 'desktop' || input.where === 'screen' || input.where === 'session') {
     // Nothing on the desktop can be read back, and nothing there may run unseen as a routine.
     for (const key of ['onAlarm', 'summary', 'messages']) if (input[key] !== undefined) fail(key, '桌面上的操作不能用');
-    const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known));
+    const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known, savedVars));
     const win = input.window === undefined ? undefined : parseWindow(input.window);
     return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps, ...(win === undefined ? {} : { window: win }) };
   }
   const taken = new Set([...known, 'count']);
-  const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken));
+  const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken, savedVars));
   const onAlarm = flag(input.onAlarm, 'onAlarm');
   if (onAlarm && Object.values(declared).some(param => param.required)) fail('onAlarm', '例行自动跑的操作不能有必填参数');
   if (onAlarm && steps.some(item => 'outward' in item && item.outward)) fail('onAlarm', '例行自动跑的操作不能有向外发出的步骤');
   const fields = new Set([...known, ...steps.flatMap(item => 'extract' in item ? Object.keys(item.extract.fields) : [])]);
-  const values = new Set([...known, 'count', ...steps.flatMap(item => 'script' in item && item.as ? [item.as] : [])]);
+  const values = new Set([...known, 'count', ...steps.flatMap(item => 'script' in item && item.as ? [item.as] : []), ...[...savedVars].map(v => `vars.${v}`)]);
   if (input.messages !== undefined && !steps.some(item => 'extract' in item)) fail('messages', '只有带 extract 的工具才能声明消息');
   const summary = optionalText(input.summary, 'summary', values);
   return {

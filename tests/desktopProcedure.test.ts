@@ -36,7 +36,7 @@ test('a desktop operation is saved with its own steps, and what does not belong 
   const refused = (change: object, why: RegExp) => assert.throws(() => parseProcedure({ ...POST, ...change }), why);
   refused({ onAlarm: true }, /onAlarm：桌面上的操作不能用/);
   refused({ where: 'web' }, /where：只能是 desktop/);
-  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、wait）/);
+  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、wait、uia）/);
   refused({ steps: [{ press: 'win+r' }] }, /steps\[0\]\.press：不认识按键 win\+r/);
   refused({ steps: [{ type: { text: 'x', x: 3 } }] }, /steps\[0\]\.type\.y：应该是截图上的像素/);
   refused({ steps: [{ click: { x: 1, y: 2, anchor: 'a' } }] }, /不认识 anchor/);
@@ -128,7 +128,7 @@ test('an operation found on the whole screen is saved with long presses and drag
   ], 'measured on a picture of this screen first');
   assert.throws(() => parseProcedure({ ...DAILY, steps: [{ press: 'w', hold: 30 }] }), /steps\[0\]\.hold.*最多 10/);
   assert.throws(() => parseProcedure({ ...DAILY, steps: [{ drag: { x: 1, y: 1 } }] }), /steps\[0\]\.drag\.x2/);
-  assert.throws(() => parseProcedure({ ...DAILY, where: 'phone' }), /只能是 desktop（后台模式走通的）、screen（前台模式走通的）或 session（会话容器里走通的）/);
+  assert.throws(() => parseProcedure({ ...DAILY, where: 'phone' }), /只能是 desktop（后台模式走通的）、screen（前台模式走通的）、session（会话容器里走通的）或 mixed（浏览器\+桌面混合）/);
 });
 
 test('procedure_run replays a whole-screen operation only in foreground mode, and says how to get there', async t => {
@@ -233,4 +233,93 @@ test('runProcedure stops immediately between steps and during wait when isHalted
   }
   assert.equal(h.done.length, 0);
   assert.ok(Date.now() - start < 1500);
+});
+
+test('desktop uia step saves text into {{vars.*}} for downstream desktop steps', async () => {
+  const proc = parseProcedure({
+    name: 'uia_chain', category: 'notes', description: '读控件写入另一个', where: 'desktop', params: {},
+    steps: [
+      { uia: { op: 'getText', ref: '1' }, saveAs: 'copied' },
+      { uia: { op: 'setValue', ref: '2', value: '{{vars.copied}}' } },
+    ],
+  });
+  const done: DesktopInput[] = [];
+  const res = await runProcedure(proc, {}, {
+    act: async input => {
+      done.push(input);
+      return { text: input.op === 'getText' ? '来自记事本的文本' : 'ok', image: picture };
+    },
+  });
+  assert.equal(res.ok, true);
+  if (res.ok) assert.deepEqual(res.values, { copied: '来自记事本的文本' });
+  assert.deepEqual(done, [
+    { action: 'uia', op: 'getText', ref: '1' },
+    { action: 'uia', op: 'setValue', ref: '2', value: '来自记事本的文本' },
+  ]);
+});
+
+test('mixed procedure passes vars between browser and desktop surfaces, enforces executor and confirm checks', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mixed-procedure-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const mixed = {
+    name: 'web_to_desk', category: 'flow', description: '网页抓标题再写入桌面', where: 'mixed', params: {},
+    steps: [
+      { surface: 'page', script: 'return document.title', saveAs: 'title' },
+      { surface: 'desktop', uia: { op: 'setValue', ref: '1', value: '{{vars.title}}' }, outward: true },
+      { surface: 'desktop', uia: { op: 'getText', ref: '1' }, saveAs: 'verified' },
+      { surface: 'page', check: { text: '{{vars.verified}}' } },
+    ],
+  };
+  const parsed = parseProcedure(mixed);
+  const pageCalls: string[] = [];
+  const deskCalls: DesktopInput[] = [];
+  const pageDriver = {
+    open: async () => {},
+    click: async () => {},
+    type: async () => {},
+    press: async () => {},
+    wait: async (condition: { text?: string }) => { pageCalls.push(`wait:${condition.text ?? ''}`); },
+    has: async () => true,
+    extract: async () => [],
+    evaluate: async () => '订单-42',
+    brief: async () => 'page brief',
+  };
+  const desktopHands = {
+    act: async (input: DesktopInput) => {
+      deskCalls.push(input);
+      return { text: input.op === 'getText' ? '已存:订单-42' : 'ok', image: picture };
+    },
+  };
+  const res = await runProcedure(parsed, {}, { page: pageDriver, desktop: desktopHands });
+  assert.equal(res.ok, true);
+  if (res.ok) assert.deepEqual(res.values, { title: '订单-42', verified: '已存:订单-42' });
+  assert.deepEqual(deskCalls, [
+    { action: 'uia', op: 'setValue', ref: '1', value: '订单-42' },
+    { action: 'uia', op: 'getText', ref: '1' },
+  ]);
+  assert.deepEqual(pageCalls, ['wait:已存:订单-42']);
+
+  // Missing required surface fails loudly, never silently skips.
+  const missing = await runProcedure(parsed, {}, { page: pageDriver });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.error, 'flow/web_to_desk 第 2 步需要 desktop 执行器，但当前未打开/未就绪');
+
+  // Tool wiring enforces confirm:true and desktop lock for mixed procedures with outward desktop steps.
+  const library = createProcedureLibrary(dir);
+  library.save(JSON.stringify(mixed));
+  let lockUsed = 0;
+  const blocked = tool(library, 'procedure_run', {
+    browser: { run: async fn => fn(pageDriver as never, signal) },
+    desktop: desktopHands,
+    withDesktopLock: async fn => { lockUsed++; return fn(); },
+  });
+  await assert.rejects(
+    blocked.execute({ path: 'flow/web_to_desk', args: {} }, { signal }),
+    /确认现在还是那个界面.*confirm:true/s,
+  );
+  assert.equal(lockUsed, 0);
+  const ran = await blocked.execute({ path: 'flow/web_to_desk', args: {}, confirm: true }, { signal });
+  assert.equal(lockUsed, 1);
+  assert.match(ran.text, /"title":"订单-42"/);
+  assert.match(ran.text, /"verified":"已存:订单-42"/);
+  assert.equal(ran.images?.length, 1);
 });

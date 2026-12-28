@@ -98,3 +98,66 @@ test('category has a default; names may be Chinese but never a path or the guide
   for (const name of ['a/b', 'a.b', '目录', '', 'x'.repeat(41), 'a:b']) assert.throws(() => parseProcedure({ name, description: 'd', params: {}, steps: [{ open: 'https://e.com/' }] }), /^ProcedureError: name：/, name);
   assert.throws(() => parseProcedure({ name: 'x1', category: '../up', description: 'd', params: {}, steps: [{ open: 'https://e.com/' }] }), /category：/);
 });
+
+test('saveAs declares vars.* for later steps and summary, with prototype and ordering guards', () => {
+  const proc = parseProcedure({
+    name: 'copy_title', description: '抓标题再填', params: { q: { type: 'string', required: true } },
+    summary: '已填 {{vars.title}}',
+    steps: [
+      { open: 'https://example.com/?q={{q}}' },
+      { script: 'return document.title', saveAs: 'title' },
+      { type: { into: { role: 'textbox' }, text: '{{vars.title}}' } },
+      { extract: { list: { css: '.item' }, fields: { name: { css: '.n' } } }, saveAs: 'items' },
+      { check: { text: '{{vars.items}}' } },
+    ],
+  });
+  assert.equal(proc.steps.length, 5);
+  assert.equal(substitute('{{vars.a}}|{{vars.obj}}|{{vars.__proto__}}|{{vars.missing}}', { vars: { a: 'hi', obj: { k: 1 } } }), 'hi|{"k":1}||');
+  assert.throws(() => parseProcedure({
+    name: 'use_before_save', description: 'd', params: {},
+    steps: [
+      { type: { into: { role: 'textbox' }, text: '{{vars.title}}' } },
+      { script: 'return "t"', saveAs: 'title' },
+    ],
+  }), /\{\{vars\.title\}\} 不是已声明的变量（前面的步骤没有 saveAs: "title"）/);
+  assert.throws(() => parseProcedure({
+    name: 'dup_var', description: 'd', params: {},
+    steps: [
+      { script: 'return 1', saveAs: 'x' },
+      { script: 'return 2', saveAs: 'x' },
+    ],
+  }), /steps\[1\]\.saveAs：x 已经被前面的步骤保存过了/);
+  assert.throws(() => parseProcedure({
+    name: 'proto_var', description: 'd', params: {},
+    steps: [{ script: 'return 1', saveAs: 'constructor' }],
+  }), /steps\[0\]\.saveAs：变量名 constructor/);
+});
+
+test('mixed procedures validate surface per step and reject forbidden fields', () => {
+  const mixed = parseProcedure({
+    name: 'web_to_note', category: 'demo', description: '网页抓标题写入桌面记事本', where: 'mixed',
+    params: { url: { type: 'string', required: true } },
+    summary: '已写入 {{vars.note}}',
+    window: { exe: 'notepad.exe' },
+    steps: [
+      { surface: 'page', open: '{{url}}' },
+      { surface: 'page', script: 'return document.title', saveAs: 'title' },
+      { surface: 'desktop', uia: { op: 'setValue', ref: '1', value: '{{vars.title}}' }, outward: true },
+      { surface: 'desktop', uia: { op: 'getText', ref: '1' }, saveAs: 'note' },
+    ],
+  });
+  assert.equal(mixed.where, 'mixed');
+  assert.equal(mixed.steps.length, 4);
+  assert.throws(() => parseProcedure({
+    name: 'bad_surface', description: 'd', where: 'mixed', params: {},
+    steps: [{ open: 'https://example.com/' }],
+  }), /steps\[0\]\.surface：mixed 流程的每一步都必须声明 surface（page、desktop、screen、session）/);
+  assert.throws(() => parseProcedure({
+    name: 'bad_alarm', description: 'd', where: 'mixed', onAlarm: true, params: {},
+    steps: [{ surface: 'page', open: 'https://example.com/' }],
+  }), /onAlarm：混合操作不能用/);
+  assert.throws(() => parseProcedure({
+    name: 'bad_uia', description: 'd', where: 'desktop', params: {},
+    steps: [{ uia: { op: 'explode' } }],
+  }), /steps\[0\]\.uia\.op：不认识 op explode/);
+});

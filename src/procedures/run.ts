@@ -2,7 +2,7 @@ import { errorText } from '../shared/faults.ts';
 import { describeAnchor, type Row } from '../browser/page.ts';
 import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
-import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Condition, type DesktopProcedure, type DesktopStep, type ExtractSpec, type Procedure, type Step, type Target } from './format.ts';
+import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopProcedure, type DesktopStep, type ExtractSpec, type MixedProcedure, type Procedure, type Step, type Target } from './format.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
 export interface Driver {
@@ -47,6 +47,9 @@ export function preflightDesktopProcedure(procedure: DesktopProcedure, mode: 'ba
 
 /** What replaying a desktop operation needs: the agent's `desktop` hands, each action answered with a fresh picture. */
 export interface Hands { act(input: DesktopInput): Promise<DesktopResult>; about?(): { exe?: string; title?: string } | undefined }
+/** Multi-surface runtime handed to mixed browser+desktop procedures. */
+export interface MixedRuntime { page?: Driver; desktop?: Hands; session?: Hands; screen?: Hands }
+export type RunDriver = Driver | Hands | MixedRuntime;
 export type Args = Record<string, string | number | boolean>;
 export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string };
 export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure;
@@ -72,15 +75,18 @@ export function checkArgs(procedure: Procedure, input: Record<string, unknown>):
   return out;
 }
 
-const fill = (anchor: Anchor, args: Args): Anchor => Object.fromEntries(Object.entries(anchor).map(([key, value]) => [key, typeof value === 'string' ? substitute(value, args) : value])) as Anchor;
-const fillExtract = (spec: ExtractSpec, args: Args): ExtractSpec => ({
-  ...spec, list: fill(spec.list, args),
-  fields: Object.fromEntries(Object.entries(spec.fields).map(([name, field]) => [name, fill(field, args) as ExtractSpec['fields'][string]])),
+type TemplateCtx = Record<string, unknown>;
+const makeCtx = (args: Args, vars: Record<string, unknown>): TemplateCtx =>
+  Object.keys(vars).length ? { ...args, vars } : { ...args };
+const fill = (anchor: Anchor, ctx: TemplateCtx): Anchor => Object.fromEntries(Object.entries(anchor).map(([key, value]) => [key, typeof value === 'string' ? substitute(value, ctx) : value])) as Anchor;
+const fillExtract = (spec: ExtractSpec, ctx: TemplateCtx): ExtractSpec => ({
+  ...spec, list: fill(spec.list, ctx),
+  fields: Object.fromEntries(Object.entries(spec.fields).map(([name, field]) => [name, fill(field, ctx) as ExtractSpec['fields'][string]])),
 });
-const fillCondition = (condition: Condition, args: Args): Condition => ({
-  ...(condition.text === undefined ? {} : { text: substitute(condition.text, args) }),
-  ...(condition.url === undefined ? {} : { url: substitute(condition.url, args) }),
-  ...(condition.anchor === undefined ? {} : { anchor: fill(condition.anchor, args) }),
+const fillCondition = (condition: Condition, ctx: TemplateCtx): Condition => ({
+  ...(condition.text === undefined ? {} : { text: substitute(condition.text, ctx) }),
+  ...(condition.url === undefined ? {} : { url: substitute(condition.url, ctx) }),
+  ...(condition.anchor === undefined ? {} : { anchor: fill(condition.anchor, ctx) }),
 });
 const describeCondition = (condition: Condition) => [condition.text && `文字「${condition.text}」`, condition.url && `地址含 ${condition.url}`, condition.anchor && describeAnchor(condition.anchor)].filter(Boolean).join('、');
 const isEmpty = (value: unknown): boolean => value === null || value === undefined || value === ''
@@ -104,6 +110,7 @@ export function describeStep(step: Step | DesktopStep): string {
   if ('wait' in step) return 'seconds' in step.wait && !('text' in step.wait || 'url' in step.wait || 'anchor' in step.wait) ? `等 ${step.wait.seconds} 秒` : `等 ${describeCondition(step.wait as Condition)}`;
   if ('check' in step) return `确认 ${describeCondition(step.check)}`;
   if ('extract' in step) return `提取 ${describeAnchor(step.extract.list)}`;
+  if ('uia' in step) return `uia ${step.uia.op}${step.uia.ref ? ` ${step.uia.ref}` : ''}`;
   return '页面脚本';
 }
 
@@ -118,11 +125,58 @@ export function stepWanted(step: Step | DesktopStep): string | undefined {
   return anchor?.name?.trim() || undefined;
 }
 
+const isMixedRuntime = (driver: RunDriver): driver is MixedRuntime =>
+  !('open' in driver) && !('act' in driver) && ('page' in driver || 'desktop' in driver || 'session' in driver || 'screen' in driver);
+
+async function executePageStep(
+  step: Step,
+  ctx: TemplateCtx,
+  driver: Driver,
+  vars: Record<string, unknown>,
+  values: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<{ rows?: Row[] }> {
+  if ('open' in step) {
+    const url = substitute(step.open, ctx);
+    if (!isWebAddress(url)) throw new Error(WEB_ONLY);
+    await driver.open(url);
+    return {};
+  }
+  if ('click' in step) { await driver.click({ anchor: fill(step.click, ctx) }); return {}; }
+  if ('type' in step) { await driver.type({ anchor: fill(step.type.into, ctx) }, substitute(step.type.text, ctx)); return {}; }
+  if ('press' in step) { await driver.press(step.press); return {}; }
+  if ('wait' in step) { await driver.wait(fillCondition(step.wait, ctx), (step.wait.seconds ?? 10) * 1000, signal); return {}; }
+  if ('check' in step) {
+    const condition = fillCondition(step.check, ctx);
+    try { await driver.wait(condition, CHECK_MS, signal); }
+    catch (error) { if (signal?.aborted) throw error; throw new Error(`等了 ${CHECK_MS / 1000} 秒，页面上还是没有${describeCondition(condition)}`); }
+    return {};
+  }
+  if ('extract' in step) {
+    const rows = await driver.extract(fillExtract(step.extract, ctx));
+    const empty = step.allowEmpty ? undefined : emptyRows(step.extract, rows);
+    if (empty) throw new Error(empty);
+    if (step.saveAs) { vars[step.saveAs] = rows; values[step.saveAs] = rows; }
+    return { rows };
+  }
+  const value = await driver.evaluate(step.script, ctx);
+  if ((step.as || step.saveAs) && !step.allowEmpty && isEmpty(value)) {
+    throw new Error(`页面脚本的结果 ${step.as ?? step.saveAs} 是空的${EMPTY_HINT}`);
+  }
+  if (step.as) values[step.as] = value;
+  if (step.saveAs) { vars[step.saveAs] = value; values[step.saveAs] = value; }
+  return {};
+}
+
 /**
  * Replays the agent's steps without the model: the first one that fails stops the run and says where, never retried. Coming up
  * empty is failing too, unless the step allows it, so a broken tool is never read as "nothing new".
  */
-export async function runProcedure(procedure: Procedure, args: Args, driver: Driver | Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+export async function runProcedure(procedure: Procedure, args: Args, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+  if (procedure.where === 'mixed') {
+    if (!isMixedRuntime(driver)) throw new Error(`${procedurePath(procedure)} 是混合操作（浏览器+桌面），需要传入 MixedRuntime`);
+    return runMixed(procedure, args, driver, signal, isHalted);
+  }
   if (procedure.where !== undefined) {
     if (!('act' in driver)) throw new Error(`${procedurePath(procedure)} 是用户电脑上的操作，要在桌面控制里跑`);
     return runDesktop(procedure, args, driver, signal, isHalted);
@@ -130,6 +184,7 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Dri
   if (!('open' in driver)) throw new Error(`${procedurePath(procedure)} 是网页上的操作，要在专用浏览器里跑`);
   let rows: Row[] = [], outwardDone = false;
   const values: Record<string, unknown> = {};
+  const vars: Record<string, unknown> = {};
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
     if (isHalted?.()) {
@@ -138,25 +193,8 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Dri
     }
     const outward = 'outward' in step && step.outward === true;
     try {
-      if ('open' in step) { const url = substitute(step.open, args); if (!isWebAddress(url)) throw new Error(WEB_ONLY); await driver.open(url); }
-      else if ('click' in step) await driver.click({ anchor: fill(step.click, args) });
-      else if ('type' in step) await driver.type({ anchor: fill(step.type.into, args) }, substitute(step.type.text, args));
-      else if ('press' in step) await driver.press(step.press);
-      else if ('wait' in step) await driver.wait(fillCondition(step.wait, args), (step.wait.seconds ?? 10) * 1000, signal);
-      else if ('check' in step) {
-        const condition = fillCondition(step.check, args);
-        try { await driver.wait(condition, CHECK_MS, signal); }
-        catch (error) { if (signal?.aborted) throw error; throw new Error(`等了 ${CHECK_MS / 1000} 秒，页面上还是没有${describeCondition(condition)}`); }
-      }
-      else if ('extract' in step) {
-        rows = await driver.extract(fillExtract(step.extract, args));
-        const empty = step.allowEmpty ? undefined : emptyRows(step.extract, rows);
-        if (empty) throw new Error(empty);
-      }
-      else {
-        const value = await driver.evaluate(step.script, args);
-        if (step.as) { if (!step.allowEmpty && isEmpty(value)) throw new Error(`页面脚本的结果 ${step.as} 是空的${EMPTY_HINT}`); values[step.as] = value; }
-      }
+      const res = await executePageStep(step, makeCtx(args, vars), driver, vars, values, signal);
+      if (res.rows !== undefined) rows = res.rows;
       if (outward) outwardDone = true;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -168,19 +206,29 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Dri
   return { ok: true, rows, values };
 }
 
-function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, args: Args): DesktopInput {
-  // 为什么做这一步：写进审计给用户看；reason 里的 {{参数}} 同样代入。
-  const reason = step.reason === undefined ? {} : { reason: substitute(step.reason, args) };
-  if ('open' in step) return { action: 'open', app: substitute(step.open, args), ...reason };
+function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, ctx: TemplateCtx): DesktopInput {
+  // 为什么做这一步：写进审计给用户看；reason 里的 {{参数}} / {{vars.xxx}} 同样代入。
+  const reason = step.reason === undefined ? {} : { reason: substitute(step.reason, ctx) };
+  if ('open' in step) return { action: 'open', app: substitute(step.open, ctx), ...reason };
   if ('click' in step) return { action: 'click', ...step.click, ...reason };
   if ('drag' in step) return { action: 'drag', ...step.drag, ...reason };
-  if ('type' in step) return { action: 'type', ...step.type, text: substitute(step.type.text, args), ...reason };
+  if ('type' in step) return { action: 'type', ...step.type, text: substitute(step.type.text, ctx), ...reason };
   if ('press' in step) return { action: 'press', key: step.press, ...(step.hold === undefined ? {} : { hold: step.hold }), ...reason };
+  if ('uia' in step) {
+    return {
+      action: 'uia',
+      op: step.uia.op,
+      ...(step.uia.ref === undefined ? {} : { ref: substitute(step.uia.ref, ctx) }),
+      ...(step.uia.value === undefined ? {} : { value: substitute(step.uia.value, ctx) }),
+      ...(step.uia.max === undefined ? {} : { max: step.uia.max }),
+      ...reason,
+    };
+  }
   return { action: 'scroll', ...step.scroll, ...reason };
 }
 /** Before a blind replay continues, make sure we are on the program the operation was saved against. */
-function checkWindow(procedure: DesktopProcedure, hands: Hands): void {
-  const want = procedure.window;
+function checkWindow(windowSpec: { exe?: string; title?: string } | undefined, hands: Hands): void {
+  const want = windowSpec;
   if (!want) return;
   const now = hands.about?.();
   if (!now) return; // the caller does not report the bound window; do not block
@@ -223,6 +271,8 @@ const sleep = (ms: number, signal?: AbortSignal, isHalted?: () => boolean) => ne
 async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
   let outwardDone = false;
   let windowChecked = false;
+  const values: Record<string, unknown> = {};
+  const vars: Record<string, unknown> = {};
   // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
   // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
   if (procedure.where === 'screen' || procedure.where === 'session') {
@@ -244,9 +294,10 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
         }
       }
       else {
-        if (!hasOpen && !windowChecked) { checkWindow(procedure, hands); windowChecked = true; }
-        await hands.act(desktopInput(step, args));
-        if ('open' in step) { checkWindow(procedure, hands); windowChecked = true; }
+        if (!hasOpen && !windowChecked) { checkWindow(procedure.window, hands); windowChecked = true; }
+        const result = await hands.act(desktopInput(step, makeCtx(args, vars)));
+        if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
+        if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; }
       }
       if (outward) outwardDone = true;
     } catch (error) {
@@ -255,7 +306,69 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
       return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error) + early, outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };
     }
   }
-  return { ok: true, rows: [], values: {} };
+  return { ok: true, rows: [], values };
+}
+
+async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRuntime, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+  let rows: Row[] = [], outwardDone = false;
+  const values: Record<string, unknown> = {};
+  const vars: Record<string, unknown> = {};
+  const shotTaken = new Set<Computer>();
+  const windowChecked = new Set<Computer>();
+  for (const [index, step] of procedure.steps.entries()) {
+    signal?.throwIfAborted();
+    if (isHalted?.()) {
+      const page = step.surface === 'page' && runtime.page
+        ? await runtime.page.brief().catch(() => '（读不到当前页面）')
+        : '（最后一张截图附在结果里）';
+      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page };
+    }
+    const outward = 'outward' in step && step.outward === true;
+    const ctx = makeCtx(args, vars);
+    if (step.surface === 'page') {
+      const pageDriver = runtime.page;
+      if (!pageDriver) {
+        return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 page 执行器，但当前未连接专用浏览器`, outwardDone, page: '（没有可用页面）' };
+      }
+      try {
+        const res = await executePageStep(step, ctx, pageDriver, vars, values, signal);
+        if (res.rows !== undefined) rows = res.rows;
+        if (outward) outwardDone = true;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const page = await pageDriver.brief().catch(() => '（读不到当前页面）');
+        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}) };
+      }
+    } else {
+      const hands = runtime[step.surface];
+      if (!hands) {
+        return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 ${step.surface} 执行器，但当前未打开/未就绪`, outwardDone, page: '（没有可用画面）' };
+      }
+      try {
+        if ((step.surface === 'screen' || step.surface === 'session') && !shotTaken.has(step.surface)) {
+          await hands.act({ action: 'shot' });
+          shotTaken.add(step.surface);
+        }
+        if ('wait' in step) {
+          const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
+          if (waited === 'halted') {
+            return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
+          }
+        } else {
+          const hasOpenOnSurface = procedure.steps.some(s => s.surface === step.surface && 'open' in s);
+          if (!hasOpenOnSurface && !windowChecked.has(step.surface)) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); }
+          const result = await hands.act(desktopInput(step, ctx));
+          if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
+          if ('open' in step) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); }
+        }
+        if (outward) outwardDone = true;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };
+      }
+    }
+  }
+  return { ok: true, rows, values };
 }
 
 /**
@@ -263,7 +376,7 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
  * serve its old and new page side by side and a repair for one must not lose the other. The newest's failure is the
  * one reported when none works. A kept version whose parameters no longer fit the call is skipped.
  */
-export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: Driver | Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<VersionedRun> {
+export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean): Promise<VersionedRun> {
   const result = await runProcedure(newest, checkArgs(newest, input), driver, signal, isHalted);
   if (result.ok || result.outwardDone || isHalted?.()) return { result, ran: newest };
   for (const { procedure, version } of kept.slice(0, MAX_FALLBACK)) {
@@ -339,7 +452,7 @@ export function resultText(result: Extract<RunResult, { ok: true }>): string {
 /** One line of the routine: the procedure's own summary, or its result; a failure is said as a failure, never as nothing. */
 export function summaryLine(procedure: Procedure, result: RunResult): string {
   if (!result.ok) return `${procedurePath(procedure)} 没跑通（第 ${result.step} 步：${cut(result.error, 60)}）`;
-  const values = { ...Object.fromEntries(Object.entries(result.values).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)])), count: String(result.rows.length) };
+  const values = { ...Object.fromEntries(Object.entries(result.values).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)])), vars: result.values, count: String(result.rows.length) };
   const body = procedure.summary ? substitute(procedure.summary, values) : resultText(result);
   return `${procedurePath(procedure)}：${cut(body, 200)}`;
 }
