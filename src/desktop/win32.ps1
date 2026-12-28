@@ -67,6 +67,66 @@ public static class Desk {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll", EntryPoint = "SendMessageW")] static extern IntPtr SendClickToControl(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr SendTextMessageTimeout(IntPtr h, uint msg, IntPtr w, string l, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr SendBufferMessageTimeout(IntPtr h, uint msg, IntPtr w, System.Text.StringBuilder l, uint flags, uint timeout, out IntPtr result);
+  static bool TrySetTextBackground(IntPtr hwnd, string text) {
+    var cls = new System.Text.StringBuilder(256);
+    GetClassNameW(hwnd, cls, cls.Capacity);
+    if (cls.ToString().IndexOf("edit", StringComparison.OrdinalIgnoreCase) < 0) return false;
+    IntPtr result;
+    // WM_SETTEXT (0x000C) with SMTO_ABORTIFHUNG (0x0002): updates Edit/WinForms TextBox text without SetFocus or raising the window.
+    IntPtr ok = SendTextMessageTimeout(hwnd, 0x000C, IntPtr.Zero, text, 0x0002, 3000, out result);
+    return ok != IntPtr.Zero && result != IntPtr.Zero;
+  }
+  static bool TrySelectItemBackground(AutomationElement item, string itemName) {
+    if (string.IsNullOrEmpty(itemName)) return false;
+    AutomationElement cur = item;
+    for (int depth = 0; depth < 3 && cur != null; depth++) {
+      try { cur = TreeWalker.RawViewWalker.GetParent(cur); } catch (Exception) { break; }
+      if (cur == null) break;
+      int h = 0;
+      try { h = cur.Current.NativeWindowHandle; } catch (Exception) { continue; }
+      if (h == 0) continue;
+      IntPtr ch = new IntPtr(h);
+      var clsBuf = new System.Text.StringBuilder(256);
+      GetClassNameW(ch, clsBuf, clsBuf.Capacity);
+      string cls = clsBuf.ToString();
+      bool isCombo = cls.IndexOf("combobox", StringComparison.OrdinalIgnoreCase) >= 0;
+      bool isList = cls.IndexOf("listbox", StringComparison.OrdinalIgnoreCase) >= 0 && cls.IndexOf("combolbox", StringComparison.OrdinalIgnoreCase) < 0;
+      if (!isCombo && !isList) continue;
+      uint msgCount = isCombo ? 0x0146u : 0x018Bu;
+      uint msgLen = isCombo ? 0x0149u : 0x018Au;
+      uint msgText = isCombo ? 0x0148u : 0x0189u;
+      uint msgSetSel = isCombo ? 0x014Eu : 0x0186u;
+      int count = SendClickToControl(ch, msgCount, IntPtr.Zero, IntPtr.Zero).ToInt32();
+      if (count <= 0 || count > 2000) return false;
+      int matchIdx = -1;
+      for (int i = 0; i < count; i++) {
+        int len = SendClickToControl(ch, msgLen, new IntPtr(i), IntPtr.Zero).ToInt32();
+        if (len < 0 || len > 4096) continue;
+        var sb = new System.Text.StringBuilder(len + 2);
+        IntPtr ignored;
+        if (SendBufferMessageTimeout(ch, msgText, new IntPtr(i), sb, 0x0002, 2000, out ignored) != IntPtr.Zero && sb.ToString() == itemName) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx < 0) return false;
+      // CB_SETCURSEL / LB_SETCURSEL updates selection silently without opening dropdowns or calling SetFocus.
+      int setRes = SendClickToControl(ch, msgSetSel, new IntPtr(matchIdx), IntPtr.Zero).ToInt32();
+      if (setRes < 0) return false;
+      IntPtr parent = GetParent(ch);
+      if (parent != IntPtr.Zero) {
+        int ctrlId = GetDlgCtrlID(ch);
+        IntPtr wParam = new IntPtr(((1 & 0xFFFF) << 16) | (ctrlId & 0xFFFF)); // CBN_SELCHANGE == LBN_SELCHANGE == 1
+        SendClickToControl(parent, 0x0111u, wParam, ch); // WM_COMMAND
+      }
+      return true;
+    }
+    return false;
+  }
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object acc);
   /** A control with its own window but no classic press: MSAA's default action usually does not raise the window. */
   static bool TryAccessibleInvoke(IntPtr hwnd) {
@@ -926,8 +986,25 @@ public static class Desk {
         else if (native != 0 && TryAccessibleInvoke(new IntPtr(native))) { /* MSAA default action: no window raised */ }
         else ((InvokePattern)pattern).Invoke();
       }
-      else if (op == "setValue") ((ValuePattern)pattern).SetValue((string)value);
-      else if (op == "select") ((SelectionItemPattern)pattern).Select();
+      else if (op == "setValue") {
+        var vp = (ValuePattern)pattern;
+        int editNative = 0; bool isEdit = false; bool isReadOnly = false;
+        try {
+          editNative = now.NativeWindowHandle;
+          var editType = now.ControlType;
+          isEdit = editType == ControlType.Edit || editType == ControlType.Document;
+          isReadOnly = vp.Current.IsReadOnly;
+        } catch (Exception) { }
+        // WinForms TextBox ValuePattern.SetValue calls SetFocus internally and steals foreground focus.
+        // Use WM_SETTEXT on windowed Edit/WinForms TextBox controls so background mode never raises the window.
+        if (editNative != 0 && isEdit && !isReadOnly && TrySetTextBackground(new IntPtr(editNative), (string)value)) { /* background-safe WM_SETTEXT */ }
+        else vp.SetValue((string)value);
+      }
+      else if (op == "select") {
+        // WinForms ComboBox/ListBox SelectionItemPattern.Select opens/focuses the control and steals foreground focus.
+        if (TrySelectItemBackground(element, name)) { /* background-safe CB_SETCURSEL / LB_SETCURSEL */ }
+        else ((SelectionItemPattern)pattern).Select();
+      }
       else if (op == "toggle") {
         int toggleNative = 0; bool toggleNativeControl = false;
         try {
@@ -954,7 +1031,7 @@ public static class Desk {
     bool focusStolen = foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd;
     // Invoke and toggle have a background-safe path for windowed controls (BM_CLICK / MSAA above); guard only their
     // pattern fallbacks. Other patterns (select/expand...) have no safe substitute -- they still run, but report.
-    if ((op == "invoke" || op == "toggle") && focusStolen) {
+    if ((op == "invoke" || op == "toggle" || op == "setValue" || op == "select") && focusStolen) {
       throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
     }
     bool gone = false;

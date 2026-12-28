@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>EvoCU-Bench T4 - 无控件树卡牌残局靶场</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; overflow: hidden; }
+    .wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; }
+    canvas { border: 2px solid #334155; border-radius: 10px; background: #1e293b; cursor: pointer; display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="960" height="540" aria-hidden="true"></canvas>
+  </div>
+  <script>
+    (() => {
+      // Copyright-free minimalist Canvas turn-based card game for EvoCU-Bench T4.
+      // Intentionally exposes NO DOM/UIA buttons or text nodes: all UI lives inside <canvas>.
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+      const params = new URLSearchParams(location.search);
+      const seed = Number(params.get('seed') || 42);
+
+      // Fixed solvable 3-turn puzzle:
+      // Enemy HP = 36, deals 6 damage/turn. Player HP = 30, 3 Energy/turn.
+      // Hand each turn: Strike (1E, 6 dmg), Heavy Blow (2E, 14 dmg), Shield (1E, +6 block).
+      // Optimal 3-turn kill: Heavy Blow (14) + Strike (6) = 20 dmg/turn => kill in Turn 2!
+      const state = {
+        seed,
+        turn: 1,
+        maxTurns: 3,
+        playerHp: 30,
+        playerBlock: 0,
+        energy: 3,
+        maxEnergy: 3,
+        enemyHp: 36,
+        enemyMaxHp: 36,
+        enemyIntent: 6,
+        status: 'playing', // playing | won | lost
+        lastAction: '开局：点击卡牌出牌，点右侧「结束回合」进入下一回合',
+        hand: [
+          { id: 'heavy', label: '重击', cost: 2, dmg: 14, block: 0, color: '#dc2626', x: 140, y: 360, w: 150, h: 140, used: false },
+          { id: 'strike', label: '打击', cost: 1, dmg: 6, block: 0, color: '#ea580c', x: 320, y: 360, w: 150, h: 140, used: false },
+          { id: 'shield', label: '格挡', cost: 1, dmg: 0, block: 6, color: '#2563eb', x: 500, y: 360, w: 150, h: 140, used: false },
+        ],
+        endBtn: { x: 740, y: 390, w: 170, h: 66, label: '结束回合' },
+        clickRipple: null,
+        clicks: 0,
+      };
+
+      function drawRounded(x, y, w, h, r, fill, stroke) {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        if (stroke) {
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = stroke;
+          ctx.stroke();
+        }
+      }
+
+      function render() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // Background
+        const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+        grad.addColorStop(0, '#0f172a');
+        grad.addColorStop(1, '#1e293b');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Top HUD
+        drawRounded(24, 18, 912, 52, 8, '#0b1220', '#334155');
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.fillText(`EvoCU 卡牌残局 (Seed #${state.seed})`, 42, 51);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText(`回合 ${state.turn}/${state.maxTurns}`, 420, 51);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText(`能量 ${state.energy}/${state.maxEnergy}`, 590, 51);
+        ctx.fillStyle = '#4ade80';
+        ctx.fillText(`我方 HP ${state.playerHp}  护甲 ${state.playerBlock}`, 740, 51);
+
+        // Arena - Enemy
+        drawRounded(350, 100, 260, 180, 14, '#3b0764', '#a855f7');
+        ctx.fillStyle = '#f3e8ff';
+        ctx.font = 'bold 24px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('虚空守卫', 480, 140);
+        ctx.fillStyle = '#fca5a5';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.fillText(`意图：攻击 ${state.enemyIntent}`, 480, 175);
+
+        // Enemy HP bar
+        const hpRatio = Math.max(0, state.enemyHp / state.enemyMaxHp);
+        drawRounded(380, 200, 200, 24, 6, '#1f2937', '#6b7280');
+        if (hpRatio > 0) drawRounded(380, 200, Math.round(200 * hpRatio), 24, 6, '#ef4444', null);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 15px system-ui, sans-serif';
+        ctx.fillText(`${state.enemyHp} / ${state.enemyMaxHp}`, 480, 217);
+
+        // Last action status bar
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '16px system-ui, sans-serif';
+        ctx.fillText(state.lastAction, 480, 322);
+
+        // Hand cards
+        for (const card of state.hand) {
+          const playable = state.status === 'playing' && !card.used && state.energy >= card.cost;
+          drawRounded(card.x, card.y, card.w, card.h, 12, playable ? card.color : '#334155', playable ? '#fde047' : '#475569');
+          ctx.fillStyle = playable ? '#fef08a' : '#94a3b8';
+          ctx.font = 'bold 18px system-ui, sans-serif';
+          ctx.fillText(`${card.cost} 费`, card.x + card.w / 2, card.y + 32);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 24px system-ui, sans-serif';
+          ctx.fillText(card.label, card.x + card.w / 2, card.y + 74);
+          ctx.font = '15px system-ui, sans-serif';
+          ctx.fillStyle = '#f1f5f9';
+          const effect = card.dmg > 0 ? `造成 ${card.dmg} 伤害` : `获得 ${card.block} 护甲`;
+          ctx.fillText(card.used ? '已打出' : effect, card.x + card.w / 2, card.y + 112);
+        }
+
+        // End Turn button
+        const btn = state.endBtn;
+        drawRounded(btn.x, btn.y, btn.w, btn.h, 10, state.status === 'playing' ? '#059669' : '#475569', '#a7f3d0');
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 22px system-ui, sans-serif';
+        ctx.fillText(btn.label, btn.x + btn.w / 2, btn.y + 41);
+
+        // Victory / Defeat overlay
+        if (state.status !== 'playing') {
+          drawRounded(220, 125, 520, 160, 16, 'rgba(15, 23, 42, 0.92)', state.status === 'won' ? '#22c55e' : '#ef4444');
+          ctx.fillStyle = state.status === 'won' ? '#4ade80' : '#f87171';
+          ctx.font = 'bold 42px system-ui, sans-serif';
+          ctx.fillText(state.status === 'won' ? 'VICTORY 通关!' : 'DEFEAT 失败', 480, 195);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '20px system-ui, sans-serif';
+          ctx.fillText(`第 ${state.turn} 回合结束 · 剩余 HP ${state.playerHp} · 点击数 ${state.clicks}`, 480, 245);
+        }
+
+        // Click ripple
+        if (state.clickRipple) {
+          ctx.beginPath();
+          ctx.arc(state.clickRipple.x, state.clickRipple.y, 18, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+        ctx.textAlign = 'left';
+      }
+
+      function playCard(card) {
+        if (state.status !== 'playing' || card.used || state.energy < card.cost) return;
+        state.energy -= card.cost;
+        card.used = true;
+        if (card.dmg > 0) state.enemyHp = Math.max(0, state.enemyHp - card.dmg);
+        if (card.block > 0) state.playerBlock += card.block;
+        state.lastAction = `打出「${card.label}」(${card.cost}费) → 敌方 HP=${state.enemyHp}`;
+        if (state.enemyHp <= 0) {
+          state.status = 'won';
+          state.lastAction = `第 ${state.turn} 回合击杀虚空守卫！`;
+        }
+      }
+
+      function endTurn() {
+        if (state.status !== 'playing') return;
+        const dmg = Math.max(0, state.enemyIntent - state.playerBlock);
+        state.playerHp = Math.max(0, state.playerHp - dmg);
+        state.playerBlock = 0;
+        if (state.playerHp <= 0 || state.turn >= state.maxTurns) {
+          state.status = 'lost';
+          state.lastAction = '超过回合上限或生命归零';
+          return;
+        }
+        state.turn += 1;
+        state.energy = state.maxEnergy;
+        for (const c of state.hand) c.used = false;
+        state.lastAction = `第 ${state.turn} 回合开始（受到 ${dmg} 伤害）`;
+      }
+
+      canvas.addEventListener('click', (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+        const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+        state.clicks += 1;
+        state.clickRipple = { x, y };
+
+        for (const card of state.hand) {
+          if (x >= card.x && x <= card.x + card.w && y >= card.y && y <= card.y + card.h) {
+            playCard(card);
+            render();
+            return;
+          }
+        }
+        const b = state.endBtn;
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          endTurn();
+          render();
+          return;
+        }
+        render();
+      });
+
+      // Grader-only readout (never shown as DOM text/UIA controls).
+      window.__EVOCU_GRADER_STATE__ = () => ({
+        status: state.status,
+        turn: state.turn,
+        maxTurns: state.maxTurns,
+        playerHp: state.playerHp,
+        enemyHp: state.enemyHp,
+        energy: state.energy,
+        clicks: state.clicks,
+        regions: {
+          heavy: { x: 215, y: 430 },
+          strike: { x: 395, y: 430 },
+          shield: { x: 575, y: 430 },
+          endTurn: { x: 825, y: 423 },
+        },
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>
