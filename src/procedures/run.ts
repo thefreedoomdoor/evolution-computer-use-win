@@ -122,16 +122,20 @@ export function stepWanted(step: Step | DesktopStep): string | undefined {
  * Replays the agent's steps without the model: the first one that fails stops the run and says where, never retried. Coming up
  * empty is failing too, unless the step allows it, so a broken tool is never read as "nothing new".
  */
-export async function runProcedure(procedure: Procedure, args: Args, driver: Driver | Hands, signal?: AbortSignal): Promise<RunResult> {
+export async function runProcedure(procedure: Procedure, args: Args, driver: Driver | Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
   if (procedure.where !== undefined) {
     if (!('act' in driver)) throw new Error(`${procedurePath(procedure)} 是用户电脑上的操作，要在桌面控制里跑`);
-    return runDesktop(procedure, args, driver, signal);
+    return runDesktop(procedure, args, driver, signal, isHalted);
   }
   if (!('open' in driver)) throw new Error(`${procedurePath(procedure)} 是网页上的操作，要在专用浏览器里跑`);
   let rows: Row[] = [], outwardDone = false;
   const values: Record<string, unknown> = {};
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
+    if (isHalted?.()) {
+      const page = await driver.brief().catch(() => '（读不到当前页面）');
+      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page };
+    }
     const outward = 'outward' in step && step.outward === true;
     try {
       if ('open' in step) { const url = substitute(step.open, args); if (!isWebAddress(url)) throw new Error(WEB_ONLY); await driver.open(url); }
@@ -187,28 +191,58 @@ function checkWindow(procedure: DesktopProcedure, hands: Hands): void {
   }
 }
 
-const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
-  const onAbort = () => { clearTimeout(timer); reject(signal?.reason); };
-  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+const sleep = (ms: number, signal?: AbortSignal, isHalted?: () => boolean) => new Promise<'ok' | 'halted'>((resolve, reject) => {
+  if (ms <= 0) { resolve(isHalted?.() ? 'halted' : 'ok'); return; }
+  const end = Date.now() + ms;
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (fn: () => void) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    fn();
+  };
+  const onAbort = () => finish(() => reject(signal?.reason ?? new Error('aborted')));
+  if (signal?.aborted) { onAbort(); return; }
   signal?.addEventListener('abort', onAbort, { once: true });
+  const tick = () => {
+    if (isHalted?.()) { finish(() => resolve('halted')); return; }
+    const left = end - Date.now();
+    if (left <= 0) { finish(() => resolve('ok')); return; }
+    timer = setTimeout(tick, Math.min(100, left));
+    timer.unref?.();
+  };
+  tick();
 });
 
 /**
  * The agent's desktop steps through the agent's own hands. Each step answers with a picture, which the caller keeps through `driver`,
  * so the agent sees where it ended; positions are pixels of the picture, so they follow the window's size, not its place.
  */
-async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal): Promise<RunResult> {
+async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
   let outwardDone = false;
   let windowChecked = false;
   // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
   // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
-  if (procedure.where === 'screen' || procedure.where === 'session') await hands.act({ action: 'shot' });
+  if (procedure.where === 'screen' || procedure.where === 'session') {
+    if (isHalted?.()) return { ok: false, step: 1, action: describeStep(procedure.steps[0] ?? { wait: { seconds: 0 } }), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
+    await hands.act({ action: 'shot' });
+  }
   const hasOpen = procedure.steps.some(step => 'open' in step);
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
+    if (isHalted?.()) {
+      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
+    }
     const outward = 'outward' in step && step.outward === true;
     try {
-      if ('wait' in step) await sleep(step.wait.seconds * 1000, signal);
+      if ('wait' in step) {
+        const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
+        if (waited === 'halted') {
+          return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
+        }
+      }
       else {
         if (!hasOpen && !windowChecked) { checkWindow(procedure, hands); windowChecked = true; }
         await hands.act(desktopInput(step, args));
@@ -229,15 +263,16 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
  * serve its old and new page side by side and a repair for one must not lose the other. The newest's failure is the
  * one reported when none works. A kept version whose parameters no longer fit the call is skipped.
  */
-export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: Driver | Hands, signal?: AbortSignal): Promise<VersionedRun> {
-  const result = await runProcedure(newest, checkArgs(newest, input), driver, signal);
-  if (result.ok || result.outwardDone) return { result, ran: newest };
+export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: Driver | Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<VersionedRun> {
+  const result = await runProcedure(newest, checkArgs(newest, input), driver, signal, isHalted);
+  if (result.ok || result.outwardDone || isHalted?.()) return { result, ran: newest };
   for (const { procedure, version } of kept.slice(0, MAX_FALLBACK)) {
+    if (isHalted?.()) return { result, ran: newest };
     let args: Args;
     try { args = checkArgs(procedure, input); } catch { continue; }
-    const older = await runProcedure(procedure, args, driver, signal);
+    const older = await runProcedure(procedure, args, driver, signal, isHalted);
     if (older.ok) return { result: older, ran: procedure, fallback: { version, newest: result } };
-    if (older.outwardDone) return { result: older, ran: procedure }; // something may have gone out: report outwardDone accurately
+    if (older.outwardDone || isHalted?.()) return { result: older, ran: procedure }; // something may have gone out: report outwardDone accurately
   }
   return { result, ran: newest };
 }

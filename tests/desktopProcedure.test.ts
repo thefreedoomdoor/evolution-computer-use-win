@@ -207,3 +207,30 @@ test('saving a desktop operation records the window it was made on, when the fir
   const saved = library.get('wechat/发朋友圈')!;
   assert.deepEqual(saved.where === 'desktop' ? saved.window : null, { exe: 'Weixin.exe', title: '微信' });
 });
+
+test('runProcedure stops immediately between steps and during wait when isHalted flips true', async () => {
+  const proc = parseProcedure({
+    name: '急停测试',
+    category: 'wechat',
+    description: '等待中被急停',
+    params: {},
+    where: 'desktop',
+    steps: [
+      { wait: { seconds: 5 } },
+      { click: { x: 10, y: 20 } },
+    ],
+  });
+  let halted = false;
+  const h = hands();
+  const start = Date.now();
+  const timer = setTimeout(() => { halted = true; }, 80);
+  const res = await runProcedure(proc, {}, h, undefined, () => halted);
+  clearTimeout(timer);
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.step, 1);
+    assert.equal(res.error, '检测到急停（desktop-stopped），已立即中止剩余步骤');
+  }
+  assert.equal(h.done.length, 0);
+  assert.ok(Date.now() - start < 1500);
+});

@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export type PolicyMode = 'background' | 'session' | 'foreground';
+const POLICY_RANK: Record<PolicyMode, number> = { background: 1, session: 2, foreground: 3 };
 /** How to read and act a program: accessibility text (uia), pixels (screen), or the agent's own browser (CDP). */
 export type Perception = 'uia' | 'screen' | 'browser';
 export const PERCEPTIONS: readonly Perception[] = ['uia', 'screen', 'browser'];
@@ -18,8 +19,36 @@ export interface AppPolicy {
   match: string;
   label: string;
   mode: PolicyMode;
+  /** Optional hard permission ceiling: never escalate above this mode even if global mode or request asks higher. */
+  maxMode?: PolicyMode;
   /** Optional per-app perception hint the agent is told to prefer (M4). Absent means "let the agent decide". */
   perception?: Perception;
+}
+
+export class PolicyCeilingError extends Error {
+  readonly code = 'POLICY_CEILING_EXCEEDED';
+  readonly policyMatch: string;
+  readonly maxMode: PolicyMode;
+  readonly requestedMode: PolicyMode;
+  constructor(policy: AppPolicy, requestedMode: PolicyMode) {
+    const maxMode = policy.maxMode!;
+    super(`POLICY_CEILING_EXCEEDED: 应用策略「${policy.match}」允许的最高权限模式是 ${maxMode}，拒绝升档到 ${requestedMode}；如需放行，请由用户在设置页调整 app-policies.json 的 maxMode。`);
+    this.name = 'PolicyCeilingError';
+    this.policyMatch = policy.match;
+    this.maxMode = maxMode;
+    this.requestedMode = requestedMode;
+  }
+}
+
+export function policyRank(mode: PolicyMode): number {
+  return POLICY_RANK[mode];
+}
+
+export function checkPolicyCeiling(policy: AppPolicy | undefined, requestedMode: PolicyMode): void {
+  if (!policy?.maxMode) return;
+  if (POLICY_RANK[requestedMode] > POLICY_RANK[policy.maxMode]) {
+    throw new PolicyCeilingError(policy, requestedMode);
+  }
 }
 
 export interface PolicyTarget { exe?: string; app?: string; title?: string }
@@ -39,7 +68,7 @@ export function parsePolicies(value: unknown): AppPolicy[] {
   const result: AppPolicy[] = [];
   for (const item of raw.apps) {
     if (typeof item !== 'object' || item === null) continue;
-  const entry = item as { match?: unknown; label?: unknown; mode?: unknown; perception?: unknown };
+  const entry = item as { match?: unknown; label?: unknown; mode?: unknown; maxMode?: unknown; perception?: unknown };
     if (typeof entry.match !== 'string') continue;
     const match = entry.match.trim();
     const slash = match.indexOf(':');
@@ -50,11 +79,13 @@ export function parsePolicies(value: unknown): AppPolicy[] {
     const key = kind + ':' + value.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    const maxMode = entry.maxMode === 'foreground' || entry.maxMode === 'session' || entry.maxMode === 'background' ? entry.maxMode : undefined;
     const perception = entry.perception === 'uia' || entry.perception === 'screen' || entry.perception === 'browser' ? entry.perception : undefined;
     result.push({
       match: kind + ':' + value,
       label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim().slice(0, 120) : value,
       mode: entry.mode,
+      ...(maxMode ? { maxMode } : {}),
       ...(perception ? { perception } : {}),
     });
   }

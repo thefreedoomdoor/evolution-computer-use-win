@@ -11,6 +11,7 @@ import { createRoutines } from './procedures/routines.ts';
 import { computerTools } from './tools.ts';
 import type { ToolResult, ToolSpec } from './tool.ts';
 import { createDesktop, windowsNamed, type Desktop } from './desktop/desktop.ts';
+import { withDesktopLock } from './desktop/desktopLock.ts';
 import { createDesktopDriver, HELPER_SCRIPT, type DesktopDriver } from './desktop/driver.ts';
 import { createScreen, type Screen } from './desktop/screen.ts';
 import { createExplicitConfirmAuthorizer, createL3Authorizer, type L3Authorizer, type L3Environment, type L3Target } from './desktop/l3.ts';
@@ -18,7 +19,7 @@ import type { DesktopMode } from './desktop/mode.ts';
 import { createInbox } from './inbox/inbox.ts';
 import { createAudit, type AuditSink } from './audit.ts';
 import { readAppearance } from './appearance.ts';
-import { matchAppPolicy, readAppPolicies, type PolicyTarget } from './policies.ts';
+import { matchAppPolicy, readAppPolicies, checkPolicyCeiling, type PolicyTarget } from './policies.ts';
 import { loadIndex, resolveApp } from './apps/index.ts';
 import { runInit, hasInitReport, indexMissing, type InitOptions, type InitReport, type InitSessionEnvCheck } from './init.ts';
 import { probeSessionEnv, type SessionEnvReport } from './desktop/sessionEnv.ts';
@@ -177,6 +178,8 @@ export interface ComputerUseOptions {
   onToolsChanged?(): void;
   /** The user pressed stop on the banner; hosts that keep the stop across restarts persist it here. */
   onHalt?(): void;
+  /** External stop-file check (e.g. cross-process desktop-stopped) used inside batch/procedure loops. */
+  isStopped?(): boolean;
   /** 审计写不进去时说的话：审计绝不弄坏一次操作，所以它只能记日志（默认不打扰任何人）。 */
   log?(text: string): void;
   // For tests and hosts that bring their own.
@@ -799,11 +802,40 @@ export function createComputerUse(options: ComputerUseOptions) {
     mailbox.length = 0; mailHinted = false;
     return text;
   }
+  const isHaltedNow = () =>
+    desktopUse?.desktop.halted() === true ||
+    desktopUse?.foreground?.screen.halted() === true ||
+    sessionUse?.desktop.halted() === true ||
+    options.isStopped?.() === true;
+
+  /** In-process re-entrant depth counter for the cross-process desktop lock. */
+  let desktopLockDepth = 0;
+  let pageQueue: Promise<unknown> = Promise.resolve();
+  function runPageSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = pageQueue.then(fn, fn);
+    pageQueue = next.catch(() => {});
+    return next;
+  }
+  async function withActionLock<T>(owner: string, mode: string | undefined, fn: () => Promise<T>): Promise<T> {
+    if (desktopLockDepth > 0) {
+      desktopLockDepth += 1;
+      try { return await fn(); }
+      finally { desktopLockDepth -= 1; }
+    }
+    return withDesktopLock({ dataDir: options.dataDir, owner, ...(mode ? { mode } : {}) }, async () => {
+      desktopLockDepth += 1;
+      try { return await fn(); }
+      finally { desktopLockDepth -= 1; }
+    });
+  }
+
   function tools(): ToolSpec[] {
     const current = revision();
     if (cached?.revision === current) return cached.tools;
     const list = computerTools({
       browser, library, ...(messages ? { messages } : {}), routines: () => routines(), health: () => faults.list(),
+      isHalted: isHaltedNow,
+      withDesktopLock: fn => withActionLock('interactive', desktopMode(), fn),
       init: async input => {
         const report = await init(input);
         return `${report.ok ? '初始化完成，全部通过。' : '初始化完成，有失败项。'}\n报告：${report.reportMarkdown ?? report.reportJson ?? '（没有写报告）'}`;
@@ -937,6 +969,17 @@ export function createComputerUse(options: ComputerUseOptions) {
     const who = named || about?.app;
     const same = activeMode !== undefined && who !== undefined && who === activeFor;
     const mode = await decideMode(input);
+    const policies = readAppPolicies();
+    if (policies.length > 0) {
+      let ceilingTarget: PolicyTarget | undefined = named ? { app: named } : about ? { app: about.app, exe: about.exe, title: about.title } : undefined;
+      if (named && desktopUse && (!ceilingTarget || !ceilingTarget.exe)) {
+        try {
+          const found = windowsNamed(await desktopUse.desktop.windows(), named)[0];
+          if (found) ceilingTarget = { app: named, exe: found.exe, title: found.title };
+        } catch { /* match by app name alone */ }
+      }
+      if (ceilingTarget) checkPolicyCeiling(matchAppPolicy(policies, ceilingTarget), mode);
+    }
     if (mode === 'session') {
       if (!sessionUse || sessionUse.previewOnly) { const why = await startSession(false); if (why) throw new Error(`这个程序按你的设置要用 session 模式，但没能打开子会话：${why}`); }
       if (action === 'open' || !same) {
@@ -1087,15 +1130,20 @@ export function createComputerUse(options: ComputerUseOptions) {
       if (!tool) throw new Error(`没有 ${name} 这个工具${name === 'desktop' ? '：桌面控制没有打开，要请用户打开' : ''}`);
       const asked = (args ?? {}) as Record<string, unknown>;
       const isPageTool = name.startsWith('page_');
-      if (isPageTool) await beginBrowserBanner();
+      const runTool = async (): Promise<ToolResult> => {
+        if (isPageTool) await beginBrowserBanner();
+        try {
+          return await tool.execute(args as Record<string, unknown>, { signal });
+        } finally {
+          if (isPageTool) finishBrowserBanner();
+        }
+      };
       let result: ToolResult;
-      try { result = await tool.execute(args as Record<string, unknown>, { signal }); }
+      try { result = isPageTool ? await runPageSerialized(runTool) : await runTool(); }
       catch (error) {
-        if (isPageTool) finishBrowserBanner();
         auditedTool(name, asked, false, errorText(error));
         throw new Error(errorText(error) + asides(), { cause: error });
       }
-      if (isPageTool) finishBrowserBanner();
       auditedTool(name, asked, true, result.text);
       return { ...result, text: result.text + asides() };
     },

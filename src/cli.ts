@@ -345,7 +345,7 @@ async function traceVisual(options: Options): Promise<void> {
 const log = (text: string) => { process.stderr.write(`[evolution-computer-use-win] ${text}\n`); };
 const version = () => (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
-function open(options: Options, hooks: { onToolsChanged?(): void; onHalt?(): void } = {}) {
+function open(options: Options, hooks: { onToolsChanged?(): void; onHalt?(): void; isStopped?(): boolean } = {}) {
   mkdirSync(options.data, { recursive: true });
   return createComputerUse({
     dataDir: options.data, auditDir: traceDir(options), ...(options.procedures ? { proceduresDir: options.procedures } : {}), ...(options.profile ? { profileDir: options.profile } : {}),
@@ -367,6 +367,7 @@ async function serve(options: Options): Promise<void> {
   const computer = open(options, {
     onToolsChanged: () => server?.toolsChanged(),
     onHalt: () => { try { writeFileSync(stopFile, new Date().toISOString()); } catch (error) { log(`没能记下停下：${errorText(error)}`); } },
+    isStopped: () => existsSync(stopFile),
   });
   server = serveMcp({
     tools: computer.tools,

@@ -77,3 +77,23 @@ test('runPageBatch stops at outward:true unless confirm:true', async () => {
   assert.equal(ran.ok, true);
   assert.equal(ran.completed, 2);
 });
+
+test('runPageBatch aborts immediately between steps and during wait when isHalted flips true', async () => {
+  const log: string[] = [];
+  let halted = false;
+  const steps = parsePageBatch(JSON.stringify([
+    { action: 'click', ref: 1 },
+    { action: 'wait', seconds: 5 },
+    { action: 'click', ref: 2 },
+  ]));
+  const start = Date.now();
+  const timer = setTimeout(() => { halted = true; }, 80);
+  const outcome = await runPageBatch(fakePage(log), steps, { isHalted: () => halted, returnDelta: false });
+  clearTimeout(timer);
+  const elapsed = Date.now() - start;
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.completed, 1);
+  assert.equal(log.length, 1);
+  assert.ok(elapsed < 1500, `expected fast abort, got ${elapsed}ms`);
+  assert.match(outcome.text, /检测到急停（desktop-stopped）/);
+});

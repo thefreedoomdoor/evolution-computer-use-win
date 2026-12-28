@@ -6,7 +6,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { forgetPolicies, parsePolicies, policyMode, policyPerception } from '../src/policies.ts';
+import { checkPolicyCeiling, forgetPolicies, parsePolicies, PolicyCeilingError, policyMode, policyPerception } from '../src/policies.ts';
 import { inspectWindow } from '../src/desktop/inspect.ts';
 import type { Listed } from '../src/desktop/desktop.ts';
 
@@ -85,4 +85,27 @@ test('inspect_window surfaces the policy perception as a line of advice', async 
     perception: () => 'uia',
   });
   assert.match(text, /按你的应用策略，这个程序该用 无障碍文字（uia）。/);
+});
+
+test('parsePolicies keeps valid maxMode and checkPolicyCeiling blocks silent escalation', () => {
+  const parsed = parsePolicies({ apps: [
+    { match: 'exe:notepad.exe', label: '记事本', mode: 'background', maxMode: 'session' },
+    { match: 'exe:bad.exe', label: '坏', mode: 'background', maxMode: 'admin' },
+  ] });
+  assert.equal(parsed[0]!.maxMode, 'session');
+  assert.equal('maxMode' in parsed[1]!, false);
+
+  assert.doesNotThrow(() => checkPolicyCeiling(parsed[0], 'background'));
+  assert.doesNotThrow(() => checkPolicyCeiling(parsed[0], 'session'));
+  assert.throws(
+    () => checkPolicyCeiling(parsed[0], 'foreground'),
+    (error: unknown) => {
+      assert.equal(error instanceof PolicyCeilingError, true);
+      assert.equal((error as PolicyCeilingError).code, 'POLICY_CEILING_EXCEEDED');
+      assert.match((error as PolicyCeilingError).message, /POLICY_CEILING_EXCEEDED/);
+      assert.match((error as PolicyCeilingError).message, /session/);
+      assert.match((error as PolicyCeilingError).message, /foreground/);
+      return true;
+    },
+  );
 });

@@ -27,6 +27,8 @@ export interface PageBatchStep {
 
 export interface PageBatchOptions {
   signal?: AbortSignal;
+  /** Mid-loop emergency stop predicate (e.g. desktop-stopped / double-Esc / banner stop). */
+  isHalted?: () => boolean;
   stopOnError?: boolean;
   confirm?: boolean;
   /** Default true: append a compact semantic delta at the end instead of a full screenshot. */
@@ -78,11 +80,36 @@ export function parsePageBatch(raw: unknown): PageBatchStep[] {
   return out;
 }
 
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+function pause(ms: number, signal?: AbortSignal, isHalted?: () => boolean): Promise<'ok' | 'halted'> {
+  if (ms <= 0) return Promise.resolve(isHalted?.() ? 'halted' : 'ok');
+  return new Promise((resolve, reject) => {
+    const end = Date.now() + ms;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(signal?.reason ?? new Error('aborted')));
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const tick = () => {
+      if (isHalted?.()) { finish(() => resolve('halted')); return; }
+      const left = end - Date.now();
+      if (left <= 0) { finish(() => resolve('ok')); return; }
+      timer = setTimeout(tick, Math.min(100, left));
+      timer.unref?.();
+    };
+    tick();
   });
+}
+
+function haltOutcome(lines: string[], completed: number, total: number, atStep: number): PageBatchOutcome {
+  lines.push(`第 ${atStep} 步前检测到急停（desktop-stopped），已立即中止剩余步骤（已完成 ${completed}/${total} 步）。`);
+  return { ok: false, completed, total, text: lines.join('\n') };
 }
 
 export async function runPageBatch(
@@ -98,6 +125,7 @@ export async function runPageBatch(
 
   for (let i = 0; i < steps.length; i += 1) {
     options.signal?.throwIfAborted();
+    if (options.isHalted?.()) return haltOutcome(lines, completed, steps.length, i + 1);
     const step = steps[i]!;
     if (step.outward && !confirm) {
       lines.push(`第 ${i + 1} 步 ${step.action}：已停在不可逆边界（outward:true），请确认后带 confirm:true 继续。`);
@@ -152,7 +180,8 @@ export async function runPageBatch(
             lines.push(`第 ${i + 1} 步 wait：条件已满足`);
           } else {
             const secs = Math.max(0, Math.min(10, Number.isFinite(step.seconds) ? Number(step.seconds) : 0));
-            await pause(secs * 1000);
+            const waited = await pause(secs * 1000, options.signal, options.isHalted);
+            if (waited === 'halted') return haltOutcome(lines, completed, steps.length, i + 1);
             const tip = secs > 2 ? '（提示：建议改用 expect 或带 condition 的 wait，命中即返回）' : '';
             lines.push(`第 ${i + 1} 步 wait：${secs}s${tip}`);
           }

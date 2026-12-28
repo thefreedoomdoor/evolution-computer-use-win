@@ -104,3 +104,25 @@ test('expect validates locally, optional skips failures, outward halts without c
     /检测到非预期弹窗：更新提示/,
   );
 });
+
+test('runBatch aborts immediately during wait and before next step when isHalted flips true', async () => {
+  let halted = false;
+  let acted = 0;
+  const steps = parseBatch(JSON.stringify([
+    { action: 'click', x: 1, y: 2 },
+    { action: 'wait', seconds: 5 },
+    { action: 'type', text: 'never' },
+  ]));
+  const start = Date.now();
+  const timer = setTimeout(() => { halted = true; }, 80);
+  await assert.rejects(
+    runBatch(steps, {
+      isHalted: () => halted,
+      act: async () => { acted += 1; return { text: 'ok' }; },
+    }),
+    /检测到急停（desktop-stopped）/,
+  );
+  clearTimeout(timer);
+  assert.equal(acted, 1);
+  assert.ok(Date.now() - start < 1500);
+});

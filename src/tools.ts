@@ -49,6 +49,10 @@ export interface ToolsDeps {
   init?(input: { full?: boolean; selftest?: boolean }): Promise<string>;
   /** What is broken right now, said when the agent asks what it can use. */
   health(): string[];
+  /** Mid-loop emergency stop predicate (e.g. desktop-stopped / double-Esc / banner stop). */
+  isHalted?(): boolean;
+  /** Runs a desktop action/batch/procedure under the cross-process desktop mutex (never held during L3 prompts). */
+  withDesktopLock?<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 /**
@@ -175,6 +179,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const steps = parsePageBatch(input.steps);
       const outcome = await runPageBatch(p, steps, {
         signal: context.signal,
+        isHalted: deps.isHalted,
         stopOnError: input.stopOnError !== false,
         confirm: input.confirm === true,
         returnDelta: input.returnDelta !== false,
@@ -250,7 +255,11 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const step: DesktopInput = { ...input, ...(rawObserve !== undefined ? { observe: rawObserve } : { observe: undefined }) };
       const routed = deps.pick ? await deps.pick(step as unknown as Record<string, unknown>) : undefined;
       const wholeScreen = routed ? routed.screen : deps.screen !== undefined;
-      return pictured(await (routed?.live ?? live).act(step), wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
+      const targetLive = routed?.live ?? live;
+      const exec = () => targetLive.act(step);
+      const needsLock = step.action !== 'review' && step.action !== 'inspect';
+      const outcome = needsLock && deps.withDesktopLock ? await deps.withDesktopLock(exec) : await exec();
+      return pictured(outcome, wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
     } }),
     defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验（verify:false 可全程 0 图）。连续 UIA 填表/点击也强烈建议合并进一次 batch，避免多轮往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
       steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"uia","op":"setValue","ref":"0/1","value":"hi"},{"action":"uia","op":"invoke","ref":"0/2"},{"action":"expect","text":"saved"}]' },
@@ -281,9 +290,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           baselineHwnds = new Set((await target.windows()).map(w => w.hwnd));
         } catch { /* popup detection is best-effort if listing fails */ }
       }
-      const outcome = await runBatch(steps, {
+      const runBatchWork = () => runBatch(steps, {
         act: step => target.act(step),
         signal: context.signal,
+        isHalted: deps.isHalted,
         stopOnError: input.stopOnError !== false,
         verify: input.verify !== false,
         confirm: input.confirm === true,
@@ -314,6 +324,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         },
         reason: typeof input.reason === 'string' ? input.reason : undefined,
       });
+      const outcome = deps.withDesktopLock ? await deps.withDesktopLock(runBatchWork) : await runBatchWork();
       return outcome.image ? { text: outcome.text, images: [{ ...outcome.image, caption: '这是这一批最后一步之后用户电脑上的截图。' }] } : { text: outcome.text };
     } }),
     defineTool({ name: 'inspect_window', description: '先看一个窗口是什么程序、该怎么读它（无障碍文字 uia / 截图 / 网页 CDP），免得对没有可读控件的程序盲目截图、或对网页白列控件。只读，不点不动、不抢焦点。不传 app 就查当前绑定的窗口（后台）或最大的窗口（前台）。', parameters: { app: { type: 'string' }, reason: REASON },
@@ -409,11 +420,13 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     let outcome, last: DesktopResult['image'];
     // On the desktop (and in a session container) every step answers with a picture; the last one is what the run is checked by.
     const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; }, about: () => live.about?.() };
-    try {
-      outcome = procedure.where !== undefined
-        ? await runVersions(procedure, kept, input, hands!, signal)
-        : await run((p, queued) => runVersions(procedure, kept, input, p, AbortSignal.any([queued, signal])));
-    } catch (error) { noteRun(deps.library, path, { thrown: error }); throw error; }
+      try {
+        outcome = procedure.where !== undefined
+          ? await (deps.withDesktopLock
+            ? deps.withDesktopLock(() => runVersions(procedure, kept, input, hands!, signal, deps.isHalted))
+            : runVersions(procedure, kept, input, hands!, signal, deps.isHalted))
+          : await run((p, queued) => runVersions(procedure, kept, input, p, AbortSignal.any([queued, signal]), deps.isHalted));
+      } catch (error) { noteRun(deps.library, path, { thrown: error }); throw error; }
     noteRun(deps.library, path, outcome);
     const { result, ran, fallback } = outcome;
     const images: Image[] = last ? [{ ...last, caption: '这是操作跑完时用户电脑上的截图。' }] : [];

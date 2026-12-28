@@ -45,12 +45,39 @@ export function parseBatch(raw: unknown): DesktopInput[] {
   return out;
 }
 
-const pause = (ms: number) => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+const pause = (ms: number, signal?: AbortSignal, isHalted?: () => boolean): Promise<'ok' | 'halted'> => {
+  if (ms <= 0) return Promise.resolve(isHalted?.() ? 'halted' : 'ok');
+  return new Promise((resolve, reject) => {
+    const end = Date.now() + ms;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(signal?.reason ?? new Error('aborted')));
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const tick = () => {
+      if (isHalted?.()) { finish(() => resolve('halted')); return; }
+      const left = end - Date.now();
+      if (left <= 0) { finish(() => resolve('ok')); return; }
+      timer = setTimeout(tick, Math.min(100, left));
+      timer.unref?.();
+    };
+    tick();
+  });
+};
 
 export interface BatchOptions {
   /** One step, through the same turns/queue/halt/audit path the single-action tool uses. */
   act(step: DesktopInput): Promise<DesktopResult>;
   signal?: AbortSignal;
+  /** Mid-loop emergency stop predicate (e.g. desktop-stopped / double-Esc / banner stop). */
+  isHalted?: () => boolean;
   /** Stop at the first failing step (default true). Otherwise keep going and report each failure. */
   stopOnError?: boolean;
   /** Take one picture after the last step (default true). With false the whole batch is text-only. */
@@ -91,6 +118,9 @@ export async function runBatch(steps: DesktopInput[], options: BatchOptions): Pr
   let completed = 0;
   for (let i = 0; i < steps.length; i += 1) {
     options.signal?.throwIfAborted();
+    if (options.isHalted?.()) {
+      throw new Error([...lines, `第 ${i + 1} 步前检测到急停（desktop-stopped），已立即中止剩余步骤（已完成 ${completed}/${total} 步）。`].join('\n'));
+    }
     const step = steps[i]! as DesktopInput & { optional?: boolean; outward?: boolean };
     if (options.abortOnPopup && i > 0 && options.checkPopup) {
       const popup = await options.checkPopup();
@@ -103,7 +133,10 @@ export async function runBatch(steps: DesktopInput[], options: BatchOptions): Pr
     }
     if (step.action === 'wait') {
       const seconds = waitSeconds(step);
-      await pause(seconds * 1000);
+      const waited = await pause(seconds * 1000, options.signal, options.isHalted);
+      if (waited === 'halted') {
+        throw new Error([...lines, `第 ${i + 1} 步等待中检测到急停（desktop-stopped），已立即中止剩余步骤（已完成 ${completed}/${total} 步）。`].join('\n'));
+      }
       lines.push(`第 ${i + 1} 步：等待 ${seconds} 秒`);
       continue;
     }
