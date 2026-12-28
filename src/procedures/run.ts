@@ -2,7 +2,7 @@ import { errorText } from '../shared/faults.ts';
 import { describeAnchor, type Row } from '../browser/page.ts';
 import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
-import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopProcedure, type DesktopStep, type ExtractSpec, type MixedProcedure, type Procedure, type Step, type Target } from './format.ts';
+import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopProcedure, type DesktopStep, type ExtractSpec, type MixedProcedure, type MixedStep, type Procedure, type Step, type Target } from './format.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
 export interface Driver {
@@ -15,6 +15,8 @@ export interface Driver {
   extract(spec: ExtractSpec): Promise<Row[]>;
   evaluate(script: string, args: Record<string, unknown>): Promise<unknown>;
   brief(): Promise<string>;
+  /** Optional semantic delta string (e.g. from `src/shared/delta.ts`) included in failure repair packs. */
+  delta?(): Promise<string>;
 }
 /** One step's compatibility warning when replaying a desktop procedure in a given mode. */
 export interface PreflightWarning {
@@ -51,7 +53,19 @@ export interface Hands { act(input: DesktopInput): Promise<DesktopResult>; about
 export interface MixedRuntime { page?: Driver; desktop?: Hands; session?: Hands; screen?: Hands }
 export type RunDriver = Driver | Hands | MixedRuntime;
 export type Args = Record<string, string | number | boolean>;
-export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string };
+export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string; delta?: string };
+export interface RepairPack {
+  step: number;
+  action: string;
+  error: string;
+  expected?: string;
+  wanted?: string;
+  delta?: string;
+  snippet: {
+    startStep: number;
+    steps: Array<Step | DesktopStep | MixedStep>;
+  };
+}
 export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure;
 /** One of the versions the agent replaced, kept as `<name>.v<n>.json`. */
 export interface KeptVersion { procedure: Procedure; version: number }
@@ -199,8 +213,9 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Run
     } catch (error) {
       if (signal?.aborted) throw error;
       const page = await driver.brief().catch(() => '（读不到当前页面）');
+      const delta = await driver.delta?.().catch(() => undefined);
       // A failed outward step may still have gone out: it counts as done.
-      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}) };
+      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}), ...(delta ? { delta } : {}) };
     }
   }
   return { ok: true, rows, values };
@@ -337,7 +352,8 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
       } catch (error) {
         if (signal?.aborted) throw error;
         const page = await pageDriver.brief().catch(() => '（读不到当前页面）');
-        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}) };
+        const delta = await pageDriver.delta?.().catch(() => undefined);
+        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}), ...(delta ? { delta } : {}) };
       }
     } else {
       const hands = runtime[step.surface];
@@ -428,6 +444,45 @@ export function nearestControl(page: string, wanted: string): { ref: string; rol
     if (score > bestScore) { bestScore = score; best = row; }
   }
   return bestScore >= 0.5 ? best : undefined;
+}
+
+/** Summarizes what a failed step expected (anchor, condition, ref, URL or key) for structured repair packs. */
+export function stepExpected(step: Step | DesktopStep | MixedStep): string | undefined {
+  if ('open' in step) return step.open;
+  if ('click' in step) return JSON.stringify(step.click);
+  if ('type' in step) return JSON.stringify('into' in step.type ? step.type.into : { x: step.type.x, y: step.type.y });
+  if ('drag' in step) return JSON.stringify(step.drag);
+  if ('press' in step) return step.press;
+  if ('wait' in step) return JSON.stringify(step.wait);
+  if ('check' in step) return JSON.stringify(step.check);
+  if ('extract' in step) return JSON.stringify(step.extract.list);
+  if ('uia' in step) return JSON.stringify(step.uia);
+  return undefined;
+}
+
+/** Builds a compact failure repair pack (failed step index, expectation, semantic delta, ±1 step snippet). */
+export function buildRepairPack(procedure: Procedure, result: Failure): RepairPack {
+  const startIndex = Math.max(0, result.step - 2);
+  const endIndex = Math.min(procedure.steps.length, result.step + 1);
+  const failedStep = procedure.steps[result.step - 1];
+  const expected = failedStep ? stepExpected(failedStep) : undefined;
+  return {
+    step: result.step,
+    action: result.action,
+    error: result.error,
+    ...(expected !== undefined ? { expected } : {}),
+    ...(result.wanted ? { wanted: result.wanted } : {}),
+    ...(result.delta ? { delta: cut(result.delta, 800) } : {}),
+    snippet: {
+      startStep: startIndex + 1,
+      steps: procedure.steps.slice(startIndex, endIndex),
+    },
+  };
+}
+
+/** Renders the repair pack as compact, parseable text appended after a non-outward replay failure. */
+export function repairPackText(path: string, pack: RepairPack): string {
+  return `\n【修复现场包】\n${JSON.stringify(pack)}\n修好后可直接调 procedure_save(path="${path}", patch="{\\"steps\\":[{\\"step\\":${pack.step},\\"op\\":\\"replace\\",\\"value\\":{...}}]}") 局部替换，自动保留旧版本。`;
 }
 
 /** A failure plus, when the page still shows something close to what the step wanted, a "did you mean" hint. */

@@ -6,8 +6,9 @@ import type { Browser } from './browser/browser.ts';
 import type { ProcedureLibrary } from './procedures/library.ts';
 import { catalogText } from './procedures/catalog.ts';
 import { messageRecords, type MessageSink } from './procedures/messages.ts';
-import { checkArgs, cut, failureWithHint, fallbackText, noteRun, resultText, runVersions, type Args, type MixedRuntime } from './procedures/run.ts';
-import { desktopAdvice, isWebAddress, WEB_ONLY, type MessageMap, type Procedure } from './procedures/format.ts';
+import { buildRepairPack, checkArgs, cut, failureWithHint, fallbackText, noteRun, repairPackText, resultText, runVersions, type Args, type MixedRuntime } from './procedures/run.ts';
+import { applyProcedurePatch, desktopAdvice, isWebAddress, WEB_ONLY, type Computer, type MessageMap, type Param, type Procedure } from './procedures/format.ts';
+import { distillTrace, type DistillOptions } from './trace/distill.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { parseBatch, runBatch } from './desktop/batch.ts';
 import { parsePageBatch, runPageBatch } from './browser/pageBatch.ts';
@@ -53,6 +54,8 @@ export interface ToolsDeps {
   isHalted?(): boolean;
   /** Runs a desktop action/batch/procedure under the cross-process desktop mutex (never held during L3 prompts). */
   withDesktopLock?<T>(fn: () => Promise<T>): Promise<T>;
+  /** Optional hook to distill recent trace segments when `procedure_save(fromTrace)` omits inline trace text. */
+  distillRecentTrace?(options: DistillOptions): Promise<Procedure>;
 }
 
 /**
@@ -220,14 +223,62 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'procedure_run', description: '跑一个学会的操作：path 写「分类/操作」，args 是它声明的参数。不调模型，直接回放；没跑通会说第几步、为什么。后台、前台或子会话模式的操作（where 为 desktop/screen/session）如果含 outward 步骤（会真的点下去/发出去），要先确认界面没变，再带 confirm:true 重跑一次。', parameters: { path: { type: 'string', required: true }, args: { type: 'object' }, confirm: { type: 'boolean', description: '确认现在就是那个界面：含 outward 步骤的 desktop/screen/session 回放需要它为 true' }, reason: REASON },
       execute: async ({ path, args, confirm }, context) => runStored(path, args ?? {}, context.signal, confirm === true) }),
     // The format is long and only needed when the agent writes one, so it is handed over on asking rather than sent with every step.
-    defineTool({ name: 'procedure_save', description: `把用 page_* 或 desktop 走通的步骤存成一个操作，以后用 procedure_run 直接跑；同名覆盖、留下旧版本。会话容器（session 模式）里走通的操作要写 where:"session"。文件在 ${deps.library.dir}，也可以直接改。json 是整份操作；第一次写或记不清格式，就不带 json 调一次，会给出完整的格式说明。`, parameters: { json: { type: 'string' }, reason: REASON },
-      execute: async ({ json }) => {
-        if (!json?.trim()) return `操作文件的格式：\n${FORMAT_NOTE}`;
-        json = withWindow(json);
-        try {
-          const { path, version } = deps.library.save(json);
+    defineTool({ name: 'procedure_save', description: `把走通的步骤存成操作（同名覆盖并保留旧版）。支持整份 json、局部 patch（配 path）或 fromTrace 蒸馏。文件在 ${deps.library.dir}；不带参数调一次看完整格式。`, parameters: { json: { type: 'string' }, path: { type: 'string', description: 'patch 目标或 fromTrace 默认「分类/操作」' }, patch: { type: 'string', description: '局部修补 JSON：{steps:[{step:1,op:"replace"|"insert"|"delete",value?:{...}}]}' }, fromTrace: { type: 'string', description: '紧凑轨迹文本，或 JSON 选项 {trace?,name?,category?,where?,session?,tool?}' }, reason: REASON },
+      execute: async ({ json, path: targetPath, patch, fromTrace }) => {
+        const hasJson = Boolean(json?.trim());
+        const hasPatch = Boolean(patch?.trim());
+        const hasTrace = Boolean(fromTrace?.trim());
+        const modes = Number(hasJson) + Number(hasPatch) + Number(hasTrace);
+        if (modes === 0) {
+          return `操作文件的格式：\n${FORMAT_NOTE}\n局部修补：procedure_save(path="分类/操作", patch='{"steps":[{"step":2,"op":"replace","value":{...}}]}')。\n轨迹蒸馏：procedure_save(fromTrace="紧凑轨迹文本", path="分类/操作") 或传 JSON 选项 {trace?,name?,category?,description?,where?,session?,tool?}。`;
+        }
+        if (modes > 1) throw new Error('没有保存：json、patch 和 fromTrace 只能三选一');
+
+        const saveChecked = (rawJson: string) => {
+          const withWin = withWindow(rawJson);
+          const { path, version } = deps.library.save(withWin);
           const advice = desktopAdvice(deps.library.get(path)!);
           return `已保存 ${path}（第 ${version} 版），可以用 procedure_run 跑了。${advice.length ? `\n先看看这几处：\n${advice.map(line => `- ${line}`).join('\n')}` : ''}`;
+        };
+
+        try {
+          if (hasPatch) {
+            if (!targetPath?.trim()) throw new Error('patch 模式必须传 path（例如 "wechat/发送消息"）');
+            const base = deps.library.get(targetPath.trim());
+            if (!base) throw new Error(`没有 ${targetPath.trim()} 这个操作，先用 computer_use 看看有哪些`);
+            const patchObj = JSON.parse(patch!);
+            const patched = applyProcedurePatch(base, patchObj);
+            return saveChecked(JSON.stringify(patched));
+          }
+          if (hasTrace) {
+            const raw = fromTrace!.trim();
+            const splitPath = targetPath?.trim() ? targetPath.trim().split('/') : [];
+            const defaultMeta: DistillOptions = splitPath.length === 2
+              ? { category: splitPath[0]!, name: splitPath[1]! }
+              : splitPath.length === 1 && splitPath[0] ? { name: splitPath[0]! } : {};
+            let draft: Procedure;
+            if (raw.startsWith('{')) {
+              const cfg = JSON.parse(raw) as Record<string, unknown>;
+              const opts: DistillOptions = {
+                ...defaultMeta,
+                ...(typeof cfg.name === 'string' ? { name: cfg.name } : {}),
+                ...(typeof cfg.category === 'string' ? { category: cfg.category } : {}),
+                ...(typeof cfg.description === 'string' ? { description: cfg.description } : {}),
+                ...(cfg.params && typeof cfg.params === 'object' ? { params: cfg.params as Record<string, Param> } : {}),
+                ...(typeof cfg.where === 'string' ? { where: cfg.where as Computer } : {}),
+                ...(cfg.window && typeof cfg.window === 'object' ? { window: cfg.window as { exe?: string; title?: string } } : {}),
+                ...(typeof cfg.session === 'string' ? { session: cfg.session } : {}),
+                ...(typeof cfg.tool === 'string' ? { tool: cfg.tool } : {}),
+              };
+              if (typeof cfg.trace === 'string') draft = distillTrace(cfg.trace, opts);
+              else if (deps.distillRecentTrace) draft = await deps.distillRecentTrace(opts);
+              else throw new Error('fromTrace 未传 trace 文本，且当前环境未配置本地轨迹读取器');
+            } else {
+              draft = distillTrace(raw, defaultMeta);
+            }
+            return saveChecked(JSON.stringify(draft));
+          }
+          return saveChecked(json!);
         }
         catch (error) { throw new Error(`没有保存：${errorText(error)}（完整格式：不带 json 调一次 procedure_save）`); }
       } }),
@@ -443,7 +494,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const { result, ran, fallback } = outcome;
       const images: Image[] = last ? [{ ...last, caption: '这是操作跑完时用户电脑上的截图。' }] : [];
       const seen = last ? '\n最后一张截图附在结果里，看看做成了没有。' : '';
-      if (!result.ok) return { text: failureWithHint(path, result, result.wanted) + seen, images };
+      if (!result.ok) {
+        const repair = !result.outwardDone && !deps.isHalted?.() ? repairPackText(path, buildRepairPack(ran, result)) : '';
+        return { text: failureWithHint(path, result, result.wanted) + repair + seen, images };
+      }
       const body = Object.keys(result.values).length || result.rows.length ? resultText(result) : '做完了。';
       return { text: body + seen + (fallback ? `\n（${fallbackText(fallback)}）` : ''), images };
     }
@@ -472,7 +526,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     const { result, ran, fallback } = outcome;
     const images: Image[] = last ? [{ ...last, caption: '这是操作跑完时用户电脑上的截图。' }] : [];
     const seen = last ? '\n最后一张截图附在结果里，看看做成了没有。' : '';
-    if (!result.ok) return { text: failureWithHint(path, result, result.wanted) + seen, images };
+    if (!result.ok) {
+      const repair = !result.outwardDone && !deps.isHalted?.() ? repairPackText(path, buildRepairPack(ran, result)) : '';
+      return { text: failureWithHint(path, result, result.wanted) + repair + seen, images };
+    }
     if (procedure.where !== undefined) return { text: '做完了。' + (fallback ? `（${fallbackText(fallback)}趁现在用 desktop 把最新版走通再存。）` : '') + (seen || '（没有截图，用 desktop shot 看看结果）'), images };
     // The version that ran declares what it read, and its own arguments are what fill the records.
     const messages = ran.where === undefined && ran.messages && result.rows.length ? await filed(path, ran.messages, result.rows, checkArgs(ran, input)) : '';

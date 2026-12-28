@@ -416,3 +416,78 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
     ...(input.messages === undefined ? {} : { messages: messages(input.messages, fields) }),
   };
 }
+
+export interface StepPatchOp {
+  /** 1-based step index to replace/delete, or insert before when op === 'insert'. */
+  step: number;
+  /** Defaults to 'replace'. */
+  op?: 'replace' | 'insert' | 'delete';
+  /** Required for 'replace' and 'insert'; forbidden for 'delete'. */
+  value?: unknown;
+}
+export interface ProcedurePatch {
+  steps: StepPatchOp[];
+  description?: string;
+  summary?: string;
+  window?: { exe?: string; title?: string };
+}
+
+/**
+ * Applies targeted step-level edits to an existing procedure and re-validates the full result via `parseProcedure`.
+ * Ops are applied from highest step index to lowest so earlier indices stay stable.
+ */
+export function applyProcedurePatch(base: Procedure, patchValue: unknown): Procedure {
+  const input = record(patchValue, 'patch');
+  only(input, ['steps', 'description', 'summary', 'window'], 'patch');
+  if (!Array.isArray(input.steps) || !input.steps.length) fail('patch.steps', '应该是非空数组');
+  const rawSteps = input.steps as unknown[];
+
+  const steps = structuredClone(base.steps) as unknown[];
+  const ops: Array<{ step: number; op: 'replace' | 'insert' | 'delete'; value?: unknown; order: number }> = [];
+  const touched = new Set<string>();
+
+  for (let i = 0; i < rawSteps.length; i++) {
+    const raw = record(rawSteps[i], `patch.steps[${i}]`);
+    only(raw, ['step', 'op', 'value'], `patch.steps[${i}]`);
+    const rawOp = raw.op === undefined ? 'replace' : raw.op;
+    if (rawOp !== 'replace' && rawOp !== 'insert' && rawOp !== 'delete') {
+      return fail(`patch.steps[${i}].op`, '只能是 replace、insert 或 delete');
+    }
+    const op = rawOp as 'replace' | 'insert' | 'delete';
+    const maxStep = op === 'insert' ? steps.length + 1 : steps.length;
+    if (!Number.isSafeInteger(raw.step) || (raw.step as number) < 1 || (raw.step as number) > maxStep) {
+      fail(`patch.steps[${i}].step`, `应该是 1 到 ${maxStep} 的整数`);
+    }
+    if ((op === 'replace' || op === 'insert') && raw.value === undefined) {
+      fail(`patch.steps[${i}].value`, `${op} 操作必须提供 value`);
+    }
+    if (op === 'delete' && raw.value !== undefined) {
+      fail(`patch.steps[${i}].value`, 'delete 操作不能传 value');
+    }
+    const stepNo = raw.step as number;
+    if (op !== 'insert') {
+      const key = `mod:${stepNo}`;
+      if (touched.has(key)) fail(`patch.steps[${i}].step`, `不能对第 ${stepNo} 步重复执行 replace/delete`);
+      touched.add(key);
+    }
+    ops.push({ step: stepNo, op, value: raw.value, order: i });
+  }
+
+  // Apply highest step first so inserts/deletes do not shift lower indices.
+  // For identical step index, apply replace/delete before insert (so insert lands right before the replaced step).
+  const rank = (op: 'replace' | 'insert' | 'delete') => op === 'insert' ? 1 : 0;
+  ops.sort((a, b) => b.step - a.step || rank(a.op) - rank(b.op) || b.order - a.order);
+
+  for (const item of ops) {
+    const idx = item.step - 1;
+    if (item.op === 'replace') steps[idx] = item.value;
+    else if (item.op === 'delete') steps.splice(idx, 1);
+    else steps.splice(idx, 0, item.value);
+  }
+
+  const candidate: Record<string, unknown> = { ...structuredClone(base), steps };
+  if (input.description !== undefined) candidate.description = input.description;
+  if (input.summary !== undefined) candidate.summary = input.summary;
+  if (input.window !== undefined) candidate.window = input.window;
+  return parseProcedure(candidate, base.category);
+}
