@@ -433,7 +433,11 @@ async function serve(options: Options): Promise<void> {
   // 右上角思考/步骤浮窗：DSH 插件把活动写进 activity.json，这里转发给 PowerShell 助手画出来。
   // --no-overlay 是硬关（不启动助手进程）；软开关在 activity.json 的 overlayEnabled，由 overlay 自己判断。
   const overlay = options.overlay
-    ? startThoughtOverlay({ activityFile: join(options.data, 'activity.json'), log })
+    ? startThoughtOverlay({
+      activityFile: join(options.data, 'activity.json'),
+      log,
+      onVisibility: visible => computer.setOverlayActive(visible),
+    })
     : undefined;
 
   let ending = false;

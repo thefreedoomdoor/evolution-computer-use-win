@@ -202,6 +202,8 @@ export type ThoughtOverlayOptions = {
   log?(text: string): void;
   /** 硬开关：返回 false 时隐藏浮窗（activity.json 里的软开关另行判断）。 */
   enabled?(): boolean;
+  /** 可见性变化回调（同步顶部胶囊横幅，让思考框、审计框与胶囊同时出现、同时消失）。 */
+  onVisibility?(visible: boolean): void;
   /** 仅测试用：替换助手进程的启动方式，默认 spawn windows-takeover.ps1。 */
   spawn?: (command: string, args: readonly string[], options: SpawnOptionsWithoutStdio) => ChildProcess;
 };
@@ -224,6 +226,12 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
   let saidWaiting = false;
   let givingUp = false;
   let stopping = false;
+  let lastVisible = false;
+  const setVisible = (next: boolean) => {
+    if (next === lastVisible) return;
+    lastVisible = next;
+    try { options.onVisibility?.(next); } catch { /* 回调失败不影响浮窗 */ }
+  };
   /** 是我们主动关掉的助手进程：它们的 exit 事件不用当成「意外退出」。 */
   const retired = new WeakSet<ChildProcess>();
 
@@ -338,14 +346,15 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
       return;
     }
 
-    if (!enabled()) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
+    if (!enabled()) { setVisible(false); void helper?.command('progress', { enabled: false, progress: {} }); return; }
     const activity = readJson(activityFile);
     let modifiedAt = 0;
     try { modifiedAt = statSync(activityFile).mtimeMs; } catch { /* 文件不在了就按没有时间戳处理 */ }
     // DSH 插件设置里的总开关：overlayEnabled 为 false 时浮窗隐藏（助手留着，随时可再开）。
     // 没有活动文件、超过 30s 没刷新（写侧进程没了）或收尾窗口已过：收起浮窗，等下一次有活动再显示。
     const visible = activityVisible(activity, Date.now(), modifiedAt);
-    if (!activity || activity.overlayEnabled === false || !visible) { void helper?.command('progress', { enabled: false, progress: {} }); return; }
+    if (!activity || activity.overlayEnabled === false || !visible) { setVisible(false); void helper?.command('progress', { enabled: false, progress: {} }); return; }
+    setVisible(true);
     // 外观来自 appearance.json（appearance 优先）；文件里还没写 thought 段时用
     // activity.json 的旧字段回退。审计窗没有旧版字段，始终跟随 appearance.audit。
     const appearance = readAppearance();
@@ -447,6 +456,7 @@ export function startThoughtOverlay(options: ThoughtOverlayOptions = {}) {
 
   const stop = () => {
     stopping = true;
+    setVisible(false);
     clearInterval(timer);
     clearTimeout(initialTimer);
     if (watchTimer) { clearTimeout(watchTimer); watchTimer = undefined; }

@@ -330,3 +330,52 @@ test('fs.watch pushes activity.json updates far faster than the 3s heartbeat tim
     rmSync(d, { recursive: true, force: true });
   }
 });
+
+test('onVisibility fires true/false transitions once in sync with thought/audit overlay', async () => {
+  const d = dir();
+  const lock = join(d, 'overlay.lock');
+  const activityFile = join(d, 'activity.json');
+  const fake = makeFakeHelper();
+  const states: boolean[] = [];
+  let overlay: ReturnType<typeof startThoughtOverlay> | undefined;
+  try {
+    overlay = startThoughtOverlay({
+      activityFile,
+      lockFile: lock,
+      spawn: () => fake.proc,
+      onVisibility: visible => states.push(visible),
+    });
+    await waitFor(() => fake.messages.some((m) => m.command === 'progress'));
+    assert.deepEqual(states, [], 'starts hidden without spurious false');
+    writeFileSync(activityFile, JSON.stringify({
+      active: true,
+      updatedAt: Date.now(),
+      sessionId: 's1',
+      turn: 1,
+      progress: { status: 'running', step: 1, action: 'thinking' },
+    }), 'utf8');
+    await waitFor(() => states.length === 1, 1200);
+    assert.deepEqual(states, [true]);
+    // Updating while already visible does not duplicate the transition.
+    writeFileSync(activityFile, JSON.stringify({
+      active: true,
+      updatedAt: Date.now(),
+      sessionId: 's1',
+      turn: 1,
+      progress: { status: 'running', step: 2, action: 'acting' },
+    }), 'utf8');
+    await delay(150);
+    assert.deepEqual(states, [true]);
+    // Disabling overlay hides all three together.
+    writeFileSync(activityFile, JSON.stringify({
+      active: false,
+      overlayEnabled: false,
+      updatedAt: Date.now(),
+    }), 'utf8');
+    await waitFor(() => states.length === 2, 1200);
+    assert.deepEqual(states, [true, false]);
+  } finally {
+    overlay?.stop();
+    rmSync(d, { recursive: true, force: true });
+  }
+});

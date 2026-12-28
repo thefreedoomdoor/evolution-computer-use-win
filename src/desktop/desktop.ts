@@ -160,6 +160,8 @@ export function createDesktop(deps: {
   /** 审计：agent 在用户电脑上的每一步都记一条，给用户看的那个窗口读。 */
   audit?: AuditSink;
   lingerMs?: number;
+  /** 返回 true 时保持顶部胶囊常驻（与思考框/审计框同步出现和消失）。 */
+  keepSign?(): boolean;
   /** Opens the address in the agent's own browser (CDP, behind other windows) and returns the page title; nothing is typed into the user's windows. */
   browse?(url: string): Promise<string | undefined>;
   /** 加密软件位置表：已知程序直接用 exe 路径启动，不必每次问开始菜单。 */
@@ -888,6 +890,7 @@ export function createDesktop(deps: {
   const turns = createTurns<DesktopInput>({
     run, sign, recording, app: () => window?.app, about: () => window ? { exe: window.exe, title: window.title, hwnd: window.hwnd } : undefined,
     ...(deps.lingerMs === undefined ? {} : { lingerMs: deps.lingerMs }),
+    ...(deps.keepSign ? { keepSign: deps.keepSign } : {}),
     acted: what => { acted = { what, at: Date.now() }; },
     ...(deps.audit ? { audit: deps.audit } : {}),
   });

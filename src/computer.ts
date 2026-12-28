@@ -409,39 +409,48 @@ export function createComputerUse(options: ComputerUseOptions) {
   /** 专用浏览器顶部胶囊横幅（DSH正在操作专用浏览器）：连续 page_* 期间常驻，空闲 8s 后自动收起；绝不抢焦点，不覆盖子会话横幅。 */
   const BROWSER_BANNER_IDLE_MS = 8_000;
   const BROWSER_BANNER_APP = '专用浏览器';
+  let overlayActive = false;
+  let overlayBannerShown = false;
   let browserBannerShown = false;
   let browserBannerInFlight = 0;
   let browserBannerTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastBannerApp: string | undefined;
   const browserSignEnabled = () => Boolean(options.browserSign) || ((options.platform ?? process.platform) === 'win32' && !options.browser && !sessionMocked());
-  async function emitBrowserBanner(show: boolean): Promise<void> {
+  async function emitPlainBanner(show: boolean, app?: string): Promise<void> {
     if (!browserSignEnabled()) return;
     if (show && sessionBannerShown) return;
     try {
       if (options.browserSign) {
-        await options.browserSign(show, show ? BROWSER_BANNER_APP : undefined);
+        await options.browserSign(show, show ? app : undefined);
       } else {
-        await sessionSignerOf()(show, show ? BROWSER_BANNER_APP : undefined, undefined, 'plain');
+        await sessionSignerOf()(show, show ? app : undefined, undefined, 'plain');
       }
     } catch { /* 提示失败绝不影响浏览器操作 */ }
   }
+  const emitBrowserBanner = (show: boolean) => emitPlainBanner(show, show ? BROWSER_BANNER_APP : undefined);
   function clearBrowserBannerTimer(): void {
     if (browserBannerTimer) { clearTimeout(browserBannerTimer); browserBannerTimer = undefined; }
   }
   async function beginBrowserBanner(): Promise<void> {
     browserBannerInFlight += 1;
+    lastBannerApp = BROWSER_BANNER_APP;
     clearBrowserBannerTimer();
-    if (!browserBannerShown && !sessionBannerShown && browserSignEnabled()) {
+    if (!sessionBannerShown && browserSignEnabled()) {
+      const needShow = !browserBannerShown;
       browserBannerShown = true;
-      await emitBrowserBanner(true);
+      overlayBannerShown = false;
+      if (needShow) await emitBrowserBanner(true);
     }
   }
   function finishBrowserBanner(): void {
     browserBannerInFlight = Math.max(0, browserBannerInFlight - 1);
     if (browserBannerInFlight > 0 || !browserBannerShown) return;
     clearBrowserBannerTimer();
+    // 思考框/审计框仍显示时，顶部胶囊保持同步显示，不提前收起。
+    if (overlayActive) return;
     browserBannerTimer = setTimeout(() => {
       browserBannerTimer = undefined;
-      if (browserBannerInFlight > 0 || !browserBannerShown) return;
+      if (browserBannerInFlight > 0 || !browserBannerShown || overlayActive) return;
       browserBannerShown = false;
       if (!sessionBannerShown) void emitBrowserBanner(false);
     }, BROWSER_BANNER_IDLE_MS);
@@ -449,9 +458,33 @@ export function createComputerUse(options: ComputerUseOptions) {
   }
   async function closeBrowserBanner(): Promise<void> {
     clearBrowserBannerTimer();
-    if (!browserBannerShown) return;
+    const hadAny = browserBannerShown || overlayBannerShown;
     browserBannerShown = false;
-    if (!sessionBannerShown) await emitBrowserBanner(false);
+    overlayBannerShown = false;
+    if (hadAny && !sessionBannerShown) await emitBrowserBanner(false);
+  }
+  /** 与思考框/审计框（overlay.ts）同步胶囊显隐：三者同进退。 */
+  function setOverlayActive(active: boolean): void {
+    overlayActive = active;
+    clearBrowserBannerTimer();
+    if (active) {
+      if (!sessionBannerShown && !browserBannerShown && !overlayBannerShown && browserSignEnabled()) {
+        overlayBannerShown = true;
+        void emitPlainBanner(true, lastBannerApp ?? '电脑');
+      }
+      return;
+    }
+    lastBannerApp = undefined;
+    if (browserBannerInFlight > 0) return;
+    const hadPlain = browserBannerShown || overlayBannerShown;
+    browserBannerShown = false;
+    overlayBannerShown = false;
+    if (!sessionBannerShown) {
+      if (hadPlain) void emitPlainBanner(false);
+      else if (desktopUse && !desktopUse.desktop.halted()) {
+        void desktopUse.driver.call('sign', { show: false }).catch(() => { /* best effort */ });
+      }
+    }
   }
   /** 退出、空闲、halt 或换模式：关控制桥、拆预览与事件、停 helper、断开并释放宿主，再清记录、注销本次子会话与孤儿记录。 */
   function stopSession(reason: 'idle' | 'exit' | 'halt' | 'switch' | 'ui' | 'preview'): Promise<void> {
@@ -897,7 +930,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (!options.desktopDriver) void driver.call('windows').catch(() => { /* 预热失败，首个动作再照常重试 */ });
     // The agent's own browser (CDP) opens the page behind everything else, so opening a URL never takes the user's focus.
     const desktop = createDesktop({
-      driver, companion, signFault, audit: audited, desktopMode: () => desktopMode(),
+      driver, companion, signFault, audit: audited, desktopMode: () => desktopMode(), keepSign: () => overlayActive,
       // 软件位置表只在启动时才有，读不到就让 launch 回到开始菜单那条旧路。
       apps: { resolve: name => { try { const index = loadIndex(options.dataDir); return index ? resolveApp(name, index) : undefined; } catch { return undefined; } } },
       browse: url => browser.run(async page => {
@@ -1188,6 +1221,8 @@ export function createComputerUse(options: ComputerUseOptions) {
     previewSession,
     /** 设置页「一键停下」：异步停止当前子会话并立即回包。 */
     stopSessionFromUi,
+    /** Syncs top capsule visibility with the thought & audit overlays so all three appear and hide together. */
+    setOverlayActive,
     /** Stops the agent as the banner's stop button does: every action on the computer is refused until `release`. */
     halt,
     /** The user lets the agent use the computer again after a stop. */
@@ -1209,7 +1244,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     show: () => browser.show(),
     /** Uninstall/explicit cleanup: kill the managed browser tree and remove its isolated profile/cache. */
     cleanupBrowser: () => { if (typeof (browser as unknown as { cleanup?: () => void }).cleanup === 'function') (browser as unknown as { cleanup: () => void }).cleanup(); },
-    stop: () => { void closeBrowserBanner(); stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
+    stop: () => { overlayActive = false; void closeBrowserBanner(); stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
 /** 去掉 URL 查询串与片段，避免把 token/code 等凭据写进审计 action。 */

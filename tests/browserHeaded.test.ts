@@ -212,6 +212,42 @@ test('computer.call shows browser banner for page_* calls and hides on stop with
   assert.deepEqual(events[1], { show: false, app: undefined });
 });
 
+test('setOverlayActive keeps the top capsule shown alongside thought/audit overlays and hides all three together', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-sync-banner-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const events: Array<{ show: boolean; app: string | undefined }> = [];
+  const computer = createComputerUse({
+    dataDir: dir,
+    browser: {
+      run: async (fn: (page: never, signal: AbortSignal) => Promise<unknown>) => fn({
+        location: () => 'http://example.com',
+        takeDialogs: () => [],
+        read: async () => '页 · http://example.com',
+      } as never, new AbortController().signal),
+      show: async () => {},
+      tabs: async () => [],
+      switchTab: async () => {},
+      closePage: async () => ({ closed: false, id: null }),
+      status: () => ({ state: 'stopped' as const, binary: null }),
+      stop: () => {},
+    } as never,
+    messages: false,
+    browserSign: async (show, app) => { events.push({ show, app }); },
+  });
+  computer.setOverlayActive(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(events, [{ show: true, app: '电脑' }]);
+  await computer.call('page_read', {});
+  assert.deepEqual(events, [
+    { show: true, app: '电脑' },
+    { show: true, app: '专用浏览器' },
+  ], 'upgrades capsule label smoothly with zero hide/flicker');
+  computer.setOverlayActive(false);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(events.at(-1), { show: false, app: undefined });
+  computer.stop();
+});
+
 test('fetch-chromium-headed.mjs prints help and refuses unsafe short dest', () => {
   const help = execFileSync(process.execPath, ['scripts/fetch-chromium-headed.mjs', '--help'], { encoding: 'utf8' });
   assert.match(help, /chrome-win64\.zip/);

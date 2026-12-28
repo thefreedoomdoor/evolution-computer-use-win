@@ -144,6 +144,6 @@ test('no activity file means the overlay is disabled', () => {
 
 test('overlay tick disables the helper when activityVisible is false', () => {
   assert.ok(OVERLAY.includes('const visible = activityVisible(activity, Date.now(), modifiedAt);'));
-  assert.ok(OVERLAY.includes("if (!activity || activity.overlayEnabled === false || !visible) { void helper?.command('progress', { enabled: false, progress: {} }); return; }"));
+  assert.ok(OVERLAY.includes("if (!activity || activity.overlayEnabled === false || !visible) { setVisible(false); void helper?.command('progress', { enabled: false, progress: {} }); return; }"));
   assert.ok(OVERLAY.includes('enabled: visible,'));
 });

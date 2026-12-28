@@ -34,14 +34,16 @@ export function createTurns<I extends { action: string }>(deps: {
   /** 审计：每一步做了什么、成没成、为什么做。审计自己决定要不要留截图，也自己吞掉所有错误。 */
   audit?: AuditSink;
   lingerMs?: number;
+  /** 返回 true 时保持顶部胶囊不自动收起（与思考框/审计框同进退）。 */
+  keepSign?(): boolean;
 }) {
   let queue: Promise<unknown> = Promise.resolve(), halted = false, stops = 0, busy = 0, hideTimer: ReturnType<typeof setTimeout> | undefined;
   const actions: DesktopAction[] = [];
 
-  /** Gone a little after the agent's last action; a recording keeps it up until the recording is over. */
+  /** Gone a little after the agent's last action; recording or an active thought/audit overlay keeps the sign up. */
   function linger(): void {
     if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => { hideTimer = undefined; if (deps.recording.running()) linger(); else void deps.sign(false); }, deps.lingerMs ?? SIGN_LINGER_MS);
+    hideTimer = setTimeout(() => { hideTimer = undefined; if (deps.recording.running() || deps.keepSign?.()) linger(); else void deps.sign(false); }, deps.lingerMs ?? SIGN_LINGER_MS);
     hideTimer.unref?.();
   }
   function quiet(): void { if (hideTimer) { clearTimeout(hideTimer); hideTimer = undefined; } }
