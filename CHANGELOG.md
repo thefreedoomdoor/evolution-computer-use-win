@@ -2,16 +2,17 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
-## Unreleased (v0.7.0 branch `feat/v0.7-experience`)
+## 0.7.0 (2026-12-28)
 
-### Added
+### Added & Fixed (verified live on Win11 VM)
 - **Desktop mutex, mid-loop emergency halt & policy ceiling** (`src/desktop/desktopLock.ts`, `src/browser/pageBatch.ts`, `src/desktop/batch.ts`, `src/procedures/run.ts`, `src/policies.ts`, `src/computer.ts`):
   - Cross-process `desktop.lock` (`O_CREAT|O_EXCL` atomic create, PID-reuse token guard, `EPERM`-safe liveness probe, heartbeat renewal, never held while waiting on L3 user prompts); conflict returns `DESKTOP_BUSY`.
   - Mid-loop `desktop-stopped` checks and 100ms interruptible waits inside `page_batch`, desktop `batch`, and `procedure_run`.
   - Per-page `pageQueue` serializing concurrent `page_*` calls; `AppPolicy.maxMode` deterministic ceiling (`POLICY_CEILING_EXCEEDED`).
-- **Event-driven overlays & full-screen capture hide fallback** (`src/desktop/overlay.ts`, `scripts/windows-takeover.cs`, `src/desktop/win32.ps1`):
+- **Event-driven overlays, full-screen hide fallback & synchronized 3-window lifecycle** (`src/desktop/overlay.ts`, `src/desktop/turns.ts`, `src/desktop/desktop.ts`, `src/computer.ts`, `src/cli.ts`, `scripts/windows-takeover.cs`, `src/desktop/win32.ps1`):
   - Debounced `fs.watch` (`50ms`) on `activity.json` / `appearance.json` with `3s` heartbeat fallback.
   - `DWMWA_TRANSITIONS_FORCEDISABLED` on all overlay forms and synchronized hide/ACK/`DwmFlush`/restore fallback on full-screen `CopyFromScreen` when `captureExcluded === false` (or `EVOCU_FORCE_HIDE_OVERLAYS=1`).
+  - `overlay.onVisibility` drives `computer.setOverlayActive()` and `turns.keepSign()` so the thought box, audit box, and top capsule appear and hide together (zero premature capsule disappear during >8s pauses; all three hide together after the 20s turn-end linger).
 - **PiP thumbnail overlay** (`src/appearance.ts`, `src/desktop/win32.ps1`, `src/desktop/driver.ts`, `src/computer.ts`):
   - Toggle hotspot on the left side of the top `Sign` capsule (physically separated from right-side `停下`), persisted in `appearance.json` (`pip.enabled`, default `false`).
   - Zero-copy `DwmRegisterThumbnail` for live background windows, falling back to latest captured frame PNG + 500ms fading blue click ripple ring when minimized (`IsIconic`), windowless (headless browser/child session), or unavailable; excluded from capture (`WDA_EXCLUDEFROMCAPTURE`) and full-screen hide fallback.
@@ -21,10 +22,16 @@ All notable changes to `evolution-computer-use-win` are documented in this file.
 - **Online self-healing loop without new MCP tools** (`src/procedures/run.ts`, `src/procedures/format.ts`, `src/tools.ts`):
   - Non-outward replay failures emit a structured `【修复现场包】` (1-based `step`, `expected`, `wanted`, live semantic `delta` via `Page.delta()`, and ±1 step `snippet`).
   - `procedure_save` adds mutually exclusive `patch` (step-level `replace`/`insert`/`delete` validated by `parseProcedure` with `.v<n>.json` backup) and `fromTrace` distillation modes while keeping `tools/list` unchanged.
-- **Recovery hints, audit density & docs refactor** (`src/browser/runtime.ts`, `src/desktop/desktop.ts`, `src/audit.ts`, `src/desktop/turns.ts`, `README.md`, `README.en.md`):
+- **Recovery hints, full tool-level audit density, redaction & `open(path/file, observe)`** (`src/browser/runtime.ts`, `src/desktop/desktop.ts`, `src/shared/faults.ts`, `src/audit.ts`, `src/desktop/turns.ts`, `src/computer.ts`, `README.md`, `README.en.md`):
   - Actionable recovery hints for `BROWSER_RUNTIME_START_FAILED`/`TIMEOUT`, `L3_SECURE_DESKTOP`, and child-session disconnects.
-  - `turns.ts` measures per-step `ms` and extracts machine-readable error codes; `audit.ts` embeds `[code · policy · ms]` tags into `result` and `audit-live.tsv` `detail` without breaking the 23-field JSONL or 9-column TSV contracts.
+  - Shared `extractErrorCode()` (including `DESKTOP_STOPPED`); `auditedTool()` and `turns.ts` record `ms` and error code across all tools/actions while preserving the 23-field JSONL and 9-column TSV contracts.
+  - Redacts successful `desktop uia` (`setValue`/`getText`) and `procedure_run` outputs as `‹内容已隐去 N 字，不入审计›` (failure diagnostics remain visible).
+  - `desktop(open, path/file, observe="delta"|"none")` honors zero-screenshot UIA list/binding via shared `observeBound()`.
   - Streamlined `README.md` and `README.en.md` with accurate 25-tool counts (`14` `page_*`), 4-mode matrix, and consolidated changelog links.
+
+### Verified
+- Win11 VM live acceptance: **25** expanded tools (`14` `page_*`), BM25 multi-category + description recall, `where: "mixed"` + `saveAs`/`{{vars.*}}` (0 PNG), failure repair pack + `patch` v2 + `.v1.json`, mid-wait emergency stop (`1542ms`, `DESKTOP_STOPPED`), PiP `280×170` toggle with zero capture recursion, tool-level audit `ms`/code tags (`page_open`/`page_read`/`page_close`/`page_batch`), 0 plaintext token leaks across `uia`/`procedure_run`, `open(path, observe="delta"|"none")` (0 PNG), and synchronized 3-window lifecycle (stayed visible across 1.7–14.0s pause; all three vanished 21.2s after `turn/end`).
+- Full test suite: **1,067 tests / 1,065 pass / 0 fail / 2 skipped** (`typecheck` 0, `build` 0, `git diff --check` clean).
 
 ## 0.6.4 (2026-12-27)
 

@@ -31,10 +31,10 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 
 ```powershell
 # Recommended (latest DSH)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.4
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.0
 
 # Or offline Release tarball (includes prebuilt lib/, native DLLs, and Chromium)
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.4/evolution-computer-use-win-0.6.4.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.0/evolution-computer-use-win-0.7.0.tgz"
 ```
 
 Fully restart DSH after install. For source installs without bundled Chromium, download it in the DSH settings page or run `npm run fetch:chromium`.

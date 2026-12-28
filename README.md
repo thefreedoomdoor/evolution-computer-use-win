@@ -35,10 +35,10 @@
 
 ```powershell
 # GitHub 简短命令安装（锁定已发布版本）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.6.4
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.0
 
 # 或安装 Release 离线完整包（免 git、免构建、自带 Chromium）
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.6.4/evolution-computer-use-win-0.6.4.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.0/evolution-computer-use-win-0.7.0.tgz"
 ```
 
 安装完成后**完整重启 DSH**。源码方式安装若未随包带 Chromium，可在设置页「状态检测」点击下载安装，或在包目录执行 `npm run fetch:chromium`。本地开发：`git clone` → `npm install` → `npm run build` → `dsh plugin --profile desktop add "link:$PWD"`。
@@ -120,8 +120,8 @@ git diff --check
 
 完整发布历史与实测基准见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **当前分支（v0.7.0 迭代，M1–M6）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、审计耗时/错误码增强及文档重构。
-- **已发布版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
+- **当前版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
+- **上一版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
 
 ## 许可与致谢
 
