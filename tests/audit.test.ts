@@ -567,3 +567,26 @@ test('a first trace append that fails leaves no empty segment behind', () => {
   assert.equal(readTraceFile(join(s.root, `trace-${day}.1.trc`)).length, 1);
   audit.close();
 });
+
+test('audit enriches result and audit-live detail with ms, error code, and policy without breaking the 23-field JSONL contract', () => {
+  const s = setup({ activity: { sessionId: 's-meta', turn: 1 } });
+  const audit = createAudit();
+  audit.record(entry({ ok: false, result: '被权限拦截', ms: 42.4, code: 'ELEVATED', policy: 'app-policies' }));
+  const [row] = dayRows(s.root, NOON);
+  assert.deepEqual(
+    Object.keys(row),
+    ['at', 'session', 'turn', 'tool', 'action', 'app', 'exe', 'title', 'x', 'y', 'x2', 'y2', 'double', 'right', 'key', 'modifiers', 'text', 'direction', 'seconds', 'ok', 'result', 'reason', 'shot'],
+    'JSONL keeps the exact 23-field contract',
+  );
+  assert.equal(row.result, '[ELEVATED · policy:app-policies · 42ms] 被权限拦截');
+  const liveLine = readFileSync(join(s.root, 'audit-live.tsv'), 'utf8').split(/\r?\n/).filter(Boolean).at(-1)!;
+  const cells = liveLine.split('\t');
+  assert.equal(cells.length, 9, 'audit-live.tsv keeps 9 columns');
+  assert.match(cells[4]!, /ELEVATED · policy:app-policies · 42ms/);
+
+  // Concealed content tools keep content hidden even when ms is supplied.
+  audit.record(entry({ tool: 'page_read', action: 'page_read', ok: true, result: 'secret text', ms: 15 }));
+  const second = dayRows(s.root, NOON).at(-1)!;
+  assert.equal(second.result, '‹内容已隐去 11 字，不入审计›');
+  audit.close();
+});

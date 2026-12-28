@@ -200,6 +200,10 @@ export function createDesktop(deps: {
       throw new Error(`${window?.app ?? '这个窗口'}是以管理员权限运行的程序，后台模式截不到、也点不了它。要操作它，请先问用户同不同意切到 session 模式：desktop_mode(mode="session", confirm=true) 或把该应用策略设为 “session”（不占主桌面键鼠）；只有任务依赖主桌面已开的窗口、或子会话不可用时，才请用户同意切到前台模式。`);
     }
     if (/CLIPBOARD_BUSY/.test(why)) throw new Error('剪贴板被别的程序占着，这次没写进去；等一下再试。');
+    if (/L3_SECURE_DESKTOP/.test(why)) throw new Error('当前处于锁屏、UAC 安全桌面或受保护界面，前台授权已拒绝（L3_SECURE_DESKTOP）；请解锁或处理弹窗后再试。');
+    if (/SESSION_DISCONNECTED|RDP disconnected|child session.*disconnect/i.test(why)) {
+      throw new Error('子会话连接已断开；请到插件设置页「子会话环境」重新检查并开启预览，或先切回后台模式。');
+    }
     throw new Error(`没做成：${why}`);
   });
   const recording = createRecording({ call, ...(deps.secondMs === undefined ? {} : { secondMs: deps.secondMs }) });

@@ -2,6 +2,30 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## Unreleased (v0.7.0 branch `feat/v0.7-experience`)
+
+### Added
+- **Desktop mutex, mid-loop emergency halt & policy ceiling** (`src/desktop/desktopLock.ts`, `src/browser/pageBatch.ts`, `src/desktop/batch.ts`, `src/procedures/run.ts`, `src/policies.ts`, `src/computer.ts`):
+  - Cross-process `desktop.lock` (`O_CREAT|O_EXCL` atomic create, PID-reuse token guard, `EPERM`-safe liveness probe, heartbeat renewal, never held while waiting on L3 user prompts); conflict returns `DESKTOP_BUSY`.
+  - Mid-loop `desktop-stopped` checks and 100ms interruptible waits inside `page_batch`, desktop `batch`, and `procedure_run`.
+  - Per-page `pageQueue` serializing concurrent `page_*` calls; `AppPolicy.maxMode` deterministic ceiling (`POLICY_CEILING_EXCEEDED`).
+- **Event-driven overlays & full-screen capture hide fallback** (`src/desktop/overlay.ts`, `scripts/windows-takeover.cs`, `src/desktop/win32.ps1`):
+  - Debounced `fs.watch` (`50ms`) on `activity.json` / `appearance.json` with `3s` heartbeat fallback.
+  - `DWMWA_TRANSITIONS_FORCEDISABLED` on all overlay forms and synchronized hide/ACK/`DwmFlush`/restore fallback on full-screen `CopyFromScreen` when `captureExcluded === false` (or `EVOCU_FORCE_HIDE_OVERLAYS=1`).
+- **PiP thumbnail overlay** (`src/appearance.ts`, `src/desktop/win32.ps1`, `src/desktop/driver.ts`, `src/computer.ts`):
+  - Toggle hotspot on the left side of the top `Sign` capsule (physically separated from right-side `停下`), persisted in `appearance.json` (`pip.enabled`, default `false`).
+  - Zero-copy `DwmRegisterThumbnail` for live background windows, falling back to latest captured frame PNG + 500ms fading blue click ripple ring when minimized (`IsIconic`), windowless (headless browser/child session), or unavailable; excluded from capture (`WDA_EXCLUDEFROMCAPTURE`) and full-screen hide fallback.
+- **Weighted BM25 catalog recall, `saveAs` / `{{vars.*}}` & mixed procedures** (`src/procedures/catalog.ts`, `src/procedures/format.ts`, `src/procedures/run.ts`, `src/tools.ts`):
+  - Chinese bigrams + ASCII word + mixed-boundary tokenization with weighted BM25 (`category > 目录.md > procedure.name > procedure.description`), returning Top 3 close candidates with matched operation summaries.
+  - Step-level `saveAs` + `{{vars.xxx}}` interpolation (backward-compatible with `{{param}}` and `script.as`), desktop `uia` procedure steps, and `where: "mixed"` browser+desktop orchestration.
+- **Online self-healing loop without new MCP tools** (`src/procedures/run.ts`, `src/procedures/format.ts`, `src/tools.ts`):
+  - Non-outward replay failures emit a structured `【修复现场包】` (1-based `step`, `expected`, `wanted`, live semantic `delta` via `Page.delta()`, and ±1 step `snippet`).
+  - `procedure_save` adds mutually exclusive `patch` (step-level `replace`/`insert`/`delete` validated by `parseProcedure` with `.v<n>.json` backup) and `fromTrace` distillation modes while keeping `tools/list` unchanged.
+- **Recovery hints, audit density & docs refactor** (`src/browser/runtime.ts`, `src/desktop/desktop.ts`, `src/audit.ts`, `src/desktop/turns.ts`, `README.md`, `README.en.md`):
+  - Actionable recovery hints for `BROWSER_RUNTIME_START_FAILED`/`TIMEOUT`, `L3_SECURE_DESKTOP`, and child-session disconnects.
+  - `turns.ts` measures per-step `ms` and extracts machine-readable error codes; `audit.ts` embeds `[code · policy · ms]` tags into `result` and `audit-live.tsv` `detail` without breaking the 23-field JSONL or 9-column TSV contracts.
+  - Streamlined `README.md` and `README.en.md` with accurate 25-tool counts (`14` `page_*`), 4-mode matrix, and consolidated changelog links.
+
 ## 0.6.4 (2026-12-27)
 
 ### Fixed (verified live on Win11 26H2 VM)

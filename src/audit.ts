@@ -46,6 +46,12 @@ export interface AuditEntry {
   mode?: string;
   /** 子会话容器的会话号（mode 为 'session' 时有值）。 */
   sessionId?: number | string;
+  /** 这一步的执行耗时（毫秒），仅在提供时写入审计摘要。 */
+  ms?: number;
+  /** 机器可读错误码（如 ELEVATED / DESKTOP_BUSY / POLICY_CEILING_EXCEEDED）。 */
+  code?: string;
+  /** 命中的策略来源（如 app-policies / default-mode）。 */
+  policy?: string;
 }
 
 export interface AuditOptions {
@@ -671,7 +677,16 @@ export function createAudit(options: AuditOptions = {}): Audit {
         const given = entry.reason?.trim();
         const reason = given ? given.replace(/\s+/g, ' ').trim().slice(0, REASON_CHARS) : reasoning();
         const shot = entry.image && settings.screenshots ? keep(at, entry.image) : '';
-        const result = concealResult(entry.tool, entry.action, entry.result);
+        const tags = [
+          entry.code?.trim(),
+          entry.policy?.trim() ? `policy:${entry.policy.trim()}` : '',
+          typeof entry.ms === 'number' && Number.isFinite(entry.ms) && entry.ms >= 0 ? `${Math.round(entry.ms)}ms` : '',
+        ].filter(Boolean);
+        const tagText = tags.length ? `[${tags.join(' · ')}]` : '';
+        const concealed = concealResult(entry.tool, entry.action, entry.result);
+        const result = tagText && !concealed.startsWith('‹内容已隐去')
+          ? `${tagText}${concealed ? ` ${concealed}` : ''}`
+          : concealed;
         const { session, turn } = identity();
         const record: AuditRecord = {
           at: localIso(at), session, turn, tool: entry.tool, action: entry.action, app: entry.app,
@@ -688,7 +703,9 @@ export function createAudit(options: AuditOptions = {}): Audit {
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
         try { writeTrace(record, at); }
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
-        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail: detailOf(entry), reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '' });
+        const baseDetail = detailOf(entry);
+        const detail = tags.length ? `${baseDetail} · ${tags.join(' · ')}` : baseDetail;
+        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail, reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '' });
         if (live.length > LIVE_ROWS) live = live.slice(-LIVE_ROWS);
         flush();
         if (Date.now() - lastClean >= CLEAN_MS) { lastClean = Date.now(); clean(); }

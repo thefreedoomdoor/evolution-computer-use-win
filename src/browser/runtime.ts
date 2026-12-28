@@ -362,13 +362,13 @@ export async function launchBundledBrowser(binary: string, profileDir: string, o
     }
   };
   while (Date.now() < deadline) {
-    if (childError) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 启动失败：${childError.message}`); }
+    if (childError) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 启动失败：${childError.message}；修复：检查杀毒软件是否拦截，或运行 node scripts/fetch-chromium.mjs --verify。`); }
     port = readPort(profileDir);
     if (port) break;
-    if (child.exitCode !== null) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 提前退出（退出码 ${child.exitCode}）。`); }
+    if (child.exitCode !== null) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 提前退出（退出码 ${child.exitCode}）；修复：检查代理环境变量或杀毒软件拦截，必要时到设置页重装专用浏览器。`); }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  if (!port) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_TIMEOUT', `内置 Chromium 在 ${timeoutMs}ms 内没有打开调试端口。`); }
+  if (!port) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_TIMEOUT', `内置 Chromium 在 ${timeoutMs}ms 内没有打开调试端口；修复：检查本机端口/安全软件拦截，或关闭残留 chrome-headless-shell 进程后重试。`); }
   try { await (options.configure ?? configureBrowserPolicy)(port); }
   catch (error) { killSpawned(); throw error; }
   return port;

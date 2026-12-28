@@ -46,11 +46,17 @@ export function createTurns<I extends { action: string }>(deps: {
   }
   function quiet(): void { if (hideTimer) { clearTimeout(hideTimer); hideTimer = undefined; } }
 
+  function extractErrorCode(error: unknown): string | undefined {
+    const raw = error instanceof Error ? `${(error as { code?: unknown }).code ?? ''} ${error.message}` : String(error);
+    const match = /\b(DESKTOP_BUSY|POLICY_CEILING_EXCEEDED|MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND|L3_SECURE_DESKTOP|CLIPBOARD_BUSY|ELEVATED|BROWSER_RUNTIME_[A-Z_]+)\b/.exec(raw);
+    return match?.[1];
+  }
+
   /**
-   * 记一条审计：这一步叫什么、参数、成没成、结果说了什么，原因由 agent 给（没有的话审计会去读思考）。
+   * 记一条审计：这一步叫什么、参数、成没成、耗时、错误码与结果，原因由 agent 给（没有的话审计会去读思考）。
    * 失败也记——用户要知道 agent 到底试过什么。审计坏掉绝不能弄坏这一步。
    */
-  function record(input: I, ok: boolean, result?: DesktopResult, error?: unknown): void {
+  function record(input: I, ok: boolean, ms: number, result?: DesktopResult, error?: unknown): void {
     const sink = deps.audit;
     if (!sink) return;
     try {
@@ -60,6 +66,7 @@ export function createTurns<I extends { action: string }>(deps: {
       const said = (key: string) => typeof raw[key] === 'string' ? raw[key] as string : undefined;
       const picture = ok && result?.image ? (sink.screenshots() ? result.image.data : undefined) : undefined;
       const about = deps.about?.();
+      const code = ok ? undefined : extractErrorCode(error);
       sink.record({
         at: new Date(), tool: 'desktop', action: input.action, app: deps.app() ?? '',
         exe: about?.exe, title: about?.title, hwnd: about?.hwnd,
@@ -69,6 +76,8 @@ export function createTurns<I extends { action: string }>(deps: {
         ok, result: ok ? result?.text ?? '' : errorText(error),
         reason: said('reason')?.trim() || undefined,
         image: picture,
+        ms,
+        ...(code ? { code } : {}),
       });
     } catch { /* 审计坏了也不能弄坏这一步 */ }
   }
@@ -88,8 +97,9 @@ export function createTurns<I extends { action: string }>(deps: {
         if (what) { deps.acted?.(what); deps.recording.touched(); }
         // 一步做完（成或败）就进审计；用户中途按下停下的那一步也照记，它确实做了。
         const traced = async (): Promise<DesktopResult> => {
-          try { const result = await work(input); record(input, true, result); return result; }
-          catch (error) { record(input, false, undefined, error); throw error; }
+          const startedAt = Date.now();
+          try { const result = await work(input); record(input, true, Date.now() - startedAt, result); return result; }
+          catch (error) { record(input, false, Date.now() - startedAt, undefined, error); throw error; }
         };
         if (!touches) return traced();
         const before = stops;
