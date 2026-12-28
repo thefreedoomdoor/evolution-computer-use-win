@@ -7,13 +7,14 @@
  * key or a wrong type never breaks an operation: each falls back to the
  * default value below. The contract is docs/design/appearance.md.
  */
-import { readFileSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export type BannerPosition = 'top-left' | 'top-center' | 'top-right' | 'custom';
 export type AuditPosition = 'left-of-thought' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'custom';
 export type ThoughtPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'custom';
+export type PipPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 
 export interface FontSpec { family: string; size: number; bold: boolean }
 
@@ -56,12 +57,17 @@ export interface AuditLogAppearance {
   maxLogMB: number;
 }
 
+export interface PipAppearance {
+  enabled: boolean; width: number; height: number; opacity: number; position: PipPosition;
+}
+
 export interface Appearance {
   version: number;
   banner: BannerAppearance;
   audit: AuditAppearance;
   thought: ThoughtAppearance;
   auditLog: AuditLogAppearance;
+  pip: PipAppearance;
 }
 
 export const DEFAULT_APPEARANCE: Appearance = {
@@ -124,6 +130,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
     },
   },
   auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000, maxLogMB: 200 },
+  pip: { enabled: false, width: 280, height: 170, opacity: 92, position: 'bottom-right' },
 };
 
 type Obj = Record<string, unknown>;
@@ -267,6 +274,17 @@ function auditLog(value: unknown): AuditLogAppearance {
   };
 }
 
+function pip(value: unknown): PipAppearance {
+  const raw = obj(value), base = DEFAULT_APPEARANCE.pip;
+  return {
+    enabled: flag(raw.enabled, base.enabled),
+    width: int(raw.width, base.width, 160, 640),
+    height: int(raw.height, base.height, 100, 420),
+    opacity: int(raw.opacity, base.opacity, 20, 100),
+    position: oneOf(raw.position, ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const, base.position),
+  };
+}
+
 /** Six digits and letters make a number; used by tests and the plugin. */
 export function parseAppearance(value: unknown): Appearance {
   const raw = obj(value);
@@ -276,7 +294,31 @@ export function parseAppearance(value: unknown): Appearance {
     audit: audit(raw.audit),
     thought: thought(raw.thought),
     auditLog: auditLog(raw.auditLog),
+    pip: pip(raw.pip),
   };
+}
+
+/** Persists the user's capsule PiP toggle without clobbering any other appearance settings. */
+export function writePipEnabled(enabled: boolean): PipAppearance {
+  const file = appearanceFile();
+  let current: Obj = {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (isObj(parsed)) current = parsed;
+  } catch { /* missing or unreadable: start fresh */ }
+  const nextPip = pip({ ...obj(current.pip), enabled });
+  const next = { ...current, pip: nextPip };
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.pip.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    renameSync(tmp, file);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+  forgetAppearance();
+  return nextPip;
 }
 
 export function appearanceFile(): string {

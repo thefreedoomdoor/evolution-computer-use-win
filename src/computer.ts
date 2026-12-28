@@ -18,7 +18,7 @@ import { createExplicitConfirmAuthorizer, createL3Authorizer, type L3Authorizer,
 import type { DesktopMode } from './desktop/mode.ts';
 import { createInbox } from './inbox/inbox.ts';
 import { createAudit, type AuditSink } from './audit.ts';
-import { readAppearance } from './appearance.ts';
+import { readAppearance, writePipEnabled } from './appearance.ts';
 import { matchAppPolicy, readAppPolicies, checkPolicyCeiling, type PolicyTarget } from './policies.ts';
 import { loadIndex, resolveApp } from './apps/index.ts';
 import { runInit, hasInitReport, indexMissing, type InitOptions, type InitReport, type InitSessionEnvCheck } from './init.ts';
@@ -184,8 +184,8 @@ export interface ComputerUseOptions {
   log?(text: string): void;
   // For tests and hosts that bring their own.
   browser?: Browser; platform?: NodeJS.Platform;
-  desktopDriver?(events: (name: string) => void): Hands;
-  foregroundDriver?(events: (name: string) => void): Hands;
+  desktopDriver?(events: (name: string, payload?: Record<string, unknown>) => void): Hands;
+  foregroundDriver?(events: (name: string, payload?: Record<string, unknown>) => void): Hands;
   /** L3 authorization gate; production defaults to sound + non-activating prompt + restore; custom drivers may inject their own. */
   l3?: L3Authorizer;
   inboxHelper?(): Hands;
@@ -782,7 +782,31 @@ export function createComputerUse(options: ComputerUseOptions) {
     const recording = back.recording || front?.recording === true;
     notices.push(`（用户刚才按了停下：在用户解除之前，不能再操作用户的电脑。${recording ? '正在录的那一段停在了按下的地方，录到的还能用 desktop review 看。' : ''}先问问用户。）`);
   }
-  const events = (name: string) => { if (name === 'stop') halt(); };
+  const events = (name: string, payload?: Record<string, unknown>) => {
+    if (name === 'stop') halt();
+    else if (name === 'pip' && typeof payload?.enabled === 'boolean') {
+      try { writePipEnabled(payload.enabled); } catch (error) { options.log?.(`没能保存画中画开关状态：${errorText(error)}`); }
+    }
+  };
+  /** Reuses an already-captured image for the PiP floating thumbnail when enabled (zero extra captures). */
+  function pushPipFromResult(name: string, args: Record<string, unknown>, result: ToolResult): void {
+    const pip = readAppearance().pip;
+    if (!pip.enabled) return;
+    const driver = desktopUse?.driver ?? sessionSignDriver;
+    if (!driver) return;
+    const img = result.images?.[0];
+    if (!img?.data?.length) return;
+    const hasClick = typeof args.x === 'number' && typeof args.y === 'number' && Number.isFinite(args.x) && Number.isFinite(args.y) && (name === 'desktop' || name === 'batch');
+    void driver.call('pip', {
+      enabled: pip.enabled,
+      width: pip.width,
+      height: pip.height,
+      opacity: pip.opacity,
+      position: pip.position,
+      image: img.data.toString('base64'),
+      ...(hasClick ? { clickX: Math.max(0, Math.min(1, Number(args.x) / 1024)), clickY: Math.max(0, Math.min(1, Number(args.y) / 1024)) } : {}),
+    }).catch(() => { /* PiP is best-effort visualization */ });
+  }
   const windows = () => (options.platform ?? process.platform) === 'win32';
   /** The taskbar is watched with a helper of its own, so a slow look never holds up a step the agent takes. */
   function startInbox(settings: Exclude<ComputerUseOptions['inbox'], false | undefined>): Inbox {
@@ -1145,6 +1169,7 @@ export function createComputerUse(options: ComputerUseOptions) {
         throw new Error(errorText(error) + asides(), { cause: error });
       }
       auditedTool(name, asked, true, result.text);
+      pushPipFromResult(name, asked, result);
       return { ...result, text: result.text + asides() };
     },
     desktopOn: () => desktopUse !== undefined || sessionUse !== undefined,

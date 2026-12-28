@@ -33,7 +33,7 @@ interface Link { write(line: string): void; end(): void }
  * prompt cannot share stdin and stdout, so it dials back to a pipe opened here and proves itself with a one-time key.
  * It is never restarted behind the user's back: once it is gone, foreground mode is over until it is turned on again.
  */
-export function createDesktopDriver(deps: { faults: Faults; command?: string[]; callMs?: number; as?: { fault: string; name: string; stopped: string }; events?(name: string): void; elevated?: boolean; elevateMs?: number }) {
+export function createDesktopDriver(deps: { faults: Faults; command?: string[]; callMs?: number; as?: { fault: string; name: string; stopped: string }; events?(name: string, payload?: Record<string, unknown>): void; elevated?: boolean; elevateMs?: number }) {
   const [program, ...programArgs] = deps.command ?? POWERSHELL, callMs = deps.callMs ?? CALL_MS;
   const { fault: FAULT, name, stopped } = deps.as ?? (deps.elevated
     ? { fault: 'computer-foreground', name: '前台模式的助手', stopped: '前台模式关掉了' }
@@ -56,7 +56,7 @@ export function createDesktopDriver(deps: { faults: Faults; command?: string[]; 
     let message: { id?: number; data?: Record<string, unknown>; error?: string; event?: string };
     try { message = JSON.parse(line) as typeof message; } catch { return; }
     // Not an answer: something the helper saw happen, such as the user stopping it.
-    if (typeof message.event === 'string') { deps.events?.(message.event); return; }
+    if (typeof message.event === 'string') { deps.events?.(message.event, message as Record<string, unknown>); return; }
     const entry = message.id === undefined ? undefined : pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id!); clearTimeout(entry.timer);

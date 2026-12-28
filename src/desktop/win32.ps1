@@ -1236,8 +1236,20 @@ public static class Sign {
   [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
   [DllImport("dwmapi.dll")] static extern int DwmFlush();
   [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
+  [DllImport("dwmapi.dll")] static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
+  [DllImport("dwmapi.dll")] static extern int DwmUnregisterThumbnail(IntPtr thumb);
+  [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref DWM_THUMBNAIL_PROPERTIES props);
+  [DllImport("dwmapi.dll")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out SIZE size);
+  [StructLayout(LayoutKind.Sequential)] struct DWM_THUMBNAIL_PROPERTIES {
+    public uint dwFlags;
+    public RECT rcDestination;
+    public RECT rcSource;
+    public byte opacity;
+    public bool fVisible;
+    public bool fSourceClientAreaOnly;
+  }
   static void DisableTransitions(IntPtr h) { int on = 1; try { DwmSetWindowAttribute(h, 3, ref on, 4); } catch { } }
-  static bool hidCapsule, hidGlow, hidPointer;
+  static bool hidCapsule, hidGlow, hidPointer, hidPip;
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int ht, uint flags);
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
@@ -1272,11 +1284,20 @@ public static class Sign {
   public static StreamWriter Out;
   static readonly Color Blue = Color.FromArgb(64, 140, 255);
   static readonly ManualResetEvent ready = new ManualResetEvent(false);
-  static Layer capsule, glow, pointer;
-  static System.Windows.Forms.Timer follow, fade, breathe, pointerFade;
+  static Layer capsule, glow, pointer, pipForm;
+  static System.Windows.Forms.Timer follow, fade, breathe, pointerFade, pipFade;
   static HookProc hook;
   static IntPtr target = IntPtr.Zero;
   static bool active;
+  static bool pipEnabled, pipCaptureExcluded;
+  static int pipWidth = 280, pipHeight = 170, pipOpacity = 92;
+  static string pipPosition = "bottom-right", pipMode = "hidden";
+  static IntPtr pipThumb = IntPtr.Zero, pipThumbSource = IntPtr.Zero;
+  static Bitmap pipLastFrame;
+  static bool pipHasClick;
+  static float pipClickX, pipClickY;
+  static long pipClickTick;
+  static Rectangle pipButton = Rectangle.Empty;
   /** Whether the full-screen edge glow is drawn with a windowless sign; the sub-session banner turns it off. */
   static bool showGlow = true;
   static string name = "", hint = "", stopText = "", stoppedText = "";
@@ -1625,6 +1646,10 @@ public static class Sign {
     var cursor = new Hashtable();
     cursor["x"] = pointerBounds.X; cursor["y"] = pointerBounds.Y; cursor["width"] = pointerBounds.Width; cursor["height"] = pointerBounds.Height;
     h["cursorBounds"] = cursor;
+    h["pipEnabled"] = pipEnabled;
+    h["pipVisible"] = pipForm != null && pipForm.Visible;
+    h["pipMode"] = pipMode;
+    h["pipCaptureExcluded"] = pipCaptureExcluded;
     return h;
   }
 
@@ -1647,10 +1672,12 @@ public static class Sign {
       nameSize = Measure(g, active ? name : stoppedText, mainFont); hintSize = active ? Measure(g, hint, hintFont) : SizeF.Empty; stopSize = Measure(g, stopText, stopFont);
     }
     int buttonWidth = active ? (int)stopSize.Width + S(24) : 0;
-    int needed = pad + dot + gap + (int)Math.Ceiling(nameSize.Width) + (active ? S(12) + (int)Math.Ceiling(hintSize.Width) + S(14) + buttonWidth - S(6) : pad - S(6)) + S(6) + (active ? S(5) : 0);
+    int pipBtnW = active ? H(26) : 0;
+    int pipGap = active ? S(8) : 0;
+    int needed = pad + pipBtnW + pipGap + dot + gap + (int)Math.Ceiling(nameSize.Width) + (active ? S(12) + (int)Math.Ceiling(hintSize.Width) + S(14) + buttonWidth - S(6) : pad - S(6)) + S(6) + (active ? S(5) : 0);
     int inner = styleWidth > 0 ? (int)Math.Round(styleWidth * scale) : needed;
     int width = inner + shadow * 2, total = height + shadow * 2;
-    // A pinned width leaves the button on the right; the alignment only moves the dot and the words.
+    // A pinned width leaves the button on the right and the PiP toggle on the left; alignment only moves dot/words.
     int spare = Math.Max(0, inner - needed);
     int shift = styleWidth > 0 ? (styleAlign == "left" ? 0 : styleAlign == "right" ? spare : spare / 2) : 0;
     using (var picture = new Bitmap(width, total, PixelFormat.Format32bppPArgb))
@@ -1663,14 +1690,29 @@ public static class Sign {
         using (var fill = new SolidBrush(styleBg)) g.FillPath(fill, path);
         if (styleBorder.A > 0) using (var line = new Pen(styleBorder, Math.Max(1, S(1)))) g.DrawPath(line, path);
       }
-      float cx = body.X + pad + dot / 2f + shift, cy = body.Y + height / 2f;
+      pipButton = Rectangle.Empty;
+      float leftStart = body.X + pad;
+      if (active) {
+        // PiP toggle lives on the far left, physically separated from the Stop button on the far right.
+        var pipRect = new RectangleF(body.X + H(5), body.Y + H(6), pipBtnW, height - H(12));
+        using (var pPath = Round(pipRect, H(6))) using (var pFill = new SolidBrush(pipEnabled ? Color.FromArgb(180, styleDot) : styleStopBg)) g.FillPath(pFill, pPath);
+        float rx = pipRect.X + pipRect.Width * 0.24f, ry = pipRect.Y + pipRect.Height * 0.24f;
+        float rw = pipRect.Width * 0.52f, rh = pipRect.Height * 0.52f;
+        using (var pen = new Pen(styleStopText, Math.Max(1, S(1.2)))) {
+          g.DrawRectangle(pen, rx, ry, rw, rh);
+          using (var mini = new SolidBrush(styleStopText)) g.FillRectangle(mini, rx + rw * 0.45f, ry + rh * 0.45f, rw * 0.45f, rh * 0.45f);
+        }
+        pipButton = Rectangle.Round(pipRect);
+        leftStart = pipRect.Right + pipGap;
+      }
+      float cx = leftStart + dot / 2f + shift, cy = body.Y + height / 2f;
       if (active) {
         // A slow breath around the dot: something is happening, without anything flashing.
         double b = (Math.Sin(phase) + 1) / 2; float halo = dot / 2f + H(2) + (float)(b * H(4));
         using (var ring = new SolidBrush(Color.FromArgb((int)(70 * (1 - b) + 20), styleDot))) g.FillEllipse(ring, cx - halo, cy - halo, halo * 2, halo * 2);
       }
       using (var core = new SolidBrush(active ? styleDot : Color.FromArgb(150, 155, 165))) g.FillEllipse(core, cx - dot / 2f, cy - dot / 2f, dot, dot);
-      float x = body.X + pad + dot + gap + shift;
+      float x = leftStart + dot + gap + shift;
       using (var white = new SolidBrush(styleText)) g.DrawString(active ? name : stoppedText, mainFont, white, x, cy - nameSize.Height / 2f, StringFormat.GenericTypographic);
       button = Rectangle.Empty;
       if (active) {
@@ -1761,21 +1803,29 @@ public static class Sign {
       scale = GetDpiForSystem() / 96.0;
       ApplyStyle(null);
       capsule = new Layer { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, TopMost = true, ShowInTaskbar = false, Cursor = Cursors.Hand };
-      capsule.MouseUp += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left && button.Contains(e.Location)) Halt(); };
+      capsule.MouseUp += delegate(object sender, MouseEventArgs e) {
+        if (e.Button != MouseButtons.Left) return;
+        if (button.Contains(e.Location)) Halt();
+        else if (pipButton.Contains(e.Location)) TogglePip();
+      };
       glow = new Layer { Through = true, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, ShowInTaskbar = false };
       pointer = new Layer { Through = true, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, ShowInTaskbar = false };
-      var made = capsule.Handle; made = glow.Handle; made = pointer.Handle;
-      DisableTransitions(capsule.Handle); DisableTransitions(glow.Handle); DisableTransitions(pointer.Handle);
-      // WDA_EXCLUDEFROMCAPTURE: the agent's screenshots of the screen do not show the sign over what the agent is looking at.
+      pipForm = new Layer { Through = true, FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, TopMost = true, ShowInTaskbar = false };
+      var made = capsule.Handle; made = glow.Handle; made = pointer.Handle; made = pipForm.Handle;
+      DisableTransitions(capsule.Handle); DisableTransitions(glow.Handle); DisableTransitions(pointer.Handle); DisableTransitions(pipForm.Handle);
+      // WDA_EXCLUDEFROMCAPTURE: the agent's screenshots of the screen do not show the sign or PiP thumbnail.
       captureExcluded = SetWindowDisplayAffinity(capsule.Handle, 0x11); SetWindowDisplayAffinity(glow.Handle, 0x11); SetWindowDisplayAffinity(pointer.Handle, 0x11);
+      pipCaptureExcluded = SetWindowDisplayAffinity(pipForm.Handle, 0x11);
       follow = new System.Windows.Forms.Timer { Interval = 150 };
-      follow.Tick += delegate { try { Follow(); } catch { } };
+      follow.Tick += delegate { try { Follow(); UpdatePip(); } catch { } };
       breathe = new System.Windows.Forms.Timer { Interval = 50 };
       breathe.Tick += delegate { if (!active) return; phase += 0.12; try { DrawCapsule(); } catch { } };
       fade = new System.Windows.Forms.Timer { Interval = 2500 };
       fade.Tick += delegate { fade.Stop(); if (!active) { capsule.Hide(); follow.Stop(); breathe.Stop(); } };
       pointerFade = new System.Windows.Forms.Timer { Interval = 5000 };
       pointerFade.Tick += delegate { pointerFade.Stop(); HidePointer(); };
+      pipFade = new System.Windows.Forms.Timer { Interval = 35 };
+      pipFade.Tick += delegate { try { RenderPipFrame(); } catch { } };
       hook = Keys;
       SetWindowsHookEx(13, hook, GetModuleHandle(null), 0);
     } finally { ready.Set(); }
@@ -1814,6 +1864,147 @@ public static class Sign {
       Follow();
     });
   }
+  static void UnregisterPipThumb() {
+    if (pipThumb != IntPtr.Zero) {
+      try { DwmUnregisterThumbnail(pipThumb); } catch { }
+      pipThumb = IntPtr.Zero;
+      pipThumbSource = IntPtr.Zero;
+    }
+  }
+  static Rectangle PipBounds() {
+    var area = Screen.PrimaryScreen.WorkingArea;
+    int w = Math.Max(160, Math.Min(640, S(pipWidth)));
+    int h = Math.Max(100, Math.Min(420, S(pipHeight)));
+    int margin = S(16);
+    if (pipPosition == "top-left") return new Rectangle(area.Left + margin, area.Top + margin + H(50), w, h);
+    if (pipPosition == "top-right") return new Rectangle(area.Right - w - margin, area.Top + margin + H(50), w, h);
+    if (pipPosition == "bottom-left") return new Rectangle(area.Left + margin, area.Bottom - h - margin, w, h);
+    return new Rectangle(area.Right - w - margin, area.Bottom - h - margin, w, h);
+  }
+  static void TogglePip() {
+    pipEnabled = !pipEnabled;
+    DrawCapsule();
+    UpdatePip();
+    Emit("{\"event\":\"pip\",\"enabled\":" + (pipEnabled ? "true" : "false") + "}");
+  }
+  static void RenderPipFrame() {
+    if (pipForm == null || !pipEnabled || !active) { if (pipFade != null) pipFade.Stop(); return; }
+    var bounds = PipBounds();
+    long age = pipHasClick ? Environment.TickCount - pipClickTick : 99999;
+    bool animating = pipHasClick && age >= 0 && age < 500;
+    using (var picture = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb))
+    using (var g = Graphics.FromImage(picture)) {
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var bg = new SolidBrush(Color.FromArgb(225, 22, 24, 30)))
+      using (var path = Round(new RectangleF(0, 0, bounds.Width - 1, bounds.Height - 1), S(8))) {
+        g.FillPath(bg, path);
+        if (pipLastFrame != null) {
+          float sx = (float)(bounds.Width - 4) / Math.Max(1, pipLastFrame.Width);
+          float sy = (float)(bounds.Height - 4) / Math.Max(1, pipLastFrame.Height);
+          float k = Math.Min(sx, sy);
+          float dw = pipLastFrame.Width * k, dh = pipLastFrame.Height * k;
+          float dx = (bounds.Width - dw) / 2f, dy = (bounds.Height - dh) / 2f;
+          g.DrawImage(pipLastFrame, dx, dy, dw, dh);
+          if (animating) {
+            float t = age / 500f;
+            float rx = dx + pipClickX * dw, ry = dy + pipClickY * dh;
+            float radius = S(6) + t * S(18);
+            int alpha = (int)Math.Max(0, 220 * (1 - t));
+            using (var ring = new Pen(Color.FromArgb(alpha, Blue), Math.Max(2, S(2)))) g.DrawEllipse(ring, rx - radius, ry - radius, radius * 2, radius * 2);
+          }
+        }
+        using (var border = new Pen(Color.FromArgb(140, 117, 161, 218), Math.Max(1, S(1)))) g.DrawPath(border, path);
+      }
+      pipForm.Alpha = (byte)Math.Max(0, Math.Min(255, 255 * pipOpacity / 100));
+      pipForm.Put(picture, bounds.Location);
+    }
+    if (!pipForm.Visible) pipForm.Show();
+    SetWindowPos(pipForm.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+    if (!animating && pipFade != null) pipFade.Stop();
+  }
+  static void UpdatePip() {
+    if (pipForm == null) return;
+    if (!pipEnabled || !active) {
+      UnregisterPipThumb();
+      if (pipFade != null) pipFade.Stop();
+      if (pipForm.Visible) pipForm.Hide();
+      pipMode = "hidden";
+      return;
+    }
+    var bounds = PipBounds();
+    // DwmRegisterThumbnail works only for live non-minimized windows; minimized (IsIconic) or windowless targets
+    // actively fall back to the latest captured PNG frame + 500ms fading click marker.
+    bool canDwm = target != IntPtr.Zero && IsWindow(target) && IsWindowVisible(target) && !IsIconic(target);
+    if (canDwm) {
+      if (pipThumb == IntPtr.Zero || pipThumbSource != target) {
+        UnregisterPipThumb();
+        IntPtr thumb;
+        if (DwmRegisterThumbnail(pipForm.Handle, target, out thumb) == 0 && thumb != IntPtr.Zero) {
+          pipThumb = thumb;
+          pipThumbSource = target;
+        }
+      }
+      if (pipThumb != IntPtr.Zero) {
+        if (pipFade != null) pipFade.Stop();
+        using (var bg = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb))
+        using (var g = Graphics.FromImage(bg)) {
+          using (var fill = new SolidBrush(Color.FromArgb(200, 22, 24, 30))) g.FillRectangle(fill, 0, 0, bounds.Width, bounds.Height);
+          pipForm.Alpha = (byte)Math.Max(0, Math.Min(255, 255 * pipOpacity / 100));
+          pipForm.Put(bg, bounds.Location);
+        }
+        if (!pipForm.Visible) pipForm.Show();
+        SetWindowPos(pipForm.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+        var props = new DWM_THUMBNAIL_PROPERTIES {
+          dwFlags = 0x1 | 0x4 | 0x8 | 0x10,
+          rcDestination = new RECT { L = 2, T = 2, R = bounds.Width - 2, B = bounds.Height - 2 },
+          opacity = (byte)Math.Max(0, Math.Min(255, 255 * pipOpacity / 100)),
+          fVisible = true,
+          fSourceClientAreaOnly = true
+        };
+        if (DwmUpdateThumbnailProperties(pipThumb, ref props) == 0) { pipMode = "dwm"; return; }
+        UnregisterPipThumb();
+      }
+    } else {
+      UnregisterPipThumb();
+    }
+    pipMode = "frame";
+    RenderPipFrame();
+  }
+  public static void ConfigurePip(bool enabled, int width, int height, int opacity, string position) {
+    OnUi(delegate {
+      pipEnabled = enabled;
+      pipWidth = Math.Max(160, Math.Min(640, width));
+      pipHeight = Math.Max(100, Math.Min(420, height));
+      pipOpacity = Math.Max(20, Math.Min(100, opacity));
+      if (position == "top-left" || position == "top-right" || position == "bottom-left" || position == "bottom-right") pipPosition = position;
+      if (capsule != null) DrawCapsule();
+      UpdatePip();
+    });
+  }
+  public static void PushPipFrame(string base64Png, bool hasClick, float clickX, float clickY) {
+    OnUi(delegate {
+      if (!string.IsNullOrEmpty(base64Png)) {
+        try {
+          byte[] bytes = Convert.FromBase64String(base64Png);
+          using (var ms = new MemoryStream(bytes))
+          using (var loaded = Image.FromStream(ms)) {
+            if (pipLastFrame != null) pipLastFrame.Dispose();
+            pipLastFrame = new Bitmap(loaded);
+          }
+        } catch { }
+      }
+      if (hasClick) {
+        pipHasClick = true;
+        pipClickX = Math.Max(0f, Math.Min(1f, clickX));
+        pipClickY = Math.Max(0f, Math.Min(1f, clickY));
+        pipClickTick = Environment.TickCount;
+        if (pipFade != null && pipEnabled && active && pipMode == "frame") pipFade.Start();
+      }
+      if (pipEnabled && active && (pipMode == "frame" || target == IntPtr.Zero || IsIconic(target))) {
+        UpdatePip();
+      }
+    });
+  }
   public static bool IsCaptureExcluded() { return captureExcluded; }
   public static void HideForCapture() {
     if (capsule != null) {
@@ -1821,9 +2012,11 @@ public static class Sign {
         hidCapsule = capsule.Visible;
         hidGlow = glow != null && glow.Visible;
         hidPointer = pointer != null && pointer.Visible;
+        hidPip = pipForm != null && pipForm.Visible;
         if (hidCapsule) capsule.Hide();
         if (hidGlow) glow.Hide();
         if (hidPointer) pointer.Hide();
+        if (hidPip) pipForm.Hide();
       });
     }
     try {
@@ -1847,13 +2040,14 @@ public static class Sign {
         if (hidCapsule) capsule.Show();
         if (hidGlow && glow != null) glow.Show();
         if (hidPointer && pointer != null) pointer.Show();
-        hidCapsule = false; hidGlow = false; hidPointer = false;
+        if (hidPip && pipForm != null) pipForm.Show();
+        hidCapsule = false; hidGlow = false; hidPointer = false; hidPip = false;
       });
     }
   }
   public static void Hide() {
     if (capsule == null) return;
-    OnUi(delegate { if (!active) return; active = false; FollowPointer(); HidePointer(); Follow(); capsule.Hide(); follow.Stop(); breathe.Stop(); });
+    OnUi(delegate { if (!active) return; active = false; UnregisterPipThumb(); if (pipFade != null) pipFade.Stop(); if (pipForm != null) pipForm.Hide(); pipMode = "hidden"; FollowPointer(); HidePointer(); Follow(); capsule.Hide(); follow.Stop(); breathe.Stop(); });
   }
 }
 '@
@@ -2214,6 +2408,17 @@ function Run($op, $a) {
     'rmove' { [Desk]::RealMove([int]$a.x, [int]$a.y); return @{} }
     'rclose' { [Desk]::RealClose(); return @{} }
     'sign' { return Sign $a }
+    'pip' {
+      if ($script:signLoaded) {
+        if ($null -ne $a.enabled) {
+          [Sign]::ConfigurePip([bool]$a.enabled, [int]$(if ($null -ne $a.width) { $a.width } else { 280 }), [int]$(if ($null -ne $a.height) { $a.height } else { 170 }), [int]$(if ($null -ne $a.opacity) { $a.opacity } else { 92 }), [string]$(if ($null -ne $a.position) { $a.position } else { 'bottom-right' }))
+        }
+        if ($null -ne $a.image -or $null -ne $a.clickX) {
+          [Sign]::PushPipFrame([string]$a.image, ($null -ne $a.clickX -and $null -ne $a.clickY), [float]$(if ($null -ne $a.clickX) { $a.clickX } else { 0 }), [float]$(if ($null -ne $a.clickY) { $a.clickY } else { 0 }))
+        }
+      }
+      return @{}
+    }
     'status' { return SignStatus }
     'sheet' { return [Desk]::Sheet([string[]]@($a.files), [string[]]@($a.labels), [string]$a.file, [int]$a.columns, [int]$a.tile) }
     'notifications' { return Notifications }
