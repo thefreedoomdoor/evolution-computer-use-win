@@ -588,5 +588,14 @@ test('audit enriches result and audit-live detail with ms, error code, and polic
   audit.record(entry({ tool: 'page_read', action: 'page_read', ok: true, result: 'secret text', ms: 15 }));
   const second = dayRows(s.root, NOON).at(-1)!;
   assert.equal(second.result, '‹内容已隐去 11 字，不入审计›');
+
+  // Successful desktop uia and procedure_run results may contain page/control tokens: redact them too.
+  audit.record(entry({ tool: 'desktop', action: 'uia', ok: true, result: 'V07-TOKEN-8842', ms: 20 }));
+  assert.equal(dayRows(s.root, NOON).at(-1)!.result, '‹内容已隐去 14 字，不入审计›');
+  audit.record(entry({ tool: 'procedure_run', action: 'procedure_run', ok: true, result: '{"values":{"token":"V07-TOKEN-8842"}}', ms: 469 }));
+  assert.equal(dayRows(s.root, NOON).at(-1)!.result, '‹内容已隐去 37 字，不入审计›');
+  // Failed procedure_run keeps error diagnostics and tags for debugging.
+  audit.record(entry({ tool: 'procedure_run', action: 'procedure_run', ok: false, result: '找不到按钮', ms: 53, code: 'DESKTOP_STOPPED' }));
+  assert.equal(dayRows(s.root, NOON).at(-1)!.result, '[DESKTOP_STOPPED · 53ms] 找不到按钮');
   audit.close();
 });

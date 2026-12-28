@@ -1,5 +1,5 @@
 import type { Image } from '../shared/image.ts';
-import { errorText } from '../shared/faults.ts';
+import { errorText, extractErrorCode } from '../shared/faults.ts';
 import type { AuditSink } from '../audit.ts';
 import type { Recording } from './recording.ts';
 
@@ -45,12 +45,6 @@ export function createTurns<I extends { action: string }>(deps: {
     hideTimer.unref?.();
   }
   function quiet(): void { if (hideTimer) { clearTimeout(hideTimer); hideTimer = undefined; } }
-
-  function extractErrorCode(error: unknown): string | undefined {
-    const raw = error instanceof Error ? `${(error as { code?: unknown }).code ?? ''} ${error.message}` : String(error);
-    const match = /\b(DESKTOP_BUSY|POLICY_CEILING_EXCEEDED|MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND|L3_SECURE_DESKTOP|CLIPBOARD_BUSY|ELEVATED|BROWSER_RUNTIME_[A-Z_]+)\b/.exec(raw);
-    return match?.[1];
-  }
 
   /**
    * 记一条审计：这一步叫什么、参数、成没成、耗时、错误码与结果，原因由 agent 给（没有的话审计会去读思考）。

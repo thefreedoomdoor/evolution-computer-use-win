@@ -417,14 +417,30 @@ export function createDesktop(deps: {
       await pause(POLL_MS);
     }
   }
-  async function adopt(entry: Listed, app: string, said: string): Promise<DesktopResult> {
+  async function observeBound(chosen: Listed, name: string, told: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
+    if (observe === 'none') {
+      return { text: `${told}已绑定窗口「${chosen.title || name}」。` };
+    }
+    if (observe === 'delta') {
+      try {
+        const data = await call('uia', { hwnd: chosen.hwnd, op: 'list', max: 200 });
+        lastUia = { hwnd: chosen.hwnd, controls: parseUiaElements(data.uia) };
+        return { text: `${told}${uiaListText(data.uia, chosen.title || name)}` };
+      } catch (error) {
+        return { text: `${told}已绑定窗口「${chosen.title || name}」（delta 读取失败：${errorText(error)}；请用 desktop shot）。` };
+      }
+    }
+    return shot(told);
+  }
+  async function adopt(entry: Listed, app: string, said: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
     if (window?.pid !== entry.pid) known = undefined;
-    window = { hwnd: entry.hwnd, pid: entry.pid, app, title: entry.title };
+    window = { hwnd: entry.hwnd, pid: entry.pid, app, exe: entry.exe, title: entry.title };
     view = undefined;
     registerOpened(entry.hwnd);
+    if (observe === 'none' || observe === 'delta') return observeBound(entry, app, said, observe);
     return shot(said);
   }
-  async function launchPath(path: string): Promise<DesktopResult> {
+  async function launchPath(path: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
     const before = new Set((await list()).windows.map(entry => entry.hwnd));
     ensureBaselineFrom(before);
     const front = (await list()).foreground;
@@ -433,9 +449,11 @@ export function createDesktop(deps: {
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`启动了 ${path}，但 ${appearMs / 1000} 秒内没有出现窗口`);
     await giveBack(front);
-    return adopt(entry, exe || path, `已启动 ${path}（窗口：${entry.title}）；看截图确认。`);
+    const label = exe || path;
+    const said = observe === 'none' || observe === 'delta' ? `已启动 ${path}；` : `已启动 ${path}（窗口：${entry.title}）；看截图确认。`;
+    return adopt(entry, label, said, observe);
   }
-  async function openDocument(file: string): Promise<DesktopResult> {
+  async function openDocument(file: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
     if (!existsSync(file)) throw new Error(`要打开的文档不存在：${file}`);
     const snapshot = await list();
     const before = new Set(snapshot.windows.map(entry => entry.hwnd));
@@ -448,14 +466,14 @@ export function createDesktop(deps: {
       const entry = await waitFresh(before);
       if (!entry) throw new Error(`用内置查看器打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
       await giveBack(front);
-      const adopted = await adopt(entry, '文档', `系统没有为 ${file} 关联默认程序（warning），已用插件内置查看器打开（窗口：${entry.title}）；看截图确认。`);
+      const adopted = await adopt(entry, '文档', `系统没有为 ${file} 关联默认程序（warning），已用插件内置查看器打开（窗口：${entry.title}）；看截图确认。`, observe);
       return { ...adopted, warning: `系统没有为 ${file} 关联默认程序；已用插件内置查看器完成打开/关闭。` };
     }
     await call('openfile', { file });
     const entry = await waitFresh(before);
     if (!entry) throw new Error(`用默认程序打开了 ${file}，但 ${appearMs / 1000} 秒内没有出现窗口`);
     await giveBack(front);
-    return adopt(entry, '文档', `已用默认程序打开 ${file}（窗口：${entry.title}）；看截图确认。`);
+    return adopt(entry, '文档', `已用默认程序打开 ${file}（窗口：${entry.title}）；看截图确认。`, observe);
   }
   async function closeWindow(): Promise<DesktopResult> {
     const open = current();
@@ -472,8 +490,8 @@ export function createDesktop(deps: {
     return { text: `已关闭 ${open.app} 的窗口。` };
   }
   async function open(app?: string, url?: string, path?: string, file?: string, observe?: DesktopInput['observe']): Promise<DesktopResult> {
-    if (path?.trim()) return launchPath(path.trim());
-    if (file?.trim()) return openDocument(file.trim());
+    if (path?.trim()) return launchPath(path.trim(), observe);
+    if (file?.trim()) return openDocument(file.trim(), observe);
     // 用户自己的 Edge/Chrome 无法从后台窗口输入（Chromium 丢弃投递的按键），ShellExecute 又会把它带到前台。
     // 所以网址交给插件内置的 Chromium 无头浏览器（CDP 驱动）：默认没有桌面窗口，用户不动鼠标、不丢焦点。
     if (url?.trim()) {
@@ -533,19 +551,7 @@ export function createDesktop(deps: {
     window = { hwnd: chosen.hwnd, pid: chosen.pid, app: name, exe: chosen.exe, title: chosen.title };
     view = undefined;
     registerOpened(chosen.hwnd);
-    if (observe === 'none') {
-      return { text: `${told}已绑定窗口「${chosen.title || name}」。` };
-    }
-    if (observe === 'delta') {
-      try {
-        const data = await call('uia', { hwnd: chosen.hwnd, op: 'list', max: 200 });
-        lastUia = { hwnd: chosen.hwnd, controls: parseUiaElements(data.uia) };
-        return { text: `${told}${uiaListText(data.uia, chosen.title || name)}` };
-      } catch (error) {
-        return { text: `${told}已绑定窗口「${chosen.title || name}」（delta 读取失败：${errorText(error)}；请用 desktop shot）。` };
-      }
-    }
-    return shot(told);
+    return observeBound(chosen, name, told, observe);
   }
 
   // The sign: a banner the program words (never the agent's text) and a frame around the window the agent is on, while the agent acts.

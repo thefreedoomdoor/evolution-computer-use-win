@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
-import { Faults, errorText } from './shared/faults.ts';
+import { Faults, errorText, extractErrorCode } from './shared/faults.ts';
 import { createBrowser, type Browser } from './browser/browser.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
@@ -1094,12 +1094,15 @@ export function createComputerUse(options: ComputerUseOptions) {
    * 工具层的一条审计：page_*、computer_use、procedure_*、inbox_read、desktop_mode 都是 agent 在用户这边做的事。
    * desktop 自己的每一步在动作层已经记过（turns 里），这里不重复。
    */
-  function auditedTool(name: string, args: Record<string, unknown>, ok: boolean, text: string): void {
+  function auditedTool(name: string, args: Record<string, unknown>, ok: boolean, text: string, ms: number, error?: unknown): void {
     if (name === 'desktop') return;
     try {
+      const code = ok ? (text.includes('检测到急停（desktop-stopped）') ? 'DESKTOP_STOPPED' : undefined) : extractErrorCode(error ?? text);
       audit.record({
         at: new Date(), tool: name, action: toolPhrase(name, args), app: '', ok, result: text,
         reason: typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined,
+        ms,
+        ...(code ? { code } : {}),
       });
     } catch { /* 审计坏了也不能弄坏一次工具调用 */ }
   }
@@ -1163,12 +1166,14 @@ export function createComputerUse(options: ComputerUseOptions) {
         }
       };
       let result: ToolResult;
+      const startedAt = Date.now();
       try { result = isPageTool ? await runPageSerialized(runTool) : await runTool(); }
       catch (error) {
-        auditedTool(name, asked, false, errorText(error));
-        throw new Error(errorText(error) + asides(), { cause: error });
+        const msg = errorText(error);
+        auditedTool(name, asked, false, msg, Date.now() - startedAt, error);
+        throw new Error(msg + asides(), { cause: error });
       }
-      auditedTool(name, asked, true, result.text);
+      auditedTool(name, asked, true, result.text, Date.now() - startedAt);
       pushPipFromResult(name, asked, result);
       return { ...result, text: result.text + asides() };
     },

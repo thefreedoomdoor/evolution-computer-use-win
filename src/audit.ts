@@ -113,13 +113,15 @@ function concealText(text: string | undefined): string {
   return `‹已隐去 ${[...text].length} 字›`;
 }
 
-/** Tools whose result is page/message content: the log keeps a marker instead of the text. */
-const CONTENT_TOOLS = new Set(['page_read', 'page_eval', 'inbox_read']);
+/** Tools whose successful result carries page/control/message content: the log keeps a marker instead of the text. */
+const CONTENT_TOOLS = new Set(['page_read', 'page_eval', 'inbox_read', 'procedure_run']);
 
-/** A read of a page, the inbox or the clipboard (and eval output) carries content; the audit keeps the fact, not it. */
-function concealResult(tool: string, action: string, result: string): string {
+/** A read of a page, the inbox, the clipboard, UIA text, or procedure values carries content; the audit keeps the fact, not it. */
+function concealResult(tool: string, action: string, result: string, ok: boolean): string {
   if (!result) return result;
-  if (CONTENT_TOOLS.has(tool) || (tool === 'desktop' && action === 'clipboard')) {
+  const isSensitiveAction = tool === 'desktop' && (action === 'clipboard' || (action === 'uia' && ok));
+  const isSensitiveTool = CONTENT_TOOLS.has(tool) && (tool !== 'procedure_run' || ok);
+  if (isSensitiveTool || isSensitiveAction) {
     return `‹内容已隐去 ${[...result].length} 字，不入审计›`;
   }
   return result.length > RESULT_CHARS ? `${result.slice(0, RESULT_CHARS)}…` : result;
@@ -683,7 +685,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
           typeof entry.ms === 'number' && Number.isFinite(entry.ms) && entry.ms >= 0 ? `${Math.round(entry.ms)}ms` : '',
         ].filter(Boolean);
         const tagText = tags.length ? `[${tags.join(' · ')}]` : '';
-        const concealed = concealResult(entry.tool, entry.action, entry.result);
+        const concealed = concealResult(entry.tool, entry.action, entry.result, entry.ok === true);
         const result = tagText && !concealed.startsWith('‹内容已隐去')
           ? `${tagText}${concealed ? ` ${concealed}` : ''}`
           : concealed;

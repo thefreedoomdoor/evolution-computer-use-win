@@ -357,3 +357,28 @@ test('a tiny window carrying the same title does not win over the program main w
   });
   assert.match((await alone.desktop.act({ action: 'open', app: 'QQ' })).text, /这个窗口只有 160×28，很小：程序常留着同名的辅助窗口，这里可能不是主窗口/);
 });
+
+test('open with path honors observe=none and observe=delta with zero screenshots', async () => {
+  const launched = { hwnd: 555, pid: 99, exe: 'Demo.exe', title: 'EVOCU Demo Window', minimized: false, width: 640, height: 480 };
+  let didLaunch = false;
+  const s = setup([], {
+    windows: () => ({ windows: didLaunch ? [launched] : [], foreground: 0 }),
+    launch: () => { didLaunch = true; return {}; },
+    uia: () => ({ uia: { elements: [{ ref: '1', role: 'Edit', name: 'Token', value: '' }] } }),
+  });
+  const deltaRes = await s.desktop.act({ action: 'open', path: 'C:\\demo\\Demo.exe', observe: 'delta' });
+  assert.equal(deltaRes.image, undefined, 'observe=delta must return 0 screenshots');
+  assert.match(deltaRes.text, /已启动 C:\\demo\\Demo\.exe；/);
+  assert.match(deltaRes.text, /Edit "Token"/);
+  assert.equal(s.calls.some(([op]) => op === 'shot'), false, 'must not call shot when observe=delta');
+
+  didLaunch = false;
+  const s2 = setup([], {
+    windows: () => ({ windows: didLaunch ? [launched] : [], foreground: 0 }),
+    launch: () => { didLaunch = true; return {}; },
+  });
+  const noneRes = await s2.desktop.act({ action: 'open', path: 'C:\\demo\\Demo.exe', observe: 'none' });
+  assert.equal(noneRes.image, undefined, 'observe=none must return 0 screenshots');
+  assert.equal(noneRes.text, '已启动 C:\\demo\\Demo.exe；已绑定窗口「EVOCU Demo Window」。');
+  assert.equal(s2.calls.some(([op]) => op === 'shot'), false);
+});
