@@ -2,6 +2,39 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.8.0 (2026-12-30)
+
+### Added — 自进化引擎 2.0（P0）
+- **Procedure 污点门禁与草稿审阅**（`src/procedures/taint.ts`、`src/tools.ts`、`src/procedures/library.ts`、`plugin/lib/routes.js`、`plugin/lib/client.js`）：
+  - 会话读取过不受信任的网页（`page_open`/`page_read`/`page_delta`/`page_shot`/`page_eval`/`page_batch`，按 origin 记，`EVOCU_TRUSTED_ORIGINS` 可白名单）或桌面内容（`uia list/getText`、`shot`、`zoom`、`inspect`/`inspect_window`、`clipboard get`、OCR 读）即标脏。
+  - 脏会话调用 `procedure_save` 保存含 `desktop/mixed`、`outward:true` 或 `script` 的操作时自动落为草稿（`draft: true` + `draftNote`），代理不能自清；`procedure_run`、`routines`、旧版本回退都跳过草稿；`computer_use` 目录标注「草稿，待审阅，不能回放」。`EVOCU_PROCEDURE_TAINT=0` 可关。
+  - 设置页新增「操作审阅」标签页：列出草稿、草稿原因与逐步 diff，可「批准」（清除草稿并可回放）或「拒绝」（删掉这版草稿并恢复上一版非草稿），带文件 revision 乐观锁（409）。
+- **保存时选择器体检（Selector Linter）与 `testId` 锚点**（`src/procedures/lint.ts`、`src/procedures/format.ts`、`src/browser/pageLib.ts`）：
+  - 保存时确定性检查哈希 class（CSS-in-JS / CSS Modules / Tailwind 任意值）、过深 `nth-child`/层级、只有 css 的脆弱锚点，在 `procedure_save` 结果里给出警告并引导改用 `role+name`、`text` 或 `testId`。
+  - 锚点新增 `testId`（精确匹配 `data-testid`）；`pageLib` 版本升到 3。
+- **流程内人工盲接管（`handoff` 步骤）**（`src/procedures/handoff.ts`、`src/procedures/run.ts`、`src/computer.ts`、`plugin/lib/routes.js`、`plugin/lib/client.js`）：
+  - 步骤 `{ handoff: { prompt, timeoutSeconds?, verify? } }`（网页/桌面/混合均支持）。跑到时暂停：写 `<dataDir>/handoff.json`，设置页显示「等待你手动操作」横幅与「继续/取消」，`handoff-control.json` 跨进程回传；超 `timeoutSeconds`（默认 600，最大 3600）失败 `HANDOFF_TIMEOUT`，取消 `HANDOFF_CANCELLED`，用户继续后做只读校验（网页 `text/url/anchor`，桌面 UIA 控件文字）再恢复，校验失败 `HANDOFF_VERIFY_FAILED`。
+  - 隐私态：等待期间除 `computer_use` 外的工具一律抛 `HANDOFF_ACTIVE`，审计不写截图、浮窗隐藏、会话空闲清理暂停。
+
+### Added — 桌面感知（P0）
+- **零依赖 WinRT OCR**（`src/desktop/win32.ps1`、`src/desktop/desktop.ts`、`src/desktop/screen.ts`、`src/desktop/session.ts`、`src/desktop/inspect.ts`、`src/tools.ts`）：
+  - helper 新增 `ocr`（Windows.Media.Ocr，无第三方依赖；无语言包/异常分别返回 `OCR_NO_LANGUAGE_PACK` / `OCR_UNAVAILABLE`，不伪造坐标）与 `winstate`。
+  - `desktop` 新增 `action=locate_text`（`text` 查文字，省略只出紧凑文字布局）与 `action=click_text`（`match` 选第几个匹配），`shot` 可加 `ocr:true` 返回文字布局（0 图）；`inspect_window` 对无控件树窗口给出 OCR 可用/不可用指引。
+- **桌面语义锚点与过期状态拒绝**（`src/procedures/format.ts`、`src/procedures/run.ts`、`src/desktop/desktop.ts`、`src/desktop/batch.ts`）：
+  - 桌面 `click`/`type` 步骤可写 `anchor: { automationId?, controlType?, name?, text? }`：回放时优先 UIA（automationId > controlType+name > name）→ OCR 文本 → 存档坐标；锚点未命中用坐标时在结果里写 `anchor-miss` 自愈线索；`strictAnchor: true` 缺失时失败 `DESKTOP_ANCHOR_MISS`。
+  - `batch` 与桌面回放开始抓窗口基线（`winstate`），每个动作前比对 hwnd/标题/exe/尺寸（容忍 8px 或 2%），突变立即停在第 N 步并报 `DESKTOP_STATE_CHANGED`；`open` 后重建基线；仅对 `desktop` 单窗口生效。
+
+### Added — 冷启动与浏览器来源（P1）
+- **下载器镜像源与 Range 断点续传**（`scripts/fetch-chromium.mjs`）：`EVOCU_CHROMIUM_MIRROR` → npmmirror 镜像 → 官方源依次尝试，每个源都校验固定 SHA-256；断线后续传带 `Range: bytes=N-`（206 追加 / 200 重写 / 416 收尾），保留 30 秒停顿超时与最多 3 次重试。
+- **浏览器来源选择（仿 DSH「完全权限」风险弹窗）与只读单标签桥接**（`src/browser/browser.ts`、`src/browser/bridge.ts`、`plugin/lib/routes.js`、`plugin/lib/client.js`）：
+  - 设置页「浏览器来源」可在「专用浏览器（内置 Chromium）」与「系统默认浏览器（只读桥接）」之间切换；切到系统默认浏览器前弹出风险确认框（标题「允许读取你的日常浏览器？」+ 4 条风险要点），确认后写 `browser-ui.json` 的 `source`/`bridgeConsent`。
+  - 只读桥接复用用户自己用调试端口启动的浏览器（默认 9222，127.0.0.1），只绑定一个标签页；只允许 `page_read`/`page_brief`/`page_location`/`page_extract`/`page_wait`/`page_shot`/`page_delta`，写操作一律 `BRIDGE_READ_ONLY`；不启动/不改用户浏览器 profile。`/browser/bridge/tabs|select|disconnect` 路由管理端口与标签页。
+  - 专用浏览器下可勾选「临时借用本机 Edge/Chrome（独立 profile）」（`systemFallback`，仅内置缺失时生效）。
+- **DSH 冲突检测**（`plugin/lib/routes.js`、`plugin/lib/client.js`）：读 profile 的 `package.json`/`cordis.patch.yml` 识别其他电脑操控插件（`conflicts`），设置页卡片可一键「停用本插件」（桌面模式写 off）并给出停用对方插件的步骤。
+- **EvoCU-Bench 公开基准**（`src/shared/benchMetrics.ts`、`bench/evocu-bench/*`）：题目结果新增工具返回负载 `responseChars` 与 `responseTokensEst`（字符/4 的确定性估算）及汇总均值；新增 `bench/evocu-bench/RESULTS.md` 与 README 基准章节；新增 `npm run bench`（手动 workflow）。
+
+### Fixed
+- `scripts/build-installer.ps1` 的中文输出在控制台代码页 936 下仍是 GBK 的问题（v0.7.1 已修，此处补记）；`win32.ps1` 新增 OCR/WinState 后重建 `scripts/native/wcu-win32-netfx.dll` 与 manifest 哈希。
 ## 0.7.1 (2026-12-30)
 
 ### Added

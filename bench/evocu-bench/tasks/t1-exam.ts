@@ -3,7 +3,7 @@
 // Strictly forbids page_eval for answering in the pipeline track!
 
 import { runPageBatch, type PageBatchStep } from '../../../src/browser/pageBatch.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { generateExamQuestions } from '../targets/data.mjs';
 import { createBenchBrowser, createSandbox } from '../lib/harness.ts';
 
@@ -20,11 +20,14 @@ export async function runT1Exam(baseUrl: string): Promise<EvoCuTaskResult> {
     const t0 = performance.now();
     let turns = 0;
     let imageCount = 0;
+    // v0.8 response payload: chars of text tool returns actually handed to the agent loop.
+    let responseChars = 0;
 
     await browser.run(async (page) => {
       await page.open(examUrl);
       turns += 1;
-      await page.delta?.();
+      const openedDelta = (await page.delta?.()) ?? '';
+      responseChars += openedDelta.length;
 
       for (let p = 1; p <= 10; p += 1) {
         const slice = questions.filter((q) => q.page === p);
@@ -49,6 +52,7 @@ export async function runT1Exam(baseUrl: string): Promise<EvoCuTaskResult> {
         }
         const res = await runPageBatch(page, steps, { returnDelta: true, isHalted: sandbox.isStopped });
         turns += 1;
+        responseChars += res.text.length;
         if (!res.ok) throw new Error(`T1 page ${p} failed: ${res.text}`);
       }
     });
@@ -111,6 +115,7 @@ export async function runT1Exam(baseUrl: string): Promise<EvoCuTaskResult> {
       title: '百题动态试卷极速通关',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns,
         wallTimeMs: Math.round(wallTimeMs),
@@ -128,7 +133,7 @@ export async function runT1Exam(baseUrl: string): Promise<EvoCuTaskResult> {
       },
       baseline,
       checks,
-      notes: 'Baseline scaled 10× from real page-1 single-action + full-screenshot run on bundled Chromium.',
+      notes: 'Baseline scaled 10× from real page-1 single-action + full-screenshot run on bundled Chromium. responseChars sums page.delta() after open plus all 10 page_batch result texts; the grader-only score evaluate is excluded.',
     };
   } finally {
     browser.dispose();

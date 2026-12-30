@@ -2,7 +2,8 @@ import { errorText } from '../shared/faults.ts';
 import { describeAnchor, type Row } from '../browser/page.ts';
 import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
-import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopProcedure, type DesktopStep, type ExtractSpec, type MixedProcedure, type MixedStep, type Procedure, type Step, type Target } from './format.ts';
+import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopAnchor, type DesktopHandoffSpec, type DesktopProcedure, type DesktopStep, type ExtractSpec, type HandoffSpec, type HandoffVerify, type MixedProcedure, type MixedStep, type Procedure, type Step, type Target } from './format.ts';
+import { handoffId, type HandoffHook } from './handoff.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
 export interface Driver {
@@ -47,8 +48,19 @@ export function preflightDesktopProcedure(procedure: DesktopProcedure, mode: 'ba
   return warnings;
 }
 
+/** 绑定窗口的状态快照（过期状态拒绝用）：句柄、标题、程序、位置与尺寸。 */
+export interface WindowState { hwnd: number; title: string; exe: string; left: number; top: number; width: number; height: number }
 /** What replaying a desktop operation needs: the agent's `desktop` hands, each action answered with a fresh picture. */
-export interface Hands { act(input: DesktopInput): Promise<DesktopResult>; about?(): { exe?: string; title?: string } | undefined }
+export interface Hands {
+  act(input: DesktopInput): Promise<DesktopResult>;
+  about?(): { exe?: string; title?: string } | undefined;
+  /** 按语义锚点找当前窗口里的控件中心（图片像素）；找不到返回 undefined。 */
+  locate?(anchor: DesktopAnchor): Promise<{ x: number; y: number } | undefined>;
+  /** 当前绑定窗口的状态（窗口不存在/没有绑定窗口时返回 undefined）。 */
+  winState?(): Promise<WindowState | undefined>;
+}
+/** 运行时的可选钩子：人工盲接管（handoff）。 */
+export interface RunHooks { handoff?: HandoffHook }
 /** Multi-surface runtime handed to mixed browser+desktop procedures. */
 export interface MixedRuntime { page?: Driver; desktop?: Hands; session?: Hands; screen?: Hands }
 export type RunDriver = Driver | Hands | MixedRuntime;
@@ -66,7 +78,7 @@ export interface RepairPack {
     steps: Array<Step | DesktopStep | MixedStep>;
   };
 }
-export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown> } | Failure;
+export type RunResult = { ok: true; rows: Row[]; values: Record<string, unknown>; notes?: string[] } | Failure;
 /** One of the versions the agent replaced, kept as `<name>.v<n>.json`. */
 export interface KeptVersion { procedure: Procedure; version: number }
 /** Which version a run ended on: the newest unless it failed before anything went out and a kept one worked. */
@@ -125,10 +137,117 @@ export function describeStep(step: Step | DesktopStep): string {
   if ('check' in step) return `确认 ${describeCondition(step.check)}`;
   if ('extract' in step) return `提取 ${describeAnchor(step.extract.list)}`;
   if ('uia' in step) return `uia ${step.uia.op}${step.uia.ref ? ` ${step.uia.ref}` : ''}`;
+  if ('handoff' in step) return `等用户手动完成：${step.handoff.prompt}`;
   return '页面脚本';
 }
 
 /** The name of the control a step was looking for, when it names one by anchor (not by pixel): for a "did you mean". */
+
+const HANDOFF_DEFAULT_SECONDS = 600;
+
+const handoffFailure = (outcome: 'cancel' | 'timeout', timeoutSeconds?: number): string => outcome === 'cancel'
+  ? 'HANDOFF_CANCELLED：用户取消了手动接管，已停在这一步'
+  : `HANDOFF_TIMEOUT：等待用户手动操作超时（${timeoutSeconds ?? HANDOFF_DEFAULT_SECONDS} 秒）`;
+
+/** 走到 handoff 步：等用户点继续/取消；超时如实报错；继续后做只读校验再放行剩余步骤。 */
+async function waitHandoff(
+  spec: HandoffSpec | DesktopHandoffSpec,
+  info: { path: string; step: number; surface: string },
+  verify: (() => Promise<string | undefined>) | undefined,
+  hooks: RunHooks | undefined,
+  signal: AbortSignal | undefined,
+  isHalted: (() => boolean) | undefined,
+): Promise<{ ok: true } | { ok: false; halted?: boolean; error: string }> {
+  const handoff = hooks?.handoff;
+  if (!handoff) return { ok: false, error: 'HANDOFF_UNAVAILABLE：当前宿主没有人工接管通道，不能运行含 handoff 的步骤' };
+  const timeoutSeconds = spec.timeoutSeconds ?? HANDOFF_DEFAULT_SECONDS;
+  const outcome = await handoff.begin({
+    id: handoffId(), prompt: spec.prompt, path: info.path, step: info.step, surface: info.surface,
+    timeoutMs: timeoutSeconds * 1000,
+    ...(spec.verify === undefined ? {} : { verify: spec.verify as HandoffVerify }),
+  }, signal, isHalted);
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  if (outcome === 'halted') return { ok: false, halted: true, error: '检测到急停（desktop-stopped），已立即中止剩余步骤' };
+  if (outcome === 'cancel' || outcome === 'timeout') return { ok: false, error: handoffFailure(outcome, timeoutSeconds) };
+  if (verify) {
+    const why = await verify();
+    if (why) return { ok: false, error: `HANDOFF_VERIFY_FAILED：${why}` };
+  }
+  return { ok: true };
+}
+
+async function verifyPageHandoff(verify: HandoffVerify | undefined, driver: Driver, ctx: TemplateCtx, signal?: AbortSignal): Promise<string | undefined> {
+  if (!verify || (!verify.text && !verify.url && !verify.anchor)) return undefined;
+  const condition = fillCondition(verify as Condition, ctx);
+  try { await driver.wait(condition, CHECK_MS, signal); return undefined; }
+  catch { return `等了 ${CHECK_MS / 1000} 秒，页面上还是没有${describeCondition(condition)}，先确认界面再继续`; }
+}
+
+async function verifyDesktopHandoff(verify: { text?: string } | undefined, hands: Hands): Promise<string | undefined> {
+  const want = verify?.text;
+  if (!want) return undefined;
+  const result = await hands.act({ action: 'uia', op: 'list' });
+  const text = String(result?.text ?? '');
+  if (text.includes(want)) return undefined;
+  return `没在窗口的控件文字里看到「${want}」，先确认界面再继续`;
+}
+
+const fillDesktopAnchor = (anchor: DesktopAnchor, ctx: TemplateCtx): DesktopAnchor => Object.fromEntries(
+  Object.entries(anchor).map(([key, value]) => [key, typeof value === 'string' ? substitute(value, ctx) : value]),
+) as DesktopAnchor;
+
+const describeDesktopAnchor = (anchor: DesktopAnchor): string => {
+  const parts: string[] = [];
+  if (anchor.automationId) parts.push(`automationId=${anchor.automationId}`);
+  if (anchor.controlType) parts.push(`controlType=${anchor.controlType}`);
+  if (anchor.name) parts.push(`name=${anchor.name}`);
+  if (anchor.text) parts.push(`text=${anchor.text}`);
+  return parts.join(' ');
+};
+
+const STATE_TOLERANCE_PX = 8;
+/** 窗口变了什么：返回中文原因；没变返回 undefined。宽高容忍 8px 或 2%。 */
+export function stateDelta(base: WindowState, now: WindowState): string | undefined {
+  if (!now || !now.hwnd) return '窗口已经不在了';
+  if (now.hwnd !== base.hwnd) return `窗口句柄从 ${base.hwnd} 变成了 ${now.hwnd}`;
+  if (now.title !== base.title) return `窗口从「${base.title}」变成了「${now.title}」`;
+  if (now.exe && base.exe && now.exe.toLowerCase() !== base.exe.toLowerCase()) return `程序从 ${base.exe} 变成了 ${now.exe}`;
+  const slackW = Math.max(STATE_TOLERANCE_PX, Math.round(base.width * 0.02));
+  const slackH = Math.max(STATE_TOLERANCE_PX, Math.round(base.height * 0.02));
+  if (Math.abs(now.width - base.width) > slackW || Math.abs(now.height - base.height) > slackH) return `窗口尺寸从 ${base.width}×${base.height} 变成了 ${now.width}×${now.height}`;
+  return undefined;
+}
+
+/** 抓/查绑定窗口状态；返回错误文案（含 DESKTOP_STATE_CHANGED）时调用方立即中止剩余步骤。 */
+async function guardWindowState(hands: Hands, base: WindowState | undefined, stepIndex: number): Promise<string | undefined> {
+  if (!base || !hands.winState) return undefined;
+  let now: WindowState | undefined;
+  try { now = await hands.winState(); } catch { now = undefined; }
+  if (!now) return undefined;
+  const changed = stateDelta(base, now);
+  return changed ? `DESKTOP_STATE_CHANGED：${changed}；已停在第 ${stepIndex + 1} 步，先确认界面再继续` : undefined;
+}
+
+/** 桌面步骤的输入：有语义锚点时先按锚点找点（UIA/OCR），找不到才退回存档坐标并记 anchor-miss。 */
+async function desktopActionInput(step: Exclude<DesktopStep, { wait: unknown }>, hands: Hands, ctx: TemplateCtx): Promise<{ input: DesktopInput; miss?: string }> {
+  const input = desktopInput(step, ctx);
+  const clickStep = 'click' in step ? step : undefined;
+  const typeStep = 'type' in step ? step : undefined;
+  const anchor = clickStep?.click.anchor ?? typeStep?.type.anchor;
+  if (!anchor) return { input };
+  const filled = fillDesktopAnchor(anchor, ctx);
+  let point: { x: number; y: number } | undefined;
+  try { point = await hands.locate?.(filled); } catch { point = undefined; }
+  if (point) return { input: { ...input, x: point.x, y: point.y } };
+  const fallbackX = clickStep ? clickStep.click.x : typeStep?.type.x;
+  const fallbackY = clickStep ? clickStep.click.y : typeStep?.type.y;
+  const strict = clickStep?.click.strictAnchor === true || typeStep?.type.strictAnchor === true;
+  const label = describeDesktopAnchor(filled);
+  if (strict) throw new Error(`DESKTOP_ANCHOR_MISS：锚点 ${label} 没找到（strictAnchor），已停在这一步；先确认界面再继续`);
+  if (fallbackX === undefined || fallbackY === undefined) throw new Error(`DESKTOP_ANCHOR_MISS：锚点 ${label} 没找到，而且没有存档坐标可退；先确认界面再继续`);
+  return { input, miss: `anchor-miss：锚点 ${label} 没找到，用的存档坐标 (${fallbackX}, ${fallbackY})` };
+}
+
 export function stepWanted(step: Step | DesktopStep): string | undefined {
   let anchor: Anchor | undefined;
   if ('click' in step) anchor = 'x' in step.click ? undefined : step.click;
@@ -173,6 +292,7 @@ async function executePageStep(
     if (step.saveAs) { vars[step.saveAs] = rows; values[step.saveAs] = rows; }
     return { rows };
   }
+  if (!('script' in step)) throw new Error('这一步不是页面脚本');
   const value = await driver.evaluate(step.script, ctx);
   if ((step.as || step.saveAs) && !step.allowEmpty && isEmpty(value)) {
     throw new Error(`页面脚本的结果 ${step.as ?? step.saveAs} 是空的${EMPTY_HINT}`);
@@ -186,14 +306,14 @@ async function executePageStep(
  * Replays the agent's steps without the model: the first one that fails stops the run and says where, never retried. Coming up
  * empty is failing too, unless the step allows it, so a broken tool is never read as "nothing new".
  */
-export async function runProcedure(procedure: Procedure, args: Args, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+export async function runProcedure(procedure: Procedure, args: Args, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean, hooks?: RunHooks): Promise<RunResult> {
   if (procedure.where === 'mixed') {
     if (!isMixedRuntime(driver)) throw new Error(`${procedurePath(procedure)} 是混合操作（浏览器+桌面），需要传入 MixedRuntime`);
-    return runMixed(procedure, args, driver, signal, isHalted);
+    return runMixed(procedure, args, driver, signal, isHalted, hooks);
   }
   if (procedure.where !== undefined) {
     if (!('act' in driver)) throw new Error(`${procedurePath(procedure)} 是用户电脑上的操作，要在桌面控制里跑`);
-    return runDesktop(procedure, args, driver, signal, isHalted);
+    return runDesktop(procedure, args, driver, signal, isHalted, hooks);
   }
   if (!('open' in driver)) throw new Error(`${procedurePath(procedure)} 是网页上的操作，要在专用浏览器里跑`);
   let rows: Row[] = [], outwardDone = false;
@@ -206,8 +326,17 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Run
       return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page };
     }
     const outward = 'outward' in step && step.outward === true;
+    const ctx = makeCtx(args, vars);
+    if ('handoff' in step) {
+      const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: 'page' }, () => verifyPageHandoff(step.handoff.verify, driver, ctx, signal), hooks, signal, isHalted);
+      if (!outcome.ok) {
+        const page = await driver.brief().catch(() => '（读不到当前页面）');
+        return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page };
+      }
+      continue;
+    }
     try {
-      const res = await executePageStep(step, makeCtx(args, vars), driver, vars, values, signal);
+      const res = await executePageStep(step, ctx, driver, vars, values, signal);
       if (res.rows !== undefined) rows = res.rows;
       if (outward) outwardDone = true;
     } catch (error) {
@@ -239,6 +368,7 @@ function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, ctx: Templa
       ...reason,
     };
   }
+  if ('handoff' in step) throw new Error('handoff 步不发送桌面输入');
   return { action: 'scroll', ...step.scroll, ...reason };
 }
 /** Before a blind replay continues, make sure we are on the program the operation was saved against. */
@@ -283,11 +413,15 @@ const sleep = (ms: number, signal?: AbortSignal, isHalted?: () => boolean) => ne
  * The agent's desktop steps through the agent's own hands. Each step answers with a picture, which the caller keeps through `driver`,
  * so the agent sees where it ended; positions are pixels of the picture, so they follow the window's size, not its place.
  */
-async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands, signal?: AbortSignal, isHalted?: () => boolean, hooks?: RunHooks): Promise<RunResult> {
   let outwardDone = false;
   let windowChecked = false;
   const values: Record<string, unknown> = {};
   const vars: Record<string, unknown> = {};
+  const notes: string[] = [];
+  /** 过期状态拒绝：只对 desktop 单窗口回放启用；open 之后重建基线。 */
+  let guardBase: WindowState | undefined;
+  let guardReady = false;
   // On the whole screen (the foreground desktop or a session container's own desktop) the agent's positions are pixels of a picture of it:
   // one is taken first, so they are measured on this screen. `desktop` instead works inside one bound window.
   if (procedure.where === 'screen' || procedure.where === 'session') {
@@ -301,6 +435,17 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
       return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
     }
     const outward = 'outward' in step && step.outward === true;
+    const ctx = makeCtx(args, vars);
+    if ('handoff' in step) {
+      try {
+        const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: procedure.where }, () => verifyDesktopHandoff(step.handoff.verify, hands), hooks, signal, isHalted);
+        if (!outcome.ok) return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page: '（最后一张截图附在结果里）' };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（最后一张截图附在结果里）' };
+      }
+      continue;
+    }
     try {
       if ('wait' in step) {
         const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
@@ -310,9 +455,18 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
       }
       else {
         if (!hasOpen && !windowChecked) { checkWindow(procedure.window, hands); windowChecked = true; }
-        const result = await hands.act(desktopInput(step, makeCtx(args, vars)));
+        if (procedure.where === 'desktop' && hands.winState) {
+          if (!guardReady) { guardBase = await hands.winState().catch(() => undefined); guardReady = true; }
+          else {
+            const changed = await guardWindowState(hands, guardBase, index);
+            if (changed) return { ok: false, step: index + 1, action: describeStep(step), error: changed, outwardDone, page: '（最后一张截图附在结果里）' };
+          }
+        }
+        const resolved = await desktopActionInput(step, hands, ctx);
+        if (resolved.miss) notes.push(resolved.miss);
+        const result = await hands.act(resolved.input);
         if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
-        if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; }
+        if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; guardBase = undefined; guardReady = false; }
       }
       if (outward) outwardDone = true;
     } catch (error) {
@@ -321,15 +475,19 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
       return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error) + early, outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };
     }
   }
-  return { ok: true, rows: [], values };
+  return { ok: true, rows: [], values, ...(notes.length ? { notes } : {}) };
 }
 
-async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRuntime, signal?: AbortSignal, isHalted?: () => boolean): Promise<RunResult> {
+async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRuntime, signal?: AbortSignal, isHalted?: () => boolean, hooks?: RunHooks): Promise<RunResult> {
   let rows: Row[] = [], outwardDone = false;
   const values: Record<string, unknown> = {};
   const vars: Record<string, unknown> = {};
+  const notes: string[] = [];
   const shotTaken = new Set<Computer>();
   const windowChecked = new Set<Computer>();
+  /** 过期状态拒绝：只对 desktop 表面启用；open 之后重建基线。 */
+  let desktopGuardBase: WindowState | undefined;
+  let desktopGuardReady = false;
   for (const [index, step] of procedure.steps.entries()) {
     signal?.throwIfAborted();
     if (isHalted?.()) {
@@ -340,6 +498,30 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
     }
     const outward = 'outward' in step && step.outward === true;
     const ctx = makeCtx(args, vars);
+    if ('handoff' in step) {
+      if (step.surface === 'page') {
+        const pageDriver = runtime.page;
+        if (!pageDriver) return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 page 执行器，但当前未连接专用浏览器`, outwardDone, page: '（没有可用页面）' };
+        try {
+          const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: 'page' }, () => verifyPageHandoff((step as { handoff: HandoffSpec }).handoff.verify, pageDriver, ctx, signal), hooks, signal, isHalted);
+          if (!outcome.ok) { const page = await pageDriver.brief().catch(() => '（读不到当前页面）'); return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page }; }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（读不到当前页面）' };
+        }
+      } else {
+        const hands = runtime[step.surface];
+        if (!hands) return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 ${step.surface} 执行器，但当前未打开/未就绪`, outwardDone, page: '（没有可用画面）' };
+        try {
+          const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: step.surface }, () => verifyDesktopHandoff((step as { handoff: DesktopHandoffSpec }).handoff.verify, hands), hooks, signal, isHalted);
+          if (!outcome.ok) return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page: '（最后一张截图附在结果里）' };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（最后一张截图附在结果里）' };
+        }
+      }
+      continue;
+    }
     if (step.surface === 'page') {
       const pageDriver = runtime.page;
       if (!pageDriver) {
@@ -373,9 +555,18 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
         } else {
           const hasOpenOnSurface = procedure.steps.some(s => s.surface === step.surface && 'open' in s);
           if (!hasOpenOnSurface && !windowChecked.has(step.surface)) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); }
-          const result = await hands.act(desktopInput(step, ctx));
+          if (step.surface === 'desktop' && hands.winState) {
+            if (!desktopGuardReady) { desktopGuardBase = await hands.winState().catch(() => undefined); desktopGuardReady = true; }
+            else {
+              const changed = await guardWindowState(hands, desktopGuardBase, index);
+              if (changed) return { ok: false, step: index + 1, action: describeStep(step), error: changed, outwardDone, page: '（最后一张截图附在结果里）' };
+            }
+          }
+          const resolved = await desktopActionInput(step, hands, ctx);
+          if (resolved.miss) notes.push(resolved.miss);
+          const result = await hands.act(resolved.input);
           if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
-          if ('open' in step) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); }
+          if ('open' in step) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); if (step.surface === 'desktop') { desktopGuardBase = undefined; desktopGuardReady = false; } }
         }
         if (outward) outwardDone = true;
       } catch (error) {
@@ -384,7 +575,7 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
       }
     }
   }
-  return { ok: true, rows, values };
+  return { ok: true, rows, values, ...(notes.length ? { notes } : {}) };
 }
 
 /**
@@ -392,14 +583,14 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
  * serve its old and new page side by side and a repair for one must not lose the other. The newest's failure is the
  * one reported when none works. A kept version whose parameters no longer fit the call is skipped.
  */
-export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean): Promise<VersionedRun> {
-  const result = await runProcedure(newest, checkArgs(newest, input), driver, signal, isHalted);
+export async function runVersions(newest: Procedure, kept: KeptVersion[], input: Record<string, unknown>, driver: RunDriver, signal?: AbortSignal, isHalted?: () => boolean, hooks?: RunHooks): Promise<VersionedRun> {
+  const result = await runProcedure(newest, checkArgs(newest, input), driver, signal, isHalted, hooks);
   if (result.ok || result.outwardDone || isHalted?.()) return { result, ran: newest };
   for (const { procedure, version } of kept.slice(0, MAX_FALLBACK)) {
     if (isHalted?.()) return { result, ran: newest };
     let args: Args;
     try { args = checkArgs(procedure, input); } catch { continue; }
-    const older = await runProcedure(procedure, args, driver, signal, isHalted);
+    const older = await runProcedure(procedure, args, driver, signal, isHalted, hooks);
     if (older.ok) return { result: older, ran: procedure, fallback: { version, newest: result } };
     if (older.outwardDone || isHalted?.()) return { result: older, ran: procedure }; // something may have gone out: report outwardDone accurately
   }
@@ -501,7 +692,7 @@ export const cut = (text: string, max: number) => { const chars = [...text]; ret
 export function resultText(result: Extract<RunResult, { ok: true }>): string {
   const out = { ...(result.rows.length ? { rows: result.rows } : {}), ...(Object.keys(result.values).length ? { values: result.values } : {}) };
   const text = Object.keys(out).length ? JSON.stringify(out) : '完成。';
-  return cut(text, 2000);
+  return cut(text + (result.notes?.length ? `\n（${result.notes.join('；')}）` : ''), 2000);
 }
 
 /** One line of the routine: the procedure's own summary, or its result; a failure is said as a failure, never as nothing. */

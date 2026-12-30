@@ -94,7 +94,7 @@ test('fetch-chromium download: stalled connections are retried, IPv4 is preferre
 
 test('npm package files: vendor only ships manifest/license/notice/sbom, never Chromium binaries', () => {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string; files: string[] };
-  assert.equal(pkg.version, '0.7.1');
+  assert.equal(pkg.version, '0.8.0');
   assert.equal(pkg.files.includes('vendor'), false, 'files 不能整目录包含 vendor（会带进 win64-*/exe）');
   const vendorEntries = pkg.files.filter((entry) => entry.includes('vendor'));
   assert.deepEqual(vendorEntries, [

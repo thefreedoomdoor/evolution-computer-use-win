@@ -22,6 +22,6 @@ jobs:
       - name: build
         run: npm run build
       # Full suite is a blocking gate. The 2 live cases skip unless ECU_EDGE_TEST / ECU_DESKTOP_TEST
-      # are set; everything else runs on the Windows runner (baseline: 1,151 tests / 1,149 pass / 2 skipped).
+      # are set; everything else runs on the Windows runner (baseline: 1,264 tests / 1,262 pass / 2 skipped).
       - name: test
         run: npm test

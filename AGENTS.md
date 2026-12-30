@@ -77,7 +77,7 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning --test tes
 - 子会话宿主机（`scripts/child-session-host.ps1`）严禁安装全局 `WH_MOUSE_LL` 钩子；预览显隐时仅用本地 `GetAsyncKeyState(1)` 上升沿轮询。
 - `uia`：独立 STA 线程 10 秒超时，超时**不报成功**而是「结果不确定，先 desktop shot 看一眼」；失效 `ref` 要求重新 `uia list`；不抢焦点。
 - `uia` 动作用户关掉窗口算成功（返回「操作后这个窗口关掉了，窗口绑定已解除」）；`click`/`type`/`shot` 遇到窗口消失仍然报错。
-- 浏览器动作走**内置 Chromium 无头 shell** 的独立 profile（`~/.evolution-computer-use/browser/...`），从不动用户自己的浏览器；系统 Edge/Chrome 仅在 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 时作为显式 fallback；物理坐标证明失败时**照常执行、只记审计**，不编造屏幕位置。
+- 浏览器动作默认走**内置 Chromium 无头 shell** 的独立 profile（`~/.evolution-computer-use/browser/...`）；系统 Edge/Chrome 仅在 `EVOCU_BROWSER_ALLOW_SYSTEM=1` 或设置页显式开启「临时借用本机 Edge/Chrome（独立 profile）」时作为 fallback。**唯一例外（2026-12-30 用户批准）**：用户在设置页把「浏览器来源」切到「系统默认浏览器（只读桥接）」并在风险弹窗确认后，可**只读、单标签**附加用户日常浏览器（只允许 `page_read`/`page_brief`/`page_location`/`page_extract`/`page_wait`/`page_shot`/`page_delta`；不点击、不输入、不执行脚本、不打开/切换/关闭标签页，不启动或修改其 profile，读取记审计并进入会话污点）。物理坐标证明失败时**照常执行、只记审计**，不编造屏幕位置。
 - **L3 前台授权**（`src/desktop/l3.ts`）：只在必须真实前台输入时才走；先提示音 + 非抢焦点通知，超时默认拒绝；授权绑定 target/action/count/duration 与 once/session；执行后恢复现场并全程审计；拒绝只失败当前步骤；锁屏/UAC 安全桌面直接拒绝（`L3_SECURE_DESKTOP`）。
 - 每个动作必须经 arbiter 拿租约、留审计；同窗口串行，未知结果不放行。
 

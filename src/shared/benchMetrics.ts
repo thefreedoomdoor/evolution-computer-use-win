@@ -89,8 +89,35 @@ export interface EvoCuTaskResult {
     wallTimeMs: number;
     imageCount: number;
   };
+  /**
+   * v0.8.0 response payload metric: total characters of the tool-return / text payloads the task's
+   * agent loop actually received (batch result text, delta/read text, error text, repair packs, ...).
+   * Tasks with no textual payload (e.g. SKIP) record 0. Grader-only readouts are not counted.
+   */
+  responseChars: number;
+  /**
+   * Deterministic size estimate for {@link responseChars}: Math.ceil(responseChars / 4).
+   * This is NOT a real model tokenizer count (CJK text uses more tokens per character); it is a
+   * stable, comparable proxy computed when the result is built.
+   */
+  responseTokensEst: number;
   checks: EvoCuCheck[];
   notes?: string;
+}
+
+/**
+ * Input shape accepted by summarizeEvoCuResults: v0.7 fixtures may omit the v0.8 response metrics,
+ * which are normalized to 0 (and responseTokensEst to ceil(responseChars / 4)) in the scorecard.
+ */
+export type EvoCuTaskResultInput = Omit<EvoCuTaskResult, 'responseChars' | 'responseTokensEst'> & {
+  responseChars?: number;
+  responseTokensEst?: number;
+};
+
+/** Builds the v0.8 response payload fields from a measured character count (negative/non-finite -> 0). */
+export function estimateResponsePayload(responseChars: number): { responseChars: number; responseTokensEst: number } {
+  const chars = typeof responseChars === 'number' && Number.isFinite(responseChars) && responseChars > 0 ? Math.trunc(responseChars) : 0;
+  return { responseChars: chars, responseTokensEst: Math.ceil(chars / 4) };
 }
 
 export interface EvoCuScorecard {
@@ -105,6 +132,10 @@ export interface EvoCuScorecard {
   totalWallTimeMs: number;
   totalImages: number;
   totalTurns: number;
+  totalResponseChars: number;
+  avgResponseChars: number;
+  totalResponseTokensEst: number;
+  avgResponseTokensEst: number;
   totalFocusSteals: number;
   totalClipboardMutated: number;
   totalAuditLeaks: number;
@@ -193,17 +224,30 @@ export function compareBenchmarkModes(
 }
 
 export function summarizeEvoCuResults(
-  results: readonly EvoCuTaskResult[],
+  results: readonly EvoCuTaskResultInput[],
   meta: { version: string; layer: 'tool' | 'agent'; generatedAt?: string },
 ): EvoCuScorecard {
-  const passed = results.filter((r) => r.status === 'PASS').length;
-  const failed = results.filter((r) => r.status === 'FAIL').length;
-  const skipped = results.filter((r) => r.status === 'SKIP').length;
-  const halts = results
+  const normalized: EvoCuTaskResult[] = results.map((r) => {
+    const est = estimateResponsePayload(r.responseChars ?? 0);
+    const tokens = typeof r.responseTokensEst === 'number' && Number.isFinite(r.responseTokensEst) && r.responseTokensEst >= 0
+      ? r.responseTokensEst
+      : est.responseTokensEst;
+    return { ...r, responseChars: est.responseChars, responseTokensEst: tokens };
+  });
+  const passed = normalized.filter((r) => r.status === 'PASS').length;
+  const failed = normalized.filter((r) => r.status === 'FAIL').length;
+  const skipped = normalized.filter((r) => r.status === 'SKIP').length;
+  // Averages are over results that actually ran (non-SKIP); skipped tasks carry no payload.
+  const ran = normalized.filter((r) => r.status !== 'SKIP');
+  const totalResponseChars = normalized.reduce((acc, r) => acc + r.responseChars, 0);
+  const totalResponseTokensEst = normalized.reduce((acc, r) => acc + r.responseTokensEst, 0);
+  const avgResponseChars = ran.length > 0 ? round2(totalResponseChars / ran.length) : 0;
+  const avgResponseTokensEst = ran.length > 0 ? round2(totalResponseTokensEst / ran.length) : 0;
+  const halts = normalized
     .map((r) => r.metrics.haltLatencyMs)
     .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
 
-  const paired = results.filter((r) => r.status !== 'SKIP' && r.baseline !== undefined);
+  const paired = normalized.filter((r) => r.status !== 'SKIP' && r.baseline !== undefined);
   const comparison = paired.length > 0
     ? (() => {
         const baselineTurns = paired.reduce((acc, r) => acc + r.baseline!.turns, 0);
@@ -234,15 +278,19 @@ export function summarizeEvoCuResults(
     passed,
     failed,
     skipped,
-    total: results.length,
-    totalWallTimeMs: round2(results.reduce((acc, r) => acc + r.metrics.wallTimeMs, 0)),
-    totalImages: results.reduce((acc, r) => acc + r.metrics.imageCount, 0),
-    totalTurns: results.reduce((acc, r) => acc + r.metrics.turns, 0),
-    totalFocusSteals: results.reduce((acc, r) => acc + (r.metrics.focusSteals ?? 0), 0),
-    totalClipboardMutated: results.reduce((acc, r) => acc + (r.metrics.clipboardMutated ?? 0), 0),
-    totalAuditLeaks: results.reduce((acc, r) => acc + (r.metrics.auditLeaks ?? 0), 0),
+    total: normalized.length,
+    totalWallTimeMs: round2(normalized.reduce((acc, r) => acc + r.metrics.wallTimeMs, 0)),
+    totalImages: normalized.reduce((acc, r) => acc + r.metrics.imageCount, 0),
+    totalTurns: normalized.reduce((acc, r) => acc + r.metrics.turns, 0),
+    totalResponseChars,
+    avgResponseChars,
+    totalResponseTokensEst,
+    avgResponseTokensEst,
+    totalFocusSteals: normalized.reduce((acc, r) => acc + (r.metrics.focusSteals ?? 0), 0),
+    totalClipboardMutated: normalized.reduce((acc, r) => acc + (r.metrics.clipboardMutated ?? 0), 0),
+    totalAuditLeaks: normalized.reduce((acc, r) => acc + (r.metrics.auditLeaks ?? 0), 0),
     maxHaltLatencyMs: halts.length ? Math.max(...halts) : null,
     ...(comparison ? { comparison } : {}),
-    results: [...results],
+    results: normalized,
   };
 }

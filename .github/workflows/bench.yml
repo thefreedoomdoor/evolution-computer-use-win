@@ -1,0 +1,23 @@
+name: bench
+
+# Manual only: EvoCU-Bench tool layer on a real Windows runner. Not a blocking gate.
+on:
+  workflow_dispatch:
+
+jobs:
+  evocu-bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: EvoCU-Bench (tool layer)
+        run: npm run bench -- --out artifacts/evocu-bench/latest.json --md artifacts/evocu-bench/latest.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evocu-bench
+          path: artifacts/evocu-bench/

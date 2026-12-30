@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { summarizeEvoCuResults, type EvoCuTaskResult } from '../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, summarizeEvoCuResults, type EvoCuTaskResult } from '../../src/shared/benchMetrics.ts';
 import { startTargetServer } from './targets/server.mjs';
 import { formatScorecardMarkdown } from './lib/report.ts';
 import { runT1Exam } from './tasks/t1-exam.ts';
@@ -73,8 +73,14 @@ try {
     process.stdout.write(`  Running ${id.toUpperCase()}... `);
     try {
       const res = await ALL_TASKS[id]!(server.baseUrl);
+      // Tasks record responseChars/responseTokensEst themselves; normalize defensively for any task that omits them.
+      if (typeof res.responseChars !== 'number' || typeof res.responseTokensEst !== 'number') {
+        const est = estimateResponsePayload(res.responseChars ?? 0);
+        res.responseChars = est.responseChars;
+        res.responseTokensEst = est.responseTokensEst;
+      }
       results.push(res);
-      console.log(`${res.status} (${res.metrics.wallTimeMs}ms, turns=${res.metrics.turns}, images=${res.metrics.imageCount})`);
+      console.log(`${res.status} (${res.metrics.wallTimeMs}ms, turns=${res.metrics.turns}, images=${res.metrics.imageCount}, chars=${res.responseChars}, estTokens=${res.responseTokensEst})`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       results.push({
@@ -90,6 +96,8 @@ try {
           haltLatencyMs: null, auditLeaks: null, errorCode: null, score: 0,
         },
         checks: [{ name: 'task execution', ok: false, detail: msg }],
+        responseChars: 0,
+        responseTokensEst: 0,
       });
       console.log(`FAIL (exception: ${msg})`);
     }

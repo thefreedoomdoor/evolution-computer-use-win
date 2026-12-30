@@ -70,6 +70,15 @@ export interface Listed { hwnd: number; owner: number; pid: number; exe: string;
 interface Window { hwnd: number; pid: number; app: string; exe?: string; title?: string }
 /** The last picture of the current window: how many window pixels one picture pixel is, and its size. */
 interface View { scale: number; width: number; height: number }
+/** One OCR word or line box, in the picture's pixels (the same space desktop click takes). */
+export interface OcrBox { text: string; x: number; y: number; w: number; h: number }
+export interface OcrLine extends OcrBox { words: OcrBox[] }
+export interface OcrPage { available: true; engine?: string; language?: string; width: number; height: number; lines: OcrLine[] }
+export interface OcrUnavailable { available: false; code?: string; detail?: string }
+export type OcrAnswer = OcrPage | OcrUnavailable;
+export interface OcrHit extends OcrBox { word: boolean }
+/** The bound window's live geometry from the helper's `winstate` op; used to notice a changed window mid-batch. */
+export interface WinState { hwnd: number; title: string; exe: string; left: number; top: number; width: number; height: number }
 
 /** `D:\\微信\\Weixin\\Weixin.exe` → `Weixin`; a Store app's id has no executable. */
 const executable = (appId: string) => /([^\\/"]+)\.exe$/i.exec(appId)?.[1];
@@ -134,6 +143,113 @@ export function uiaListText(raw: unknown, fallbackTitle: string): string {
     return `${text('ref')} ${text('role')} "${text('name')}" id=${text('automationId')} ${patterns} @${number('x')},${number('y')} ${number('width')}x${number('height')}`;
   };
   return [head, ...elements.map(line)].join('\n');
+}
+
+const ocrNumber = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+const ocrText = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** Parse the helper's OCR answer defensively: a malformed answer is "OCR unavailable", never a made-up layout. */
+export function parseOcrAnswer(raw: unknown): OcrAnswer {
+  const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  if (data.available !== true) {
+    return {
+      available: false,
+      ...(typeof data.code === 'string' && data.code ? { code: data.code } : {}),
+      ...(typeof data.detail === 'string' && data.detail ? { detail: data.detail } : {}),
+    };
+  }
+  const lines: OcrLine[] = (Array.isArray(data.lines) ? data.lines as unknown[] : [])
+    .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+    .map(item => {
+      const words: OcrBox[] = (Array.isArray(item.words) ? item.words as unknown[] : [])
+        .filter((word): word is Record<string, unknown> => typeof word === 'object' && word !== null)
+        .map(word => ({ text: ocrText(word.text), x: ocrNumber(word.x), y: ocrNumber(word.y), w: ocrNumber(word.w), h: ocrNumber(word.h) }));
+      return { text: ocrText(item.text), x: ocrNumber(item.x), y: ocrNumber(item.y), w: ocrNumber(item.w), h: ocrNumber(item.h), words };
+    });
+  return {
+    available: true,
+    ...(typeof data.engine === 'string' && data.engine ? { engine: data.engine } : {}),
+    ...(typeof data.language === 'string' && data.language ? { language: data.language } : {}),
+    width: ocrNumber(data.width),
+    height: ocrNumber(data.height),
+    lines,
+  };
+}
+
+const OCR_LAYOUT_LINES = 40, OCR_LAYOUT_CHARS = 2000;
+/** One readable line of OCR text: whitespace folded so a layout entry stays on one line. */
+export const ocrLineText = (line: OcrBox): string => line.text.replace(/\s+/g, ' ').trim();
+/** Reading order for OCR boxes: top to bottom, then left to right. */
+const ocrOrder = (a: OcrBox, b: OcrBox): number => a.y - b.y || a.x - b.x;
+const ocrCenter = (box: OcrBox): { x: number; y: number } => ({ x: Math.round(box.x + box.w / 2), y: Math.round(box.y + box.h / 2) });
+
+/** The compact text layout the agent reads when it asks for OCR instead of a picture. */
+export function ocrLayoutText(width: number, height: number, lines: OcrLine[]): string {
+  const header = `文字布局（图片 ${Math.round(width)}×${Math.round(height)}）：`;
+  const rows = [...lines].filter(line => ocrLineText(line)).sort(ocrOrder).map(line => `[y=${Math.round(line.y)} x=${Math.round(line.x)}] ${ocrLineText(line)}`);
+  const kept: string[] = [];
+  let used = header.length;
+  for (const row of rows) {
+    if (kept.length >= OCR_LAYOUT_LINES) break;
+    if (used + 1 + row.length > OCR_LAYOUT_CHARS) break;
+    kept.push(row);
+    used += 1 + row.length;
+  }
+  return [header, ...kept].join('\n');
+}
+
+/** Lines/words containing the query (case-insensitive, reading order); a matching word box is preferred over its whole line. */
+export function ocrHits(lines: OcrLine[], query: string): OcrHit[] {
+  const wanted = query.trim().toLowerCase();
+  if (!wanted) return [];
+  const words: OcrHit[] = [];
+  for (const line of lines) for (const word of line.words) {
+    const text = ocrLineText(word);
+    if (text && text.toLowerCase().includes(wanted)) words.push({ ...word, text, word: true });
+  }
+  if (words.length) return words.sort(ocrOrder);
+  const rows: OcrHit[] = [];
+  for (const line of lines) {
+    const text = ocrLineText(line);
+    if (text && text.toLowerCase().includes(wanted)) rows.push({ text, x: line.x, y: line.y, w: line.w, h: line.h, word: false });
+  }
+  return rows.sort(ocrOrder);
+}
+
+/** The lines closest to a query that was not found (shared characters first, then reading order). */
+function ocrNearestLines(lines: OcrLine[], query: string, limit = 3): string[] {
+  const chars = [...new Set(query.trim().toLowerCase())].filter(ch => ch.trim());
+  const entries: { text: string; index: number }[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const text = ocrLineText(line);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    entries.push({ text, index: entries.length });
+  }
+  const score = (text: string) => {
+    if (!chars.length) return 0;
+    const lower = text.toLowerCase();
+    return chars.filter(ch => lower.includes(ch)).length / chars.length;
+  };
+  return entries
+    .map(entry => ({ ...entry, score: score(entry.text) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, limit)
+    .map(entry => entry.text);
+}
+
+const OCR_NO_LANGUAGE_PACK_TEXT = 'OCR_NO_LANGUAGE_PACK：系统没有安装 OCR 语言包，读不了画面上的文字（装系统 OCR 语言包）：在 Windows「设置 → 时间和语言 → 语言」里添加中文或英文语言后重试。';
+const OCR_UNAVAILABLE_FALLBACK = '系统 OCR 不可用';
+
+function ocrFailure(answer: { code?: string; detail?: string }): Error {
+  if (answer.code === 'OCR_NO_LANGUAGE_PACK') return new Error(OCR_NO_LANGUAGE_PACK_TEXT);
+  return new Error(`OCR_UNAVAILABLE：${answer.detail?.trim() || OCR_UNAVAILABLE_FALLBACK}`);
+}
+
+function ocrNotFound(query: string, lines: OcrLine[]): Error {
+  const nearest = ocrNearestLines(lines, query);
+  return new Error(`OCR_TEXT_NOT_FOUND：没找到「${query}」；最接近的行：${nearest.length ? nearest.map(text => `「${text}」`).join('、') : '（画面里没有识别到文字）'}`);
 }
 
 /** The program's windows, by the agent's name for it: an exact title, the executable, then a title that starts with it. */
@@ -318,6 +434,46 @@ export function createDesktop(deps: {
     }
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${tiny}${doubt}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+  }
+  /**
+   * Fresh full-window picture for OCR: the same picture path as `shot` (same edge and scaling), then the helper's OCR
+   * on that file. The file is removed after the helper answers; coordinates are in this picture's pixels.
+   */
+  async function ocrCapture(): Promise<OcrPage> {
+    const seen = await visible(), { hwnd } = seen.open;
+    const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
+    try {
+      const taken = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1 });
+      let raw: Record<string, unknown>;
+      try { raw = await call('ocr', { file }); }
+      catch (error) {
+        const why = errorText(error).replace(/^没做成：/, '');
+        throw new Error(/^OCR_/.test(why) ? why : `OCR_UNAVAILABLE：${why}`);
+      }
+      const answer = parseOcrAnswer(raw);
+      if (answer.available !== true) throw ocrFailure(answer);
+      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth);
+      const width = answer.width > 0 ? answer.width : shotWidth;
+      const height = answer.height > 0 ? answer.height : shotHeight;
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 && Number.isFinite(clientWidth)) {
+        view = { scale: clientWidth / width, width, height };
+        zoomCursor = undefined;
+      }
+      return { ...answer, width, height };
+    } finally { rmSync(file, { force: true }); }
+  }
+  /** OCR availability and layout rows for inspect_window; never throws. */
+  async function ocrForInspect(hwnd: number): Promise<{ available: boolean; code?: string; language?: string; lines?: string[] }> {
+    const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
+    try {
+      const taken = await call('shot', { hwnd, file, edge: IMAGE_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1 });
+      const answer = parseOcrAnswer(await call('ocr', { file }));
+      if (answer.available !== true) return { available: false, code: answer.code ?? 'OCR_UNAVAILABLE' };
+      const width = answer.width > 0 ? answer.width : Number(taken.width) || 0;
+      const height = answer.height > 0 ? answer.height : Number(taken.height) || 0;
+      const rows = ocrLayoutText(width, height, answer.lines).split('\n').slice(1);
+      return { available: true, ...(answer.language ? { language: answer.language } : {}), lines: rows };
+    } catch { return { available: false, code: 'OCR_UNAVAILABLE' }; } finally { rmSync(file, { force: true }); }
   }
   /**
    * After acting the agent sees the result: a wrong click is caught by the agent, not assumed fine. With `quiet` the
@@ -610,23 +766,66 @@ export function createDesktop(deps: {
     stop: () => watch.stop(),
     review: input => watch.review(input),
     // 只读：看一个窗口该用哪条路（无障碍文字 / 截图 / 网页 CDP），不点不动、不抢焦点。
-    inspect: async input => ({ text: await inspectWindow({ app: input.app }, {
-      windows: async () => (await list()).windows,
-      call: (op, args = {}) => call(op, args),
-      current: () => window ? { hwnd: window.hwnd, app: window.app } : undefined,
-      perception: entry => policyPerception({ exe: entry.exe, title: entry.title, app: input.app }),
-      mode: () => deps.desktopMode?.(),
-      elevated: entry => elevatedWindows.has(entry.hwnd) || entry.elevated === true,
-    }) }),
+    inspect: async input => {
+      const bound = window;
+      return { text: await inspectWindow({ app: input.app }, {
+        windows: async () => (await list()).windows,
+        call: (op, args = {}) => call(op, args),
+        current: () => window ? { hwnd: window.hwnd, app: window.app } : undefined,
+        perception: entry => policyPerception({ exe: entry.exe, title: entry.title, app: input.app }),
+        mode: () => deps.desktopMode?.(),
+        elevated: entry => elevatedWindows.has(entry.hwnd) || entry.elevated === true,
+        ...(bound ? { ocr: () => ocrForInspect(bound.hwnd) } : {}),
+      }) };
+    },
     open: input => open(input.app, input.url, input.path, input.file, input.observe),
     // 结束本任务：关掉这次任务里 agent 新打开的窗口，开始前就在的窗口原样保留。没开过新窗口就什么也不做。
     finish: async () => ({ text: (await endTask()) || '本任务没有新打开需要关闭的窗口（一开始就开着的窗口都保持原样）。' }),
-    shot: () => shot(),
+    shot: async input => {
+      if (input.ocr === true) {
+        const page = await ocrCapture();
+        expectChange = false;
+        return { text: ocrLayoutText(page.width, page.height, page.lines) };
+      }
+      return shot();
+    },
     click: async input => {
       const at = onWindow(input.x, input.y);
       await refuseRealInputOnly(current().hwnd, '点击');
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at, input.quiet === true, input.observe);
+    },
+    // Read the current window's text by OCR: list where `text` appears (word boxes when possible) and the compact layout.
+    locate_text: async input => {
+      const page = await ocrCapture();
+      const query = typeof input.text === 'string' ? input.text.trim() : '';
+      const layout = ocrLayoutText(page.width, page.height, page.lines);
+      if (!query) return { text: layout };
+      const hits = ocrHits(page.lines, query);
+      if (!hits.length) throw ocrNotFound(query, page.lines);
+      const limit = Math.min(30, Math.max(1, typeof input.max === 'number' && Number.isFinite(input.max) ? Math.floor(input.max) : 10));
+      const rows = hits.slice(0, limit).map((hit, i) => {
+        const center = ocrCenter(hit);
+        return `[${i + 1}] 「${ocrLineText(hit)}」(x=${Math.round(hit.x)},y=${Math.round(hit.y)},w=${Math.round(hit.w)},h=${Math.round(hit.h)}) 中心(${center.x},${center.y})`;
+      });
+      return { text: [...rows, layout].join('\n') };
+    },
+    // Click the match-th OCR box containing `text`, through the same onWindow mapping and click path as `click`.
+    click_text: async input => {
+      const query = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!query) throw new Error('click_text 要给 text（要点击的文字）');
+      const match = typeof input.match === 'number' && Number.isFinite(input.match) ? Math.floor(input.match) : 1;
+      if (match < 1) throw new Error('match 是从 1 开始的第几个匹配（默认 1）');
+      const page = await ocrCapture();
+      const hits = ocrHits(page.lines, query);
+      if (!hits.length) throw ocrNotFound(query, page.lines);
+      if (match > hits.length) throw new Error(`OCR_TEXT_NOT_FOUND：没找到「${query}」的第 ${match} 处（共 ${hits.length} 处匹配）`);
+      const center = ocrCenter(hits[match - 1]!);
+      const at = onWindow(center.x, center.y);
+      await refuseRealInputOnly(current().hwnd, '点击');
+      await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
+      const note = hits.length > 1 ? `共 ${hits.length} 处匹配，点了第 ${match} 处。` : '';
+      return after(`${note}${pressed('点击', input.hold)}`, at, input.quiet === true, input.observe);
     },
     drag: async input => {
       const from = onWindow(input.x, input.y), to = onWindow(input.x2, input.y2);
@@ -888,6 +1087,83 @@ export function createDesktop(deps: {
     },
   };
 
+  /** UIA element rows from a helper `uia` answer (either `{ elements }` or `{ uia: { elements } }`). */
+  function uiaRows(raw: unknown): Record<string, unknown>[] {
+    const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const nested = data.uia && typeof data.uia === 'object' ? (data.uia as Record<string, unknown>).elements : undefined;
+    const list = Array.isArray(nested) ? nested : Array.isArray(data.elements) ? data.elements : [];
+    return (list as unknown[]).filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null);
+  }
+  /** Anchor point from UIA rows: automationId exact → controlType+name → name (all case-insensitive); center when sized. */
+  function uiaAnchorPoint(elements: Record<string, unknown>[], anchor: { automationId?: string; controlType?: string; name?: string }): { x: number; y: number } | undefined {
+    const norm = (value: unknown) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+    const wantedId = norm(anchor.automationId), wantedType = norm(anchor.controlType), wantedName = norm(anchor.name);
+    const field = (el: Record<string, unknown>, keys: string[]) => {
+      for (const key of keys) if (typeof el[key] === 'string') return norm(el[key]);
+      return '';
+    };
+    const point = (el: Record<string, unknown>) => {
+      const x = typeof el.x === 'number' && Number.isFinite(el.x) ? el.x : undefined;
+      const y = typeof el.y === 'number' && Number.isFinite(el.y) ? el.y : undefined;
+      if (x === undefined || y === undefined) return undefined;
+      const w = typeof el.width === 'number' && Number.isFinite(el.width) ? el.width : typeof el.w === 'number' && Number.isFinite(el.w) ? el.w : undefined;
+      const h = typeof el.height === 'number' && Number.isFinite(el.height) ? el.height : typeof el.h === 'number' && Number.isFinite(el.h) ? el.h : undefined;
+      if (w !== undefined && h !== undefined) return { x: Math.round(x + w / 2), y: Math.round(y + h / 2) };
+      return { x: Math.round(x), y: Math.round(y) };
+    };
+    const pick = (match: (el: Record<string, unknown>) => boolean) => {
+      for (const el of elements) if (match(el)) { const at = point(el); if (at) return at; }
+      return undefined;
+    };
+    if (wantedId) {
+      const hit = pick(el => field(el, ['automationId']) === wantedId);
+      if (hit) return hit;
+    }
+    if (wantedType && wantedName) {
+      const hit = pick(el => field(el, ['controlType', 'role', 'type']) === wantedType && field(el, ['name']) === wantedName);
+      if (hit) return hit;
+    }
+    if (wantedName) {
+      const hit = pick(el => field(el, ['name']) === wantedName);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  /** Semantic anchor for the run loop: UIA first on the bound window, then OCR text; undefined when neither finds it. */
+  async function locate(anchor: { automationId?: string; controlType?: string; name?: string; text?: string }): Promise<{ x: number; y: number } | undefined> {
+    const open = window;
+    if (!open) return undefined;
+    try {
+      const data = await call('uia', { hwnd: open.hwnd, op: 'list', max: 200 });
+      const at = uiaAnchorPoint(uiaRows(data), anchor);
+      if (at) return at;
+    } catch { /* UIA 读不到（超时/管理员窗口等）就退到 OCR */ }
+    const text = typeof anchor.text === 'string' ? anchor.text.trim() : '';
+    if (!text) return undefined;
+    try {
+      const page = await ocrCapture();
+      const hits = ocrHits(page.lines, text);
+      return hits.length ? ocrCenter(hits[0]!) : undefined;
+    } catch { return undefined; }
+  }
+  /** The bound window's live geometry; unbound or gone window is undefined, never a made-up hwnd. */
+  async function winState(): Promise<WinState | undefined> {
+    const open = window;
+    if (!open) return undefined;
+    let raw: Record<string, unknown>;
+    try { raw = await call('winstate', { hwnd: open.hwnd }); }
+    catch { return undefined; }
+    const hwnd = typeof raw.hwnd === 'number' && Number.isFinite(raw.hwnd) ? raw.hwnd : 0;
+    if (!hwnd) return undefined;
+    const number = (value: unknown, fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+    return {
+      hwnd,
+      title: typeof raw.title === 'string' ? raw.title : (open.title ?? ''),
+      exe: typeof raw.exe === 'string' ? raw.exe : (open.exe ?? ''),
+      left: number(raw.left, 0), top: number(raw.top, 0), width: number(raw.width, 0), height: number(raw.height, 0),
+    };
+  }
+
   const turns = createTurns<DesktopInput>({
     run, sign, recording, app: () => window?.app, about: () => window ? { exe: window.exe, title: window.title, hwnd: window.hwnd } : undefined,
     ...(deps.lingerMs === undefined ? {} : { lingerMs: deps.lingerMs }),
@@ -907,6 +1183,10 @@ export function createDesktop(deps: {
     restoreEnvironment: async (state: Record<string, unknown>) => await call('restorestate', { state }),
     /** Close the windows this task opened, keep the ones that were there first, and say what happened. */
     endTask: (): Promise<string> => endTask(),
+    /** 语义锚点（UIA 优先、OCR 文字回退）：给运行循环按控件/文字找屏幕上的点。 */
+    locate,
+    /** 绑定窗口的实时几何（winstate）；没有绑定窗口或窗口失效时 undefined。 */
+    winState,
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
     reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; lastUia = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; recording.clear(); turns.reset(); },
   };
@@ -933,6 +1213,10 @@ export interface DesktopInput {
   value?: string;
   /** For `uia list`: how many controls to list (default 120, at most 500). */
   max?: number;
+  /** 给 `shot`：只返回 OCR 纯文本布局，不附图。 */
+  ocr?: boolean;
+  /** 给 `click_text`：点第几个匹配（从 1 起，默认 1）。 */
+  match?: number;
   /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
   quiet?: boolean;
   /** Observation mode hint (`none` skips waiting/shots; `delta`/`crop`/`full` select verbosity). Defaults to existing shot behavior. */

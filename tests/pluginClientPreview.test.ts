@@ -414,6 +414,40 @@ function previewCalls(calls: FetchCall[]): FetchCall[] {
   return calls.filter((call) => call.url === API + '/session/preview');
 }
 
+function callsTo(harness: Harness, url: string): FetchCall[] {
+  return harness.calls.filter((call) => call.url === url);
+}
+
+function postsTo(harness: Harness, url: string): FetchCall[] {
+  return harness.calls.filter((call) => call.url === url && call.init && call.init.method === 'POST');
+}
+
+function bodyOf(call: FetchCall): Json {
+  return JSON.parse(String(call.init.body));
+}
+
+function buttonsContaining(harness: Harness, root: Json, text: string): Json[] {
+  return findAll(harness.view(root), (el) => el.type === 'button' && textOf(el).includes(text));
+}
+
+function statusWithExtras(overrides: Json = {}): Json {
+  return {
+    ok: true,
+    checkedAt: '2026-12-30T12:00:00.000Z',
+    browser: { ready: true, version: '159.0.8154.112', detail: 'ok' },
+    browserInstall: { state: 'idle', kind: '', startedAt: null, finishedAt: null, message: '', output: '' },
+    autoInstall: true,
+    checks: [],
+    canInstallBrowser: true,
+    canInstallHeaded: true,
+    browserSource: { source: 'bundled', systemFallback: false, bridge: { port: 9222, tabId: '' }, bridgeConsent: null },
+    proceduresDrafts: 0,
+    handoff: null,
+    conflicts: [],
+    ...overrides,
+  };
+}
+
 test('帧率为 0 时点「打开预览」只提示、不发 /session/preview 请求', async () => {
   const harness = createClientHarness();
   harness.setResponder((url) => {
@@ -1616,4 +1650,494 @@ test('按应用面板改模式或感知时保留已有 maxMode', async () => {
   assert.equal(saved[1].apps[0].mode, 'foreground');
   assert.equal(saved[1].apps[0].maxMode, 'background', '改感知时保留 maxMode');
   assert.equal(saved[1].apps[0].perception, 'screen');
+});
+
+test('操作审阅：没有待审阅草稿时显示空态', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/procedures/drafts') return jsonResponse({ ok: true, drafts: [] });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('ProcedureReviewPanel', {});
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('没有待审阅的草稿'));
+  assert.equal(postsTo(harness, API + '/procedures/drafts').length, 0);
+});
+
+test('设置页标签行新增「操作审阅」标签页并紧挨状态检测', async () => {
+  const harness = createClientHarness();
+  const base = structuredClone(DEFAULT_APPEARANCE);
+  harness.setResponder((url) => {
+    if (url === API + '/appearance') return jsonResponse({ ok: true, value: base });
+    if (url === API + '/fonts') return jsonResponse({ ok: true, value: { installed: [], uploaded: [] } });
+    if (url === API + '/procedures/drafts') return jsonResponse({ ok: true, drafts: [] });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('AppearanceSettings', { initialTab: 'review' });
+  await root.settle();
+  const tabs = findAll(harness.view(root), (el) => el.type === 'button' && el.props.role === 'tab');
+  const labels = tabs.map((el) => textOf(el));
+  assert.ok(labels.includes('操作审阅'), '标签行应有「操作审阅」');
+  const reviewTab = tabs.find((el) => textOf(el) === '操作审阅');
+  assert.ok(reviewTab);
+  assert.equal(reviewTab.props['aria-selected'], 'true');
+  assert.equal(labels[labels.indexOf('操作审阅') + 1], '状态检测');
+});
+
+test('操作审阅：显示草稿 path/where/draftNote/diff，点「批准」发送 path/revision 并刷新列表', async () => {
+  const draft = {
+    path: 'demo/open',
+    category: 'demo',
+    name: 'open',
+    description: '打开演示页',
+    where: 'page',
+    draftNote: '自动修复第 2 步',
+    steps: 3,
+    revision: '123:45',
+    diff: ['~ 第 2 步 {"a":1} → {"a":2}', '+ 第 3 步 {"type":"click"}'],
+  };
+  let drafts: Json[] = [draft];
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/procedures/drafts') return jsonResponse({ ok: true, drafts });
+    if (url === API + '/procedures/approve' && init && init.method === 'POST') {
+      drafts = [];
+      return jsonResponse({ ok: true, path: 'demo/open', message: '已批准 demo/open，现在可以用 procedure_run 跑了。', drafts });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('ProcedureReviewPanel', {});
+  await root.settle();
+  const text = textOf(harness.view(root));
+  assert.ok(text.includes('demo/open'));
+  assert.ok(text.includes('page · 打开演示页'));
+  assert.ok(text.includes('自动修复第 2 步'));
+  assert.ok(text.includes('~ 第 2 步 {"a":1} → {"a":2}'));
+  assert.ok(text.includes('+ 第 3 步 {"type":"click"}'));
+  clickButton(harness, root, '批准');
+  await root.settle();
+  const posts = postsTo(harness, API + '/procedures/approve');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { path: 'demo/open', revision: '123:45' });
+  const after = textOf(harness.view(root));
+  assert.ok(after.includes('已批准 demo/open，现在可以用 procedure_run 跑了。'));
+  assert.ok(after.includes('没有待审阅的草稿'));
+  assert.ok(callsTo(harness, API + '/procedures/drafts').length >= 2, '批准后刷新草稿列表');
+});
+
+test('操作审阅：点「拒绝」发送 reject 的 path/revision 并显示返回消息', async () => {
+  const draft = {
+    path: 'demo/open',
+    category: 'demo',
+    name: 'open',
+    description: '打开演示页',
+    where: 'page',
+    draftNote: '自动修复第 2 步',
+    steps: 3,
+    revision: '123:45',
+    diff: ['~ 第 2 步 {"a":1} → {"a":2}'],
+  };
+  let drafts: Json[] = [draft];
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/procedures/drafts') return jsonResponse({ ok: true, drafts });
+    if (url === API + '/procedures/reject' && init && init.method === 'POST') {
+      drafts = [];
+      return jsonResponse({ ok: true, path: 'demo/open', restored: 1, message: '已拒绝 demo/open，已恢复第 1 版。', drafts });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('ProcedureReviewPanel', {});
+  await root.settle();
+  clickButton(harness, root, '拒绝');
+  await root.settle();
+  const posts = postsTo(harness, API + '/procedures/reject');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { path: 'demo/open', revision: '123:45' });
+  assert.ok(textOf(harness.view(root)).includes('已拒绝 demo/open，已恢复第 1 版。'));
+  assert.ok(callsTo(harness, API + '/procedures/drafts').length >= 2, '拒绝后刷新草稿列表');
+});
+
+test('操作审阅：批准冲突 409 时显示错误 message 且保留草稿', async () => {
+  const draft = {
+    path: 'demo/open',
+    category: 'demo',
+    name: 'open',
+    description: '打开演示页',
+    where: 'page',
+    draftNote: '自动修复第 2 步',
+    steps: 3,
+    revision: '123:45',
+    diff: ['~ 第 2 步 {"a":1} → {"a":2}'],
+  };
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/procedures/drafts') return jsonResponse({ ok: true, drafts: [draft] });
+    if (url === API + '/procedures/approve') return jsonResponse({ ok: false, message: '这个操作刚被改过，请刷新后再看。' });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('ProcedureReviewPanel', {});
+  await root.settle();
+  clickButton(harness, root, '批准');
+  await root.settle();
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['这个操作刚被改过，请刷新后再看。']);
+  assert.ok(textOf(harness.view(root)).includes('demo/open'), '失败时保留草稿列表');
+  assert.equal(callsTo(harness, API + '/procedures/drafts').length, 1, '失败不刷新草稿列表');
+});
+
+test('Handoff 横幅：显示标题/prompt/剩余秒数，点「继续」发送 id 并刷新状态', async () => {
+  const timers: FakeTimer[] = [];
+  let handoff: Json = { id: 'h-1', prompt: '请在弹出的窗口里完成登录后点继续', path: 'demo/login', step: 2, remainingSeconds: 45, deadlineAt: '2026-12-30T12:00:45.000Z', status: 'waiting' };
+  const harness = createClientHarness({ timers });
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: statusWithExtras({ handoff }) });
+    if (url === API + '/handoff/continue' && init && init.method === 'POST') {
+      handoff = null;
+      return jsonResponse({ ok: true, action: 'continue', message: '已继续；接下来会做只读校验。' });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  let text = textOf(harness.view(root));
+  assert.ok(text.includes('等待你手动操作'));
+  assert.ok(text.includes('请在弹出的窗口里完成登录后点继续'));
+  assert.ok(text.includes('剩余 45 秒'));
+  assert.equal(buttonByText(harness, root, '继续').type, 'button');
+  assert.equal(buttonByText(harness, root, '取消').type, 'button');
+  assert.equal(timers.length, 1, '有 handoff 时每 2 秒轮询 /plugin-status');
+  clickButton(harness, root, '继续');
+  await root.settle();
+  const posts = postsTo(harness, API + '/handoff/continue');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { id: 'h-1' });
+  text = textOf(harness.view(root));
+  assert.ok(text.includes('已继续；接下来会做只读校验。'));
+  assert.equal(text.includes('等待你手动操作'), false);
+  assert.equal(timers[0].cleared, true, 'handoff 结束后清理轮询定时器');
+  assert.equal(callsTo(harness, API + '/plugin-status').length, 2, '完成后刷新 /plugin-status');
+});
+
+test('Handoff 横幅：点「取消」发送 cancel 的 id 并显示返回消息', async () => {
+  const timers: FakeTimer[] = [];
+  let handoff: Json = { id: 'h-2', prompt: '请手动打开设置页确认', path: 'demo/login', step: 1, remainingSeconds: 30, deadlineAt: '2026-12-30T12:00:30.000Z', status: 'waiting' };
+  const harness = createClientHarness({ timers });
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: statusWithExtras({ handoff }) });
+    if (url === API + '/handoff/cancel' && init && init.method === 'POST') {
+      handoff = null;
+      return jsonResponse({ ok: true, action: 'cancel', message: '已取消这次手动接管。' });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  clickButton(harness, root, '取消');
+  await root.settle();
+  const posts = postsTo(harness, API + '/handoff/cancel');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { id: 'h-2' });
+  const text = textOf(harness.view(root));
+  assert.ok(text.includes('已取消这次手动接管。'));
+  assert.equal(text.includes('等待你手动操作'), false);
+  assert.equal(timers[0].cleared, true);
+  assert.equal(callsTo(harness, API + '/plugin-status').length, 2);
+});
+
+test('Handoff 横幅：没有 handoff 时不渲染也不额外轮询', async () => {
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ timers });
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: statusWithExtras() });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  assert.equal(textOf(harness.view(root)).includes('等待你手动操作'), false);
+  assert.equal(timers.length, 0, '没有 handoff 时不创建额外轮询');
+});
+
+test('浏览器来源：点系统默认浏览器先弹风险确认，取消不发请求，确认后带 confirmRisk 发送', async () => {
+  let source = 'bundled';
+  const makeStatus = () => statusWithExtras({
+    browserSource: {
+      source,
+      systemFallback: false,
+      bridge: { port: 9222, tabId: '' },
+      bridgeConsent: source === 'system-bridge' ? { at: '2026-12-30T12:00:00.000Z', version: '0.8.0' } : null,
+    },
+  });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/source' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      source = body.source;
+      return jsonResponse({
+        ok: true,
+        source,
+        message: source === 'system-bridge'
+          ? '已切换到系统默认浏览器（只读桥接）：只读、单标签，请在下方选择标签页。'
+          : '已切回专用浏览器。',
+        status: makeStatus(),
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  assert.equal(buttonByText(harness, root, '专用浏览器（内置 Chromium）').props['aria-checked'], 'true');
+  assert.equal(buttonByText(harness, root, '系统默认浏览器（只读桥接）').props['aria-checked'], 'false');
+
+  clickButton(harness, root, '系统默认浏览器（只读桥接）');
+  await root.settle();
+  assert.equal(postsTo(harness, API + '/browser/source').length, 0, '弹窗期间不发请求');
+  const modal = findAll(harness.view(root), (el) => el.props && el.props.role === 'dialog');
+  assert.equal(modal.length, 1, '应显示风险确认弹窗');
+  const modalText = textOf(modal[0]);
+  assert.ok(modalText.includes('允许读取你的日常浏览器？'));
+  assert.ok(modalText.includes('会读取你当前浏览器里已打开页面的文字与地址，可能包含个人信息与登录态内容'));
+  assert.ok(modalText.includes('只读：不点击、不输入、不执行脚本、不切换标签页，只绑定你选中的一个标签页'));
+  assert.ok(modalText.includes('需要你自己用调试端口启动浏览器，插件不会启动或修改你的浏览器 profile'));
+  assert.ok(modalText.includes('每次读取都记入审计，可随时在设置页切回专用浏览器'));
+  assert.equal(
+    findAll(modal[0], (el) => el.type === 'button').map((el) => textOf(el)).join('|'),
+    '取消|我已知悉并继续'
+  );
+
+  clickButton(harness, root, '取消');
+  await root.settle();
+  assert.equal(findAll(harness.view(root), (el) => el.props && el.props.role === 'dialog').length, 0, '取消只关闭弹窗');
+  assert.equal(postsTo(harness, API + '/browser/source').length, 0);
+
+  clickButton(harness, root, '系统默认浏览器（只读桥接）');
+  await root.settle();
+  clickButton(harness, root, '我已知悉并继续');
+  await root.settle();
+  const posts = postsTo(harness, API + '/browser/source');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { source: 'system-bridge', confirmRisk: true });
+  assert.ok(textOf(harness.view(root)).includes('已切换到系统默认浏览器（只读桥接）：只读、单标签，请在下方选择标签页。'));
+  assert.equal(buttonByText(harness, root, '系统默认浏览器（只读桥接）').props['aria-checked'], 'true');
+  assert.equal(buttonByText(harness, root, '专用浏览器（内置 Chromium）').props['aria-checked'], 'false');
+
+  clickButton(harness, root, '专用浏览器（内置 Chromium）');
+  await root.settle();
+  const allPosts = postsTo(harness, API + '/browser/source');
+  assert.equal(allPosts.length, 2);
+  assert.deepEqual(bodyOf(allPosts[1]), { source: 'bundled' });
+  assert.ok(textOf(harness.view(root)).includes('已切回专用浏览器。'));
+  assert.equal(buttonByText(harness, root, '专用浏览器（内置 Chromium）').props['aria-checked'], 'true');
+  assert.equal(findAll(harness.view(root), (el) => el.props && el.props.role === 'dialog').length, 0);
+});
+
+test('浏览器来源：临时借用本机 Edge/Chrome 复选框发送 enabled 并显示返回消息', async () => {
+  let systemFallback = false;
+  const makeStatus = () => statusWithExtras({
+    browserSource: { source: 'bundled', systemFallback, bridge: { port: 9222, tabId: '' }, bridgeConsent: null },
+  });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/system-fallback' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      systemFallback = Boolean(body.enabled);
+      return jsonResponse({
+        ok: true,
+        systemFallback,
+        message: systemFallback ? '已开启「临时借用本机 Edge/Chrome（独立 profile）」。' : '已关闭「临时借用本机 Edge/Chrome」。',
+        status: makeStatus(),
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('仅在内置浏览器未安装时临时使用本机 Edge/Chrome（独立 profile，不读取你日常浏览器的数据）'));
+  const fallbackCheckbox = () => {
+    const labels = findAll(harness.view(root), (el) => el.type === 'label' && textOf(el).includes('临时借用本机 Edge/Chrome（独立 profile）'));
+    assert.equal(labels.length, 1);
+    return findAll(labels[0], (el) => el.type === 'input' && el.props.type === 'checkbox')[0];
+  };
+  assert.equal(fallbackCheckbox().props.checked, false);
+  fallbackCheckbox().props.onChange({ target: { checked: true } });
+  await root.settle();
+  let posts = postsTo(harness, API + '/browser/system-fallback');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), { enabled: true });
+  assert.ok(textOf(harness.view(root)).includes('已开启「临时借用本机 Edge/Chrome（独立 profile）」。'));
+  assert.equal(fallbackCheckbox().props.checked, true);
+  fallbackCheckbox().props.onChange({ target: { checked: false } });
+  await root.settle();
+  posts = postsTo(harness, API + '/browser/system-fallback');
+  assert.equal(posts.length, 2);
+  assert.deepEqual(bodyOf(posts[1]), { enabled: false });
+  assert.ok(textOf(harness.view(root)).includes('已关闭「临时借用本机 Edge/Chrome」。'));
+  assert.equal(fallbackCheckbox().props.checked, false);
+});
+
+test('浏览器来源：system-bridge 下检测端口、列出标签页、点选标签与断开', async () => {
+  const makeStatus = () => statusWithExtras({
+    browserSource: {
+      source: 'system-bridge',
+      systemFallback: false,
+      bridge: { port: 9223, tabId: '' },
+      bridgeConsent: { at: '2026-12-30T12:00:00.000Z', version: '0.8.0' },
+    },
+  });
+  const requestLog: Array<{ url: string; body: Json }> = [];
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/bridge/tabs' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requestLog.push({ url, body });
+      return jsonResponse({
+        ok: true,
+        port: body.port,
+        tabs: [
+          { id: 'tab-1', title: '示例标签页 A', url: 'https://example.com/a' },
+          { id: 'tab-2', title: '示例标签页 B', url: 'https://example.com/b' },
+        ],
+        selected: '',
+      });
+    }
+    if (url === API + '/browser/bridge/select' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requestLog.push({ url, body });
+      return jsonResponse({ ok: true, tabId: body.tabId, message: '已绑定标签页（只读）：' + body.tabId });
+    }
+    if (url === API + '/browser/bridge/disconnect' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requestLog.push({ url, body });
+      return jsonResponse({ ok: true, tabId: '', message: '已断开只读桥接（保留端口设置）。' });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  const portInput = findAll(harness.view(root), (el) => el.type === 'input' && el.props.type === 'number')[0];
+  assert.ok(portInput, 'system-bridge 下应显示端口输入框');
+  assert.equal(portInput.props.value, '9223', '默认端口取 status.browserSource.bridge.port');
+  assert.equal(buttonByText(harness, root, '检测端口 / 刷新标签页').type, 'button');
+  assert.equal(buttonByText(harness, root, '断开').type, 'button');
+
+  clickButton(harness, root, '检测端口 / 刷新标签页');
+  await root.settle();
+  assert.deepEqual(requestLog[0], { url: API + '/browser/bridge/tabs', body: { port: 9223 } });
+  let text = textOf(harness.view(root));
+  assert.ok(text.includes('示例标签页 A'));
+  assert.ok(text.includes('https://example.com/a'));
+  assert.ok(text.includes('示例标签页 B'));
+  assert.ok(text.includes('https://example.com/b'));
+  const tabB = () => buttonsContaining(harness, root, '示例标签页 B')[0];
+  assert.equal(tabB().props['aria-pressed'], 'false');
+  tabB().props.onClick({ stopPropagation() {}, preventDefault() {} });
+  await root.settle();
+  const selectCall = requestLog.find((entry) => entry.url === API + '/browser/bridge/select');
+  assert.ok(selectCall);
+  assert.deepEqual(selectCall.body, { tabId: 'tab-2' });
+  assert.ok(textOf(harness.view(root)).includes('已绑定标签页（只读）：tab-2'));
+  assert.equal(tabB().props['aria-pressed'], 'true', '已选标签页高亮');
+  assert.equal(buttonsContaining(harness, root, '示例标签页 A')[0].props['aria-pressed'], 'false');
+
+  clickButton(harness, root, '断开');
+  await root.settle();
+  const disconnectCall = requestLog.find((entry) => entry.url === API + '/browser/bridge/disconnect');
+  assert.ok(disconnectCall);
+  assert.deepEqual(disconnectCall.body, {});
+  assert.ok(textOf(harness.view(root)).includes('已断开只读桥接（保留端口设置）。'));
+  assert.equal(tabB().props['aria-pressed'], 'false', '断开后取消高亮');
+
+  const portInput2 = findAll(harness.view(root), (el) => el.type === 'input' && el.props.type === 'number')[0];
+  portInput2.props.onChange({ target: { value: '9333' } });
+  await root.settle();
+  clickButton(harness, root, '检测端口 / 刷新标签页');
+  await root.settle();
+  const tabsCalls = requestLog.filter((entry) => entry.url === API + '/browser/bridge/tabs');
+  assert.equal(tabsCalls.length, 2);
+  assert.deepEqual(tabsCalls[1].body, { port: 9333 });
+});
+
+test('浏览器来源：调试端口连不上时显示错误 message', async () => {
+  const errorMessage = '连不上本机浏览器的调试端口（127.0.0.1:9222）。请先用调试端口启动浏览器（例如 chrome.exe --remote-debugging-port=9222）；插件不会启动或修改你的浏览器。';
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') {
+      return jsonResponse({
+        ok: true,
+        value: statusWithExtras({
+          browserSource: {
+            source: 'system-bridge',
+            systemFallback: false,
+            bridge: { port: 9222, tabId: '' },
+            bridgeConsent: { at: '2026-12-30T12:00:00.000Z', version: '0.8.0' },
+          },
+        }),
+      });
+    }
+    if (url === API + '/browser/bridge/tabs') return jsonResponse({ ok: false, code: 'BRIDGE_NOT_READY', message: errorMessage });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  clickButton(harness, root, '检测端口 / 刷新标签页');
+  await root.settle();
+  assert.deepEqual(textsByRole(harness, root, 'alert'), [errorMessage]);
+});
+
+test('冲突检测：检测到其他电脑操控插件时列出名称并可停用本插件', async () => {
+  let conflicts: Json[] = [
+    { name: 'another-computer-use', source: 'cordis.patch.yml' },
+    { name: 'gui-agent-plugin', source: 'dependencies' },
+  ];
+  const makeStatus = () => statusWithExtras({ conflicts });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/conflicts/disable-self' && init && init.method === 'POST') {
+      conflicts = [];
+      return jsonResponse({
+        ok: true,
+        message: '已停用本插件（桌面模式写为 off）。请在 DSH 插件页停用其他电脑操控插件，然后重启 DSH。',
+        status: makeStatus(),
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  let text = textOf(harness.view(root));
+  assert.ok(text.includes('检测到其他电脑操控插件'));
+  assert.ok(text.includes('another-computer-use'));
+  assert.ok(text.includes('cordis.patch.yml'));
+  assert.ok(text.includes('gui-agent-plugin'));
+  assert.ok(text.includes('同一会话装多套电脑操控工具会让模型分不清该用哪一套'));
+  assert.ok(text.includes('其他插件请在 DSH 插件页停用后重启 DSH。'));
+  clickButton(harness, root, '停用本插件');
+  await root.settle();
+  const posts = postsTo(harness, API + '/conflicts/disable-self');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(bodyOf(posts[0]), {});
+  text = textOf(harness.view(root));
+  assert.ok(text.includes('已停用本插件（桌面模式写为 off）。请在 DSH 插件页停用其他电脑操控插件，然后重启 DSH。'));
+  assert.ok(text.includes('没有检测到其他电脑操控插件。'));
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '停用本插件').length, 0);
+});
+
+test('冲突检测：没有冲突或缺少 conflicts 字段时显示没有检测到其他电脑操控插件', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') {
+      const value = statusWithExtras();
+      delete value.conflicts;
+      return jsonResponse({ ok: true, value });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PluginStatusPanel', {});
+  await root.settle();
+  const text = textOf(harness.view(root));
+  assert.ok(text.includes('没有检测到其他电脑操控插件。'));
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '停用本插件').length, 0);
 });

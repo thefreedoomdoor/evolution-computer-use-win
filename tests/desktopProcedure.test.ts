@@ -36,10 +36,11 @@ test('a desktop operation is saved with its own steps, and what does not belong 
   const refused = (change: object, why: RegExp) => assert.throws(() => parseProcedure({ ...POST, ...change }), why);
   refused({ onAlarm: true }, /onAlarm：桌面上的操作不能用/);
   refused({ where: 'web' }, /where：只能是 desktop/);
-  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、wait、uia）/);
+  refused({ steps: [{ extract: { list: { css: '.a' }, fields: { a: { css: '.b' } } } }] }, /每一步只能有一个动作（open、click、drag、type、press、scroll、wait、uia、handoff）/);
   refused({ steps: [{ press: 'win+r' }] }, /steps\[0\]\.press：不认识按键 win\+r/);
   refused({ steps: [{ type: { text: 'x', x: 3 } }] }, /steps\[0\]\.type\.y：应该是截图上的像素/);
-  refused({ steps: [{ click: { x: 1, y: 2, anchor: 'a' } }] }, /不认识 anchor/);
+  refused({ steps: [{ click: { x: 1, y: 2, anchor: { name: '保存', nmae: 'x' } } }] }, /不认识 nmae/);
+  refused({ steps: [{ click: { x: 1, y: 2, anchor: {} } }] }, /桌面上至少要有 automationId、controlType、name、text/);
   refused({ steps: [{ wait: { text: '好了' } }] }, /不认识 text/);
   refused({ steps: [{ open: '{{who}}' }] }, /\{\{who\}\} 不是已声明的参数/);
   assert.equal(parseProcedure({ ...POST, where: undefined, steps: [{ open: 'https://a.cn/' }] }).where, undefined, 'a page operation is as before');

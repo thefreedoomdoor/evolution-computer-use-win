@@ -47,6 +47,8 @@ export interface InspectIO {
   mode?(): string | undefined;
   /** 已知这个窗口属于管理员权限程序时，direct inspection talks about session instead of foreground. */
   elevated?(entry: Listed): boolean;
+  /** 可选：这个窗口的 OCR 可用性与文字布局（no-tree/game/browser 才会被问）。 */
+  ocr?(): Promise<{ available: boolean; code?: string; language?: string; lines?: string[] }>;
 }
 
 /** The windows the agent named: exact title, then executable (with or without .exe), then a title that starts with it. */
@@ -129,7 +131,25 @@ export async function inspectWindow(input: { app?: string; elevated?: boolean; m
     body = `${head}：${why}——只能截图：desktop action=shot 后按像素 click/key/type/scroll。${route(whyBlocked || why)}`;
   }
   const perception = io.perception?.(entry);
-  if (!perception) return body;
-  const label = perception === 'uia' ? '无障碍文字（uia）' : perception === 'browser' ? '你自己的网页浏览器（CDP）' : '截图';
-  return `${body}\n按你的应用策略，这个程序该用 ${label}。`;
+  let advice = body;
+  if (perception) {
+    const label = perception === 'uia' ? '无障碍文字（uia）' : perception === 'browser' ? '你自己的网页浏览器（CDP）' : '截图';
+    advice = `${body}\n按你的应用策略，这个程序该用 ${label}。`;
+  }
+  // 没有控件树（或只有浏览器外壳）的窗口：OCR 能用就指路，不能用就如实说，不改变没有提供 ocr 时的文案。
+  if (kind !== 'accessible' && io.ocr) {
+    try {
+      const ocr = await io.ocr();
+      if (ocr.available === true) {
+        const rows = (Array.isArray(ocr.lines) ? ocr.lines : []).filter(line => typeof line === 'string' && line.trim()).slice(0, 8);
+        const language = ocr.language || '?';
+        advice += `\nOCR 可用（desktop action=locate_text / click_text，语言 ${language}）：${rows.length ? `\n${rows.join('\n')}` : ''}`;
+      } else {
+        advice += `\nOCR 不可用：${ocr.code || 'OCR_UNAVAILABLE'}`;
+      }
+    } catch {
+      advice += '\nOCR 不可用：OCR_UNAVAILABLE';
+    }
+  }
+  return advice;
 }

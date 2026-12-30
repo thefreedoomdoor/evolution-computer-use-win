@@ -71,7 +71,8 @@ export function bridgeConfig(config: PluginConfig = {}, runtime: Record<string, 
       // Lazy tool schema by default: a small first list, expanded after the agent calls computer_use (list_changed).
       ...(config.lazyTools === false ? {} : { EVOCU_LAZY_TOOLS: '1' }),
     },
-    toolCallTimeoutMs: 90000,
+    // Handoff steps wait for a person (QR login, 2FA, payment): allow 30 minutes for one tool call.
+    toolCallTimeoutMs: 1_800_000,
     failOnStartupError: false,
   };
 }
@@ -96,7 +97,8 @@ export function managerConfig(config: PluginConfig = {}) {
       ...(config.desktopMode ? { EVOLUTION_DESKTOP_MODE: config.desktopMode } : {}),
       ...(config.lazyTools === false ? {} : { EVOCU_LAZY_TOOLS: '1' }),
     },
-    toolCallTimeoutMs: 90000,
+    // Handoff steps wait for a person (QR login, 2FA, payment): allow 30 minutes for one tool call.
+    toolCallTimeoutMs: 1_800_000,
     startupTimeoutMs: 180000,
     injectionMode: 'session' as const,
     failOnStartupError: false,

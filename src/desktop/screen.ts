@@ -1,7 +1,7 @@
 import { readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, pressed, VK, windowsNamed, ZOOM_GROW, type DesktopInput, type Listed } from './desktop.ts';
+import { desktopKey, dragged, holdMs, IMAGE_EDGE, largest, NOTCHES, ocrHits, ocrLayoutText, ocrLineText, parseOcrAnswer, pressed, VK, windowsNamed, ZOOM_GROW, type DesktopInput, type Listed, type OcrBox, type OcrLine, type OcrPage } from './desktop.ts';
 import { bannerText, readAppearance } from '../appearance.ts';
 import type { AuditSink } from '../audit.ts';
 import type { DesktopDriver } from './driver.ts';
@@ -16,6 +16,40 @@ const SETTLE_MS = 400, APPEAR_MS = 10_000, WINDOWS_SHOWN = 30;
 /** The last picture of the screen: how many screen pixels one picture pixel is, its size, and where the screen starts. */
 interface View { scale: number; width: number; height: number; left: number; top: number }
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+/** OCR failure/not-found wording shared with desktop.ts (same contract). */
+const OCR_NO_LANGUAGE_PACK_TEXT = 'OCR_NO_LANGUAGE_PACK：系统没有安装 OCR 语言包，读不了画面上的文字（装系统 OCR 语言包）：在 Windows「设置 → 时间和语言 → 语言」里添加中文或英文语言后重试。';
+const OCR_UNAVAILABLE_FALLBACK = '系统 OCR 不可用';
+function ocrFailure(answer: { code?: string; detail?: string }): Error {
+  if (answer.code === 'OCR_NO_LANGUAGE_PACK') return new Error(OCR_NO_LANGUAGE_PACK_TEXT);
+  return new Error(`OCR_UNAVAILABLE：${answer.detail?.trim() || OCR_UNAVAILABLE_FALLBACK}`);
+}
+const ocrOrder = (a: OcrBox, b: OcrBox): number => a.y - b.y || a.x - b.x;
+const ocrCenter = (box: OcrBox): { x: number; y: number } => ({ x: Math.round(box.x + box.w / 2), y: Math.round(box.y + box.h / 2) });
+function ocrNearestLines(lines: OcrLine[], query: string, limit = 3): string[] {
+  const chars = [...new Set(query.trim().toLowerCase())].filter(ch => ch.trim());
+  const entries: { text: string; index: number }[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const text = ocrLineText(line);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    entries.push({ text, index: entries.length });
+  }
+  const score = (text: string) => {
+    if (!chars.length) return 0;
+    const lower = text.toLowerCase();
+    return chars.filter(ch => lower.includes(ch)).length / chars.length;
+  };
+  return entries
+    .map(entry => ({ ...entry, score: score(entry.text) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, limit)
+    .map(entry => entry.text);
+}
+function ocrNotFound(query: string, lines: OcrLine[]): Error {
+  const nearest = ocrNearestLines(lines, query);
+  return new Error(`OCR_TEXT_NOT_FOUND：没找到「${query}」；最接近的行：${nearest.length ? nearest.map(text => `「${text}」`).join('、') : '（画面里没有识别到文字）'}`);
+}
 
 /** Here the agent has the whole computer: the sign stays up between the agent's steps, which take the agent a while to think out. */
 const SCREEN_LINGER_MS = 30_000;
@@ -60,6 +94,28 @@ export function createScreen(deps: {
     try {
       const shot = await hands('screen', { file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
       return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), left: Number(shot.left ?? 0), top: Number(shot.top ?? 0) };
+    } finally { rmSync(file, { force: true }); }
+  }
+  /** Fresh whole-screen picture for OCR: the screenshot file stays until the helper answers, then is always removed. */
+  async function ocrCapture(): Promise<OcrPage> {
+    const file = join(tmpdir(), `evolution-cu-screen-${process.pid}-${++shots}.png`);
+    try {
+      const taken = await hands('screen', { file, edge: IMAGE_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1 });
+      let raw: Record<string, unknown>;
+      try { raw = await hands('ocr', { file }); }
+      catch (error) {
+        const why = (error instanceof Error ? error.message : String(error)).replace(/^没做成：/, '');
+        throw new Error(/^OCR_/.test(why) ? why : `OCR_UNAVAILABLE：${why}`);
+      }
+      const answer = parseOcrAnswer(raw);
+      if (answer.available !== true) throw ocrFailure(answer);
+      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth);
+      const width = answer.width > 0 ? answer.width : shotWidth;
+      const height = answer.height > 0 ? answer.height : shotHeight;
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 && Number.isFinite(clientWidth)) {
+        view = { scale: clientWidth / width, width, height, left: Number(taken.left ?? 0), top: Number(taken.top ?? 0) };
+      }
+      return { ...answer, width, height };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
@@ -184,8 +240,45 @@ export function createScreen(deps: {
     open: input => open(input.app, input.url, input.path, input.file),
     // 自动关窗只在后台模式的任务里做；前台模式动的是用户的整个屏幕，不在这里自动关闭任何窗口。
     finish: async () => ({ text: '前台模式不做自动关窗（自动关闭本任务新开的窗口只在后台模式生效）。' }),
-    shot: () => shot(),
+    shot: async input => {
+      if (input.ocr === true) {
+        const page = await ocrCapture();
+        return { text: ocrLayoutText(page.width, page.height, page.lines) };
+      }
+      return shot();
+    },
     close: () => closeWindow(),
+    // Read the whole screen's text by OCR: list where `text` appears (word boxes when possible) and the compact layout.
+    locate_text: async input => {
+      const page = await ocrCapture();
+      const query = typeof input.text === 'string' ? input.text.trim() : '';
+      const layout = ocrLayoutText(page.width, page.height, page.lines);
+      if (!query) return { text: layout };
+      const hits = ocrHits(page.lines, query);
+      if (!hits.length) throw ocrNotFound(query, page.lines);
+      const limit = Math.min(30, Math.max(1, typeof input.max === 'number' && Number.isFinite(input.max) ? Math.floor(input.max) : 10));
+      const rows = hits.slice(0, limit).map((hit, i) => {
+        const center = ocrCenter(hit);
+        return `[${i + 1}] 「${ocrLineText(hit)}」(x=${Math.round(hit.x)},y=${Math.round(hit.y)},w=${Math.round(hit.w)},h=${Math.round(hit.h)}) 中心(${center.x},${center.y})`;
+      });
+      return { text: [...rows, layout].join('\n') };
+    },
+    // Click the match-th OCR box containing `text`, through the same onScreen mapping and rclick path as `click`.
+    click_text: async input => {
+      const query = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!query) throw new Error('click_text 要给 text（要点击的文字）');
+      const match = typeof input.match === 'number' && Number.isFinite(input.match) ? Math.floor(input.match) : 1;
+      if (match < 1) throw new Error('match 是从 1 开始的第几个匹配（默认 1）');
+      const page = await ocrCapture();
+      const hits = ocrHits(page.lines, query);
+      if (!hits.length) throw ocrNotFound(query, page.lines);
+      if (match > hits.length) throw new Error(`OCR_TEXT_NOT_FOUND：没找到「${query}」的第 ${match} 处（共 ${hits.length} 处匹配）`);
+      const center = ocrCenter(hits[match - 1]!);
+      const at = onScreen(center.x, center.y);
+      await hands('rclick', { x: at.x, y: at.y, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
+      const note = hits.length > 1 ? `共 ${hits.length} 处匹配，点了第 ${match} 处。` : '';
+      return after(`${note}${pressed('点击', input.hold)}`, at.local);
+    },
     click: async input => {
       const at = onScreen(input.x, input.y);
       await hands('rclick', { x: at.x, y: at.y, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
@@ -228,7 +321,7 @@ export function createScreen(deps: {
       return { text: '放大的局部附在结果里；在它上面量的坐标不能直接点，回到整张截图上点。', image: { data: part.data, mediaType: 'image/png' } };
     },
   };
-  const L3_ACTIONS = new Set(['open', 'close', 'click', 'drag', 'move', 'type', 'press', 'scroll', 'record', 'stop']);
+  const L3_ACTIONS = new Set(['open', 'close', 'click', 'click_text', 'drag', 'move', 'type', 'press', 'scroll', 'record', 'stop']);
   async function l3TargetNow(): Promise<L3Target> {
     if (deps.l3Target) return await deps.l3Target();
     try {

@@ -9,6 +9,8 @@ import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
 import { computerTools } from './tools.ts';
+import { taintTrackerFromEnv, type TaintTracker } from './procedures/taint.ts';
+import { HandoffController } from './procedures/handoff.ts';
 import type { ToolResult, ToolSpec } from './tool.ts';
 import { createDesktop, windowsNamed, type Desktop } from './desktop/desktop.ts';
 import { withDesktopLock } from './desktop/desktopLock.ts';
@@ -194,6 +196,10 @@ export interface ComputerUseOptions {
   isStopped?(): boolean;
   /** 审计写不进去时说的话：审计绝不弄坏一次操作，所以它只能记日志（默认不打扰任何人）。 */
   log?(text: string): void;
+  /** 会话污点跟踪（测试可注入）；默认由 EVOCU_TRUSTED_ORIGINS / EVOCU_PROCEDURE_TAINT 创建。 */
+  taint?: TaintTracker;
+  /** 人工盲接管控制器（测试可注入）；默认用数据目录文件跨进程等用户点继续。 */
+  handoff?: HandoffController;
   // For tests and hosts that bring their own.
   browser?: Browser; platform?: NodeJS.Platform;
   desktopDriver?(events: (name: string, payload?: Record<string, unknown>) => void): Hands;
@@ -237,6 +243,12 @@ const MAILBOX = 20;
  */
 export function createComputerUse(options: ComputerUseOptions) {
   const faults = options.faults ?? new Faults();
+  const taint = options.taint ?? taintTrackerFromEnv();
+  // handoff 激活时进入隐私态：隐藏浮窗、暂停会话空闲清理与审计截图；所有工具（除 computer_use）在 call() 里被拦下。
+  const handoff = options.handoff ?? new HandoffController({
+    dataDir: options.dataDir,
+    onPrivacy: active => { if (active) { setOverlayActive(false); clearSessionIdle(); } },
+  });
   const library = createProcedureLibrary(options.proceduresDir ?? join(options.dataDir, 'procedures'), { faults });
   const browser = options.browser ?? createBrowser({ dataDir: options.dataDir, profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
@@ -246,7 +258,7 @@ export function createComputerUse(options: ComputerUseOptions) {
   const auditDir = options.auditDir ?? (process.env.EVOCU_AUDIT_DIR?.trim() ? undefined : join(options.dataDir, 'audit'));
   const audit = createAudit({ ...(auditDir ? { dir: auditDir } : {}), ...(options.log ? { log: options.log } : {}) });
   /** turns 只看 screenshots() 决定要不要把截图交过来；落不落盘由审计按 appearance 再判一次。 */
-  const audited: AuditSink = { record: entry => audit.record(entry), screenshots: () => readAppearance().auditLog.screenshots };
+  const audited: AuditSink = { record: entry => audit.record(entry), screenshots: () => !handoff.active() && readAppearance().auditLog.screenshots };
   const l3: L3Authorizer = options.l3 ?? (options.foregroundDriver
     ? createExplicitConfirmAuthorizer({ audit: audited })
     : createL3Authorizer({
@@ -903,6 +915,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (cached?.revision === current) return cached.tools;
     const list = computerTools({
       browser, library, ...(messages ? { messages } : {}), routines: () => routines(), health: () => faults.list(),
+      taint, handoff,
       isHalted: isHaltedNow,
       withDesktopLock: fn => withActionLock('interactive', desktopMode(), fn),
       init: async input => {
@@ -1197,7 +1210,12 @@ export function createComputerUse(options: ComputerUseOptions) {
   }
 
   return {
-    faults, library,
+    faults, library, taint, handoff,
+    /** 当前 handoff（手动接管）状态：没有在等待时返回 null。 */
+    handoffState: () => handoff.state(),
+    /** 用户点「继续」/「取消」（同进程测试与 CLI 用；设置页走文件跨进程）。 */
+    handoffContinue: (id?: string) => handoff.continue(id),
+    handoffCancel: (id?: string) => handoff.cancel(id),
     init,
     autoInit,
     /** 最近一次 init/autoInit 的子会话环境检查（只读快照）。 */
@@ -1206,6 +1224,10 @@ export function createComputerUse(options: ComputerUseOptions) {
     tools,
     /** Runs one tool by name. A failure rejects with the reason the agent should read. */
     async call(name: string, args: unknown, signal: AbortSignal = new AbortController().signal): Promise<ToolResult> {
+      if (handoff.active() && name !== 'computer_use') {
+        const waiting = handoff.state();
+        throw new Error(`HANDOFF_ACTIVE：用户正在手动操作${waiting?.prompt ? `：${waiting.prompt}` : ''}。等用户在 DSH 设置页点「继续」后再调用 ${name}`);
+      }
       const tool = tools().find(entry => entry.name === name);
       if (!tool) throw new Error(`没有 ${name} 这个工具${name === 'desktop' ? '：桌面控制没有打开，要请用户打开' : ''}`);
       const asked = (args ?? {}) as Record<string, unknown>;

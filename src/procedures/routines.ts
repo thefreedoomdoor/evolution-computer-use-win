@@ -11,7 +11,7 @@ import { cut, noteRun, REPAIR_NOW, runVersions, summaryLine } from './run.ts';
 export function createRoutines(deps: { library: ProcedureLibrary; browser: Pick<Browser, 'scratch'>; perToolMs?: number; totalMs?: number }) {
   const perToolMs = deps.perToolMs ?? 20_000, totalMs = deps.totalMs ?? 60_000;
   return async function routines(): Promise<string | undefined> {
-    const due = deps.library.list().filter(({ procedure }) => procedure.onAlarm);
+    const due = deps.library.list().filter(({ procedure }) => procedure.onAlarm && !procedure.draft);
     if (!due.length) return undefined;
     const deadline = Date.now() + totalMs, lines: string[] = [];
     let broken = false;

@@ -48,7 +48,7 @@ const KEYS: Record<string, { code: string; keyCode: number; text?: string }> = {
 };
 export const PAGE_KEYS = Object.keys(KEYS);
 
-export const describeAnchor = (anchor: Anchor) => [anchor.role, anchor.name && `「${anchor.name}」`, anchor.text && `文字「${anchor.text}」`, anchor.css && `选择器 ${anchor.css}`, anchor.nth && `第 ${anchor.nth + 1} 个`].filter(Boolean).join(' ');
+export const describeAnchor = (anchor: Anchor) => [anchor.role, anchor.name && `「${anchor.name}」`, anchor.text && `文字「${anchor.text}」`, anchor.css && `选择器 ${anchor.css}`, anchor.testId && `testId ${anchor.testId}`, anchor.nth && `第 ${anchor.nth + 1} 个`].filter(Boolean).join(' ');
 const describeTarget = (target: Target) => 'ref' in target ? `编号 ${target.ref}` : describeAnchor(target.anchor);
 const missing = (target: Target) => new Error('ref' in target
   ? `编号 ${target.ref} 对应的元素已经不在页面上了，先 page_read 再用新编号`

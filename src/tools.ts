@@ -7,7 +7,11 @@ import type { ProcedureLibrary } from './procedures/library.ts';
 import { catalogText } from './procedures/catalog.ts';
 import { messageRecords, type MessageSink } from './procedures/messages.ts';
 import { buildRepairPack, checkArgs, cut, failureWithHint, fallbackText, noteRun, repairPackText, resultText, runVersions, type Args, type MixedRuntime } from './procedures/run.ts';
-import { applyProcedurePatch, desktopAdvice, isWebAddress, WEB_ONLY, type Computer, type MessageMap, type Param, type Procedure } from './procedures/format.ts';
+import { applyProcedurePatch, desktopAdvice, isWebAddress, WEB_ONLY, type Computer, type DesktopAnchor, type MessageMap, type Param, type Procedure } from './procedures/format.ts';
+import { lintProcedure, lintText } from './procedures/lint.ts';
+import { isRiskyProcedure, originOf, type TaintTracker } from './procedures/taint.ts';
+import type { HandoffHook } from './procedures/handoff.ts';
+import type { WindowState } from './procedures/run.ts';
 import { distillTrace, type DistillOptions } from './trace/distill.ts';
 import { DESKTOP_KEYS, type Desktop, type DesktopInput, type DesktopResult } from './desktop/desktop.ts';
 import { parseBatch, runBatch } from './desktop/batch.ts';
@@ -16,6 +20,7 @@ import { DESKTOP_MODES, isDesktopMode, type DesktopMode } from './desktop/mode.t
 
 /** 每一步都可以说为什么做：这句话原样写进审计，用户看得见 agent 的打算。 */
 const REASON = { type: 'string' as const, description: '为什么做这一步，写进审计记录' };
+const OCR_NOTE = ' OCR：读不到控件树时用 action=locate_text（text 查文字，省略时只列出文字布局）/ action=click_text（text 按文字点击，match 选第几个匹配）/ action=shot 加 ocr:true（返回文字布局而不是截图）；inspect_window 会提示 OCR 是否可用。';
 
 const POLICY_NOTE = '按应用设置的模式策略优先于当前模式：策略要前台的程序会进入 L3 授权（提示音+非抢焦点通知，超时默认拒绝；通过后再申请管理员权限），用户拒绝时这一步失败；策略要 session 的程序会在独立子会话容器里做；策略要后台的程序只把输入投给它的窗口。';
 const SESSION_NOTE = `操作用户的电脑（session 模式：独立子会话容器里用真实输入，不占主桌面键鼠，看不到主桌面已开的窗口）。读无障碍文字用 uia；看视觉用 shot；输入用 click/type 等真实输入。管理员权限的程序在这里也能用。action 取后台模式的同一套（open/shot/click/type/press/scroll/uia/...）。用户要求从子会话打开浏览器或网页时，用 open 传 url（在子会话自己的默认浏览器里打开，不占主桌面）；不要改用主桌面上的 page_* 专用浏览器。`;
@@ -26,16 +31,28 @@ const SCREEN_NOTE = `操作用户的电脑（前台模式）：用户把电脑�
 
 export const FORMAT_NOTE = '格式不对时保存会被拒绝并说明哪里不对。文件是 JSON：name（操作名，中文也行，不含 / 和 .）、category（分类，比如 wechat、bilibili）、description、params（{名字:{type,required?}}）、steps。步骤各取一种：open｜click｜type {into,text}｜press｜wait {text|anchor|url,seconds?}｜check｜extract {list,fields,limit?}｜script（可 return，as 存成值）。锚点 {role?,name?,text?,css?,nth?（从 0 数）}，role、name 用 page_read 里看到的；extract 的字段可以只写 attr，读列表项自己。文字里的 {{参数}} 会代入。会向外发出的步骤标 outward:true。extract 一条都没有、某个字段每条都空、带 as 的 script 结果为空，都算没跑通；本来就可能为空的（比如没有未读）在那一步加 allowEmpty:true。check 最多等 3 秒。没跑通而且还没有向外的动作时，会依次试最近 2 个旧版本。onAlarm:true 表示例行操作，procedure_routines 时自动跑（不能有必填参数和 outward 步骤）；summary 可用 {{as 名}} 和 {{count}}。messages 把 extract 的字段记成消息：channel、conversationType 写死，accountId、conversationId、messageId、speakerId、content 必填，其余可选，都是 {{字段}} 模板，outgoing 算出 true 表示是你自己发的。\n用户电脑上用 desktop 走通的：后台模式写 where:"desktop"，前台模式写 where:"screen"（只能在前台模式下跑），子会话容器（session 模式）里走通的写 where:"session"（在独立子会话里用真实输入回放，不占主桌面键鼠）。步骤各取一种：open（程序名或窗口标题，比如「微信」「朋友圈」）｜click {x,y,double?,right?,hold?}｜drag {x,y,x2,y2,right?,hold?}｜type {text,x?,y?}｜press（同 desktop 的按键，可加 hold）｜scroll {direction,x?,y?}｜wait {seconds}；每一步都能加 reason（为什么做，写进审计）。x、y 是 desktop 截图上的像素（desktop 是窗口的截图，screen 是整个屏幕的截图），大小变了会按比例跟着变。回放时步与步之间不停，手动做时等过的地方（点完才弹出的窗口）要写 wait。不能用 onAlarm、summary、messages。跑完会给最后一张截图，自己看做成了没有。';
 
+/** 桌面工具需要的最小接口；locate/winState 可选（语义锚点与过期状态拒绝）。 */
+export type DesktopHands = Pick<Desktop, 'act'> & {
+  about?(): { app?: string; exe?: string; title?: string } | undefined;
+  windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]>;
+  locate?(anchor: DesktopAnchor): Promise<{ x: number; y: number } | undefined>;
+  winState?(): Promise<WindowState | undefined>;
+};
+
 export interface ToolsDeps {
   browser: Pick<Browser, 'run'> & Partial<Pick<Browser, 'tabs' | 'switchTab' | 'closePage'>>; library: ProcedureLibrary;
   /** Where what procedures read as messages is filed; without one the rows are only returned. */
   messages?: MessageSink;
+  /** 会话污点跟踪：读过不受信任内容后保存 risky 操作要落草稿。 */
+  taint?: TaintTracker;
+  /** 人工盲接管（handoff）通道：procedure_run 里的 handoff 步通过它等用户点继续/取消。 */
+  handoff?: HandoffHook;
   /** Background mode: one window, posted input. */
-  desktop?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
+  desktop?: DesktopHands;
   /** Foreground mode is on: the desktop tool works the whole screen through these instead; saved operations still replay through `desktop`. */
-  screen?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
+  screen?: DesktopHands;
   /** Session mode: the child-session container's desktop (real input); saved `where: 'session'` operations replay through these. */
-  session?: Pick<Desktop, 'act'> & { about?(): { app?: string; exe?: string; title?: string } | undefined; windows?(): Promise<{ hwnd: number; title?: string; exe?: string }[]> };
+  session?: DesktopHands;
   /** Per-app policies: which mode this one step should run in; absent when the host has no policies. */
   pick?(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined>;
   /** The mode the user's computer is in now; absent when the host does not offer desktop control at all. */
@@ -86,6 +103,31 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   const REF = 'ref 是 page_read 里方括号中的编号';
   const ref = (value: unknown) => ({ ref: whole(value, REF) });
   const where = (page: Page) => page.location();
+  const taintTracker = deps.taint;
+  /** 读取页面内容就把来源 origin 记进污点（可信名单里的不标）。 */
+  const markPageRead = async (page: Page, detail: string): Promise<void> => {
+    if (!taintTracker) return;
+    try {
+      const loc = await page.location();
+      const url = loc.includes(' · ') ? loc.slice(loc.lastIndexOf(' · ') + 3) : loc;
+      const origin = originOf(url);
+      if (origin) taintTracker.mark('page', origin, detail);
+    } catch { /* best effort */ }
+  };
+  const markDesktopRead = (target: unknown, detail: string, wholeScreen: boolean): void => {
+    if (!taintTracker) return;
+    if (wholeScreen) { taintTracker.mark('desktop', '整个屏幕', detail); return; }
+    const about = (target as { about?(): { app?: string; exe?: string; title?: string } | undefined } | undefined)?.about?.();
+    const label = about ? `app ${about.exe ?? about.app ?? '?'}「${about.title ?? ''}」` : '桌面窗口';
+    taintTracker.mark('desktop', label, detail);
+  };
+  const markDesktopStep = (step: DesktopInput, target: DesktopHands | undefined, wholeScreen: boolean): void => {
+    const action = String(step.action ?? '');
+    if (action === 'clipboard' && step.op === 'get') { taintTracker?.mark('clipboard', '剪贴板', 'clipboard get'); return; }
+    const reads = action === 'shot' || action === 'zoom' || action === 'inspect' || action === 'locate_text' || action === 'click_text'
+      || (action === 'uia' && (step.op === 'list' || step.op === 'getText'));
+    if (reads) markDesktopRead(target, action, wholeScreen);
+  };
   // A JS dialog blocks the page; it was already dismissed (confirm/prompt as Cancel, alert as OK) so the agent is told
   // what it said rather than left to wonder why a step did nothing.
   const dialogNote = (page: Page) => {
@@ -99,7 +141,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   };
   const page: ToolSpec[] = [
     defineTool({ name: 'page_open', description: '在内置 Chromium 无头浏览器里打开一个地址（浏览器没开会先启动它，独立 profile，不打开、不触碰用户日常浏览器，不用用户的鼠标键盘），返回页面上的元素和文字，同 page_read。要扫码登录时用 page_shot 把二维码截给用户；登录态会留在专用 profile 里。只在需要 agent 专用浏览器时用；用户明确要求从子会话打开浏览器或网页时，改用 desktop 的 open(url=...)。', parameters: { url: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); return (await p.read()) + dialogNote(p); }); } }),
+      execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); const text = (await p.read()) + dialogNote(p); await markPageRead(p, 'page_open'); return text; }); } }),
     ...(deps.browser?.tabs && deps.browser?.switchTab ? [
       defineTool({ name: 'page_tabs', description: '列出浏览器里开着的标签页（包括网页自己弹出的新窗口），按它们所在的窗口分组，标出当前在操作的那个；再用 page_switch 切过去。', parameters: { reason: REASON },
         execute: async () => {
@@ -141,7 +183,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'page_read', description: '读当前页面：每个可操作元素一行，[编号] 角色 名称；编号在页面不跳转时一直有效。page 翻看更多元素，ref 只看某个元素里面。之后附可见文字（截断）。', parameters: { page: { type: 'integer' }, ref: { type: 'integer' }, reason: REASON },
       execute: async ({ page: index, ref: scope }) => {
         const options = { ...(index === undefined ? {} : { page: whole(index, 'page 应该是 1 以上的整数') }), ...(scope === undefined ? {} : ref(scope)) };
-        return run(p => p.read(options), true);
+        return run(async p => { const text = await p.read(options); await markPageRead(p, 'page_read'); return text; }, true);
       } }),
     defineTool({ name: 'page_click', description: '点 page_read 给出的编号。', parameters: { ref: { type: 'integer', required: true }, reason: REASON },
       execute: async args => { const target = ref(args.ref); return run(async p => { await p.click(target); return `已点击 [${args.ref}]，现在：${await where(p)}${dialogNote(p)}`; }); } }),
@@ -167,10 +209,10 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         }, true);
       } }),
     defineTool({ name: 'page_shot', description: '截当前页面一张图；只在读文字看不明白时用，图片很占地方。', parameters: { reason: REASON },
-      execute: async () => ({ text: '这是专用浏览器当前页面的截图。', images: [{ data: await run(p => p.shot(), true), mediaType: 'image/png' }] }) }),
+      execute: async () => { const data = await run(async p => { const shot = await p.shot(); await markPageRead(p, 'page_shot'); return shot; }, true); return { text: '这是专用浏览器当前页面的截图。', images: [{ data, mediaType: 'image/png' }] }; } }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS 函数体（必须写 return 返回能转成 JSON 的值，不要传未调用的 () => ...），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
       execute: async ({ script }) => {
-        try { return await run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000)); }
+        try { return await run(async p => { const text = cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000); await markPageRead(p, 'page_eval'); return text; }); }
         catch (error) {
           const text = errorText(error);
           // Arbitrary JS is not idempotent: never replay it after a dropped socket or a timeout, and say so.
@@ -181,7 +223,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         }
       } }),
     defineTool({ name: 'page_delta', description: '只读当前页面相对上次读取/增量观察的变化（+ 新增 / ~ 变更 / - 消失 的控件 ref，以及新增文字），大幅减少 token 消耗；跳转或无基线时返回精简快照。', parameters: { reason: REASON },
-      execute: async () => run(async p => p.delta ? p.delta() : p.read({ page: 1 }), true) }),
+      execute: async () => run(async p => { const text = p.delta ? await p.delta() : await p.read({ page: 1 }); await markPageRead(p, 'page_delta'); return text; }, true) }),
     defineTool({ name: 'page_batch', description: '一次 MCP 往返连跑多步网页操作（click/type/press/scroll/wait/expect/eval/open），支持 optional 与本地 expect 断言，遇到 outward:true（未传 confirm:true）或断言失败立刻停下。等待请优先用 expect 或带 condition 的 wait（满足即返回，别盲写 seconds:10）。末尾默认已返回最终页面增量，无需再紧跟一次 page_read。', parameters: {
       steps: { type: 'string', required: true, description: 'JSON 数组字符串，例如 [{"action":"type","ref":1,"text":"hi"},{"action":"click","ref":2},{"action":"expect","condition":{"text":"结果"},"seconds":3}]' },
       stopOnError: { type: 'boolean', description: '某步失败就停（默认 true）' },
@@ -198,6 +240,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         returnDelta: input.returnDelta !== false,
       });
       if (!outcome.ok) throw new Error(outcome.text);
+      await markPageRead(p, 'page_batch');
       return outcome.text;
     }) }),
   ];
@@ -240,15 +283,31 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         const hasTrace = Boolean(fromTrace?.trim());
         const modes = Number(hasJson) + Number(hasPatch) + Number(hasTrace);
         if (modes === 0) {
-          return `操作文件的格式：\n${FORMAT_NOTE}\n局部修补：procedure_save(path="分类/操作", patch='{"steps":[{"step":2,"op":"replace","value":{...}}]}')。\n轨迹蒸馏：procedure_save(fromTrace="紧凑轨迹文本", path="分类/操作") 或传 JSON 选项 {trace?,name?,category?,description?,where?,session?,tool?}。`;
+          return `操作文件的格式：\n${FORMAT_NOTE}\n局部修补：procedure_save(path="分类/操作", patch='{"steps":[{"step":2,"op":"replace","value":{...}}]}')。\n轨迹蒸馏：procedure_save(fromTrace="紧凑轨迹文本", path="分类/操作") 或传 JSON 选项 {trace?,name?,category?,description?,where?,session?,tool?}。\n新增：锚点可加 testId（匹配 data-testid）；步骤可加 {\"handoff\":{\"prompt\":\"...\",\"timeoutSeconds?\":600,\"verify?\":{...}}} 等你手动操作（继续后只读校验）；桌面 click/type 可加 anchor {automationId?,controlType?,name?,text?} 优先按锚点找、找不到才用 x,y（strictAnchor 可要求必须命中）。保存时会体检选择器：哈希 class、深层 nth-child 会给警告，改用 role+name / text / testId。读过不受信任网页或桌面内容的会话里保存含 desktop/outward/script 的操作会先落成草稿，要用户在设置页「操作审阅」批准后才能回放。`;
         }
         if (modes > 1) throw new Error('没有保存：json、patch 和 fromTrace 只能三选一');
 
         const saveChecked = (rawJson: string) => {
           const withWin = withWindow(rawJson);
-          const { path, version } = deps.library.save(withWin);
-          const advice = desktopAdvice(deps.library.get(path)!);
-          return `已保存 ${path}（第 ${version} 版），可以用 procedure_run 跑了。${advice.length ? `\n先看看这几处：\n${advice.map(line => `- ${line}`).join('\n')}` : ''}`;
+          // 污点门禁：脏会话保存 risky 操作（桌面/outward/script）先落成草稿，由用户在设置页审阅后批准。
+          let parsed: Procedure | undefined;
+          try { parsed = JSON.parse(withWin) as Procedure; } catch { parsed = undefined; }
+          let finalJson = withWin;
+          if (parsed) {
+            const risky = isRiskyProcedure(parsed);
+            if (risky.risky && deps.taint?.dirty() === true && parsed.draft !== true) {
+              const draftNote = `会话读过不受信任内容：${deps.taint.summary(120)}；${risky.reasons.slice(0, 3).join('；')}`;
+              finalJson = JSON.stringify({ ...parsed, draft: true, draftNote });
+            }
+          }
+          const { path, version } = deps.library.save(finalJson);
+          const saved = deps.library.get(path)!;
+          const advice = [...desktopAdvice(saved), ...lintText(lintProcedure(saved))];
+          const tail = advice.length ? `\n先看看这几处：\n${advice.map(line => `- ${line}`).join('\n')}` : '';
+          if (saved.draft) {
+            return `已保存 ${path}（第 ${version} 版，草稿）。${saved.draftNote ? `\n原因：${saved.draftNote}` : ''}\n草稿不能回放；请用户在 DSH 设置页「操作审阅」批准后再跑。${tail}`;
+          }
+          return `已保存 ${path}（第 ${version} 版），可以用 procedure_run 跑了。${tail}`;
         };
 
         try {
@@ -302,10 +361,11 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   ];
   const live = deps.screen ?? deps.desktop;
   const desktop: ToolSpec[] = !live ? [] : [
-    defineTool({ name: 'desktop', description: (deps.screen ? SCREEN_NOTE : deps.mode?.() === 'session' ? SESSION_NOTE : DESKTOP_NOTE) + (deps.pick ? POLICY_NOTE : ''), parameters: {
+    defineTool({ name: 'desktop', description: (deps.screen ? SCREEN_NOTE : deps.mode?.() === 'session' ? SESSION_NOTE : DESKTOP_NOTE) + (deps.pick ? POLICY_NOTE : '') + OCR_NOTE, parameters: {
       action: { type: 'string', required: true }, app: { type: 'string' }, url: { type: 'string' }, path: { type: 'string' }, file: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' },
       double: { type: 'boolean' }, right: { type: 'boolean' }, hold: { type: 'number' }, text: { type: 'string' }, stream: { type: 'boolean' }, submit: { type: 'boolean' }, key: { type: 'string' }, direction: { type: 'string' }, op: { type: 'string' }, ref: { type: 'string' }, value: { type: 'string' }, max: { type: 'number' }, quiet: { type: 'boolean' }, observe: { type: 'string', description: '观察模式：none（0 图仅返回结果）、delta（0 图返回控件/文字增量，open 时返回 UIA 列表并建基线）、crop、full' }, shot: { type: 'boolean' },
       hive: { type: 'string' }, name: { type: 'string' }, pid: { type: 'number' }, title: { type: 'string' },
+      ocr: { type: 'boolean', description: '仅 shot：返回纯文本文字布局（OCR）而不是截图' }, match: { type: 'number', description: 'click_text：用第几个匹配（从 1 起，默认 1）' },
       seconds: { type: 'number' }, every: { type: 'number' }, from: { type: 'number' }, to: { type: 'number' }, at: { type: 'number' }, pause: { type: 'boolean' }, reason: REASON,
     }, execute: async (input, context) => {
       context.signal.throwIfAborted();
@@ -320,6 +380,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const exec = () => targetLive.act(step);
       const needsLock = step.action !== 'review' && step.action !== 'inspect';
       const outcome = needsLock && deps.withDesktopLock ? await deps.withDesktopLock(exec) : await exec();
+      markDesktopStep(step, targetLive, wholeScreen);
       return pictured(outcome, wholeScreen ? '这是用户电脑整个屏幕的截图。' : '这是用户电脑上当前窗口的截图。');
     } }),
     defineTool({ name: 'batch', description: '一次调用按顺序做多步桌面动作（确定的一串 click/type/press/scroll/uia/paste，中间可 wait 秒或 expect 本地断言）：前面各步不附图、只有最后一步附一张截图校验（verify:false 可全程 0 图）。连续 UIA 填表/点击也强烈建议合并进一次 batch，避免多轮往返。steps 是 JSON 字符串数组，支持 optional:true 跳过可容忍步骤、outward:true 不可逆边界强停（需 confirm:true）。失败照实说，不重试、不伪造。', parameters: {
@@ -386,13 +447,16 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         reason: typeof input.reason === 'string' ? input.reason : undefined,
       });
       const outcome = deps.withDesktopLock ? await deps.withDesktopLock(runBatchWork) : await runBatchWork();
+      if (steps.some(s => (s.action === 'uia' && (s.op === 'list' || s.op === 'getText')) || (s.action === 'clipboard' && s.op === 'get'))) markDesktopRead(target, 'batch', deps.screen !== undefined);
       return outcome.image ? { text: outcome.text, images: [{ ...outcome.image, caption: '这是这一批最后一步之后用户电脑上的截图。' }] } : { text: outcome.text };
     } }),
     defineTool({ name: 'inspect_window', description: '先看一个窗口是什么程序、该怎么读它（无障碍文字 uia / 截图 / 网页 CDP），免得对没有可读控件的程序盲目截图、或对网页白列控件。只读，不点不动、不抢焦点。不传 app 就查当前绑定的窗口（后台）或最大的窗口（前台）。', parameters: { app: { type: 'string' }, reason: REASON },
       execute: async input => {
         const step: DesktopInput = { action: 'inspect', ...(typeof input.app === 'string' && input.app.trim() ? { app: input.app.trim() } : {}), ...(typeof input.reason === 'string' ? { reason: input.reason } : {}) };
         const routed = deps.pick ? await deps.pick(step as unknown as Record<string, unknown>) : undefined;
-        return (await (routed?.live ?? live).act(step)).text;
+        const result = await (routed?.live ?? live).act(step);
+        markDesktopRead(routed?.live ?? live, 'inspect', deps.screen !== undefined);
+        return result.text;
       } }),
   ];
   const inbox = deps.inbox;
@@ -467,6 +531,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   async function runStored(path: string, input: Record<string, unknown>, signal: AbortSignal, confirm = false): Promise<ToolResult> {
     const procedure = deps.library.get(path);
     if (!procedure) throw new Error(`没有 ${path} 这个操作，先用 computer_use 看看有哪些`);
+    if (procedure.draft) throw new Error(`PROCEDURE_DRAFT：${path} 是草稿，等待用户在设置页「操作审阅」批准后才能回放`);
+    const hooks = deps.handoff ? { handoff: deps.handoff } : undefined;
     checkArgs(procedure, input);
     const kept = deps.library.kept(path);
     if (procedure.where === 'mixed') {
@@ -483,6 +549,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const wrapHands = (target: ToolsDeps['desktop']) => target && ({
         act: async (step: DesktopInput) => { const result = await target.act(step); last = result.image ?? last; return result; },
         about: () => target.about?.(),
+        locate: async (anchor: Parameters<NonNullable<DesktopHands['locate']>>[0]) => target.locate?.(anchor),
+        winState: async () => target.winState?.(),
       });
       const executeMixed = async (page?: Parameters<Parameters<typeof run>[0]>[0], queued?: AbortSignal) => {
         const runtime: MixedRuntime = {
@@ -492,7 +560,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           ...(surfaces.has('session') ? { session: wrapHands(deps.session) } : {}),
         };
         const mergedSignal = queued ? AbortSignal.any([queued, signal]) : signal;
-        return runVersions(procedure, kept, input, runtime, mergedSignal, deps.isHalted);
+        return runVersions(procedure, kept, input, runtime, mergedSignal, deps.isHalted, hooks);
       };
       try {
         const runBody = () => surfaces.has('page')
@@ -508,7 +576,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         const repair = !result.outwardDone && !deps.isHalted?.() ? repairPackText(path, buildRepairPack(ran, result)) : '';
         return { text: failureWithHint(path, result, result.wanted) + repair + seen, images };
       }
-      const body = Object.keys(result.values).length || result.rows.length ? resultText(result) : '做完了。';
+      const body = (Object.keys(result.values).length || result.rows.length ? resultText(result) : '做完了。') + (result.notes?.length ? `\n（${result.notes.join('；')}）` : '');
       return { text: body + seen + (fallback ? `\n（${fallbackText(fallback)}）` : ''), images };
     }
     // Each mode replays what was found in it: one window in the background, the whole screen in the foreground.
@@ -524,13 +592,13 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     }
     let outcome, last: DesktopResult['image'];
     // On the desktop (and in a session container) every step answers with a picture; the last one is what the run is checked by.
-    const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; }, about: () => live.about?.() };
+    const hands = live && { act: async (step: DesktopInput) => { const result = await live.act(step); last = result.image ?? last; return result; }, about: () => live.about?.(), locate: async (anchor: Parameters<NonNullable<DesktopHands['locate']>>[0]) => live.locate?.(anchor), winState: async () => live.winState?.() };
       try {
         outcome = procedure.where !== undefined
           ? await (deps.withDesktopLock
-            ? deps.withDesktopLock(() => runVersions(procedure, kept, input, hands!, signal, deps.isHalted))
-            : runVersions(procedure, kept, input, hands!, signal, deps.isHalted))
-          : await run((p, queued) => runVersions(procedure, kept, input, p, AbortSignal.any([queued, signal]), deps.isHalted));
+            ? deps.withDesktopLock(() => runVersions(procedure, kept, input, hands!, signal, deps.isHalted, hooks))
+            : runVersions(procedure, kept, input, hands!, signal, deps.isHalted, hooks))
+          : await run((p, queued) => runVersions(procedure, kept, input, p, AbortSignal.any([queued, signal]), deps.isHalted, hooks));
       } catch (error) { noteRun(deps.library, path, { thrown: error }); throw error; }
     noteRun(deps.library, path, outcome);
     const { result, ran, fallback } = outcome;
@@ -540,7 +608,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       const repair = !result.outwardDone && !deps.isHalted?.() ? repairPackText(path, buildRepairPack(ran, result)) : '';
       return { text: failureWithHint(path, result, result.wanted) + repair + seen, images };
     }
-    if (procedure.where !== undefined) return { text: '做完了。' + (fallback ? `（${fallbackText(fallback)}趁现在用 desktop 把最新版走通再存。）` : '') + (seen || '（没有截图，用 desktop shot 看看结果）'), images };
+    if (procedure.where !== undefined) return { text: '做完了。' + (result.notes?.length ? `\n（${result.notes.join('；')}）` : '') + (fallback ? `（${fallbackText(fallback)}趁现在用 desktop 把最新版走通再存。）` : '') + (seen || '（没有截图，用 desktop shot 看看结果）'), images };
     // The version that ran declares what it read, and its own arguments are what fill the records.
     const messages = ran.where === undefined && ran.messages && result.rows.length ? await filed(path, ran.messages, result.rows, checkArgs(ran, input)) : '';
     return { text: resultText(result) + messages + (fallback ? `\n（${fallbackText(fallback)}页面可能改了，或新旧页面并存。趁现在修：用 page_* 看看现在的页面，改好再 procedure_save，新旧页面都要能跑。）` : '') };

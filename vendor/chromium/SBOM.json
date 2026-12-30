@@ -36,7 +36,7 @@
     {
       "SPDXID": "SPDXRef-EvolutionComputerUseWin",
       "name": "evolution-computer-use-win",
-      "versionInfo": "0.7.1",
+      "versionInfo": "0.8.0",
       "downloadLocation": "NOASSERTION",
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT"

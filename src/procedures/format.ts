@@ -1,11 +1,15 @@
 import { PAGE_KEYS } from '../browser/page.ts';
 import { desktopKey, holdMs, UIA_OPS } from '../desktop/desktop.ts';
 
-/** Finds an element by what a person sees: its role and name, text it shows, or a CSS selector; `nth` picks among several. */
-export interface Anchor { role?: string; name?: string; text?: string; css?: string; nth?: number }
+/** Finds an element by what a person sees: its role and name, text it shows, `data-testid`, or a CSS selector; `nth` picks among several. */
+export interface Anchor { role?: string; name?: string; text?: string; css?: string; testId?: string; nth?: number }
 export interface Condition { text?: string; anchor?: Anchor; url?: string }
 export interface ExtractSpec { list: Anchor; fields: Record<string, Anchor & { attr?: string }>; limit?: number }
 export type Target = { ref: number } | { anchor: Anchor };
+/** 人工盲接管：暂停等用户操作，用户点「继续」后做只读校验再恢复。 */
+export interface HandoffVerify { text?: string; url?: string; anchor?: Anchor }
+export interface HandoffSpec { prompt: string; timeoutSeconds?: number; verify?: HandoffVerify }
+export interface DesktopHandoffSpec { prompt: string; timeoutSeconds?: number; verify?: { text?: string } }
 export type Step =
   | { open: string }
   | { click: Anchor; outward?: boolean }
@@ -14,7 +18,8 @@ export type Step =
   | { wait: Condition & { seconds?: number } }
   | { check: Condition }
   | { extract: ExtractSpec; allowEmpty?: boolean; saveAs?: string }
-  | { script: string; as?: string; saveAs?: string; outward?: boolean; allowEmpty?: boolean };
+  | { script: string; as?: string; saveAs?: string; outward?: boolean; allowEmpty?: boolean }
+  | { handoff: HandoffSpec };
 export interface Param { type: 'string' | 'number' | 'boolean'; required?: boolean; description?: string }
 /** How the rows of the last `extract` become message records; every value is a template over the row and the arguments. */
 export interface MessageMap {
@@ -29,21 +34,30 @@ export type Direction = 'up' | 'down' | 'left' | 'right';
 /** Steps on the user's computer, the `desktop` actions written down: nothing to read there, only pictures. */
 // 每一步都可以加 reason（为什么做这一步）：原样写进审计，用户看得见 agent 的打算。
 export type UiaOp = (typeof UIA_OPS)[number];
+/** 桌面步骤的语义锚点（优先于存档坐标）：UIA 的 AutomationId / ControlType+Name，或 OCR 文本。 */
+export interface DesktopAnchor { automationId?: string; controlType?: string; name?: string; text?: string }
 export type DesktopStep =
   | { open: string; reason?: string }
-  | { click: Point & { double?: boolean; right?: boolean; hold?: number }; outward?: boolean; reason?: string }
+  | { click: Point & { double?: boolean; right?: boolean; hold?: number; anchor?: DesktopAnchor; strictAnchor?: boolean }; outward?: boolean; reason?: string }
   | { drag: Point & { x2: number; y2: number; right?: boolean; hold?: number }; outward?: boolean; reason?: string }
-  | { type: { text: string } & Partial<Point>; outward?: boolean; reason?: string }
+  | { type: { text: string } & Partial<Point> & { anchor?: DesktopAnchor; strictAnchor?: boolean }; outward?: boolean; reason?: string }
   | { press: string; hold?: number; outward?: boolean; reason?: string }
   | { scroll: { direction: Direction } & Partial<Point>; reason?: string }
   | { wait: { seconds: number }; reason?: string }
-  | { uia: { op: UiaOp; ref?: string; value?: string; max?: number }; saveAs?: string; outward?: boolean; reason?: string };
+  | { uia: { op: UiaOp; ref?: string; value?: string; max?: number }; saveAs?: string; outward?: boolean; reason?: string }
+  | { handoff: DesktopHandoffSpec; reason?: string };
 /** Execution surface for each step inside a mixed browser+desktop procedure. */
 export type Surface = 'page' | Computer;
 export type MixedStep =
   | ({ surface: 'page' } & Step)
   | ({ surface: Computer } & DesktopStep);
-interface Common { name: string; category: string; description: string; params: Record<string, Param> }
+interface Common {
+  name: string; category: string; description: string; params: Record<string, Param>;
+  /** 草稿：会话污点门禁落下的版本，等用户在设置页「操作审阅」批准后才能回放。 */
+  draft?: true;
+  /** 为什么是草稿（≤500 字）。只有 draft 时才有。 */
+  draftNote?: string;
+}
 export interface PageProcedure extends Common { where?: undefined; steps: Step[]; onAlarm?: boolean; summary?: string; messages?: MessageMap }
 /** `desktop` is replayed in background mode (one window), `screen` in foreground mode (the whole screen, real input), `session` in a child session container (a full session desktop). */
 export type Computer = 'desktop' | 'screen' | 'session';
@@ -62,11 +76,11 @@ export const GUIDE_NAME = '目录';
 export const UNSORTED = '未分类';
 const FIELD_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,30}$/;
 const TEMPLATE = /\{\{(vars\.[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*)\}\}/g;
-const ACTIONS = ['open', 'click', 'type', 'press', 'wait', 'check', 'extract', 'script'] as const;
-const EXTRAS: Record<(typeof ACTIONS)[number], string[]> = { open: [], click: ['outward'], type: ['outward'], press: ['outward'], wait: [], check: [], extract: ['allowEmpty', 'saveAs'], script: ['as', 'saveAs', 'outward', 'allowEmpty'] };
+const ACTIONS = ['open', 'click', 'type', 'press', 'wait', 'check', 'extract', 'script', 'handoff'] as const;
+const EXTRAS: Record<(typeof ACTIONS)[number], string[]> = { open: [], click: ['outward'], type: ['outward'], press: ['outward'], wait: [], check: [], extract: ['allowEmpty', 'saveAs'], script: ['as', 'saveAs', 'outward', 'allowEmpty'], handoff: [] };
 const SURFACES: readonly Surface[] = ['page', 'desktop', 'screen', 'session'];
 const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
-const ANCHOR_KEYS = ['role', 'name', 'text', 'css', 'nth'];
+const ANCHOR_KEYS = ['role', 'name', 'text', 'css', 'testId', 'nth'];
 const MAX_STEPS = 40, MAX_SCRIPT = 4000, MAX_TEXT = 500;
 
 const stringifyValue = (value: unknown): string =>
@@ -111,14 +125,48 @@ function text(value: unknown, path: string, max = MAX_TEXT, known?: ReadonlySet<
 }
 const optionalText = (value: unknown, path: string, known?: ReadonlySet<string>) => value === undefined ? undefined : text(value, path, MAX_TEXT, known);
 const flag = (value: unknown, path: string) => value === undefined ? undefined : typeof value === 'boolean' ? value : fail(path, '应该是 true 或 false');
+const DESKTOP_ANCHOR_KEYS = ['automationId', 'controlType', 'name', 'text'] as const;
+/** 桌面语义锚点：至少写一个，回放时优先按它找控件，找不到才用 x/y。 */
+function desktopAnchorSpec(value: unknown, path: string, known: ReadonlySet<string>): DesktopAnchor {
+  const input = record(value, path);
+  only(input, DESKTOP_ANCHOR_KEYS, path);
+  const out: DesktopAnchor = {};
+  for (const key of DESKTOP_ANCHOR_KEYS) { const field = optionalText(input[key], `${path}.${key}`, known); if (field !== undefined) out[key] = field; }
+  if (!out.automationId && !out.controlType && !out.name && !out.text) fail(path, '桌面上至少要有 automationId、controlType、name、text（OCR）中的一个');
+  return out;
+}
+/** 人工盲接管：prompt 1-300 字，timeoutSeconds 1-3600（默认 600）；桌面只支持 text 校验，网页支持 text/url/anchor。 */
+function handoffSpec(value: unknown, path: string, known: ReadonlySet<string>, desktop: boolean): HandoffSpec | DesktopHandoffSpec {
+  const input = record(value, `${path}.handoff`);
+  only(input, ['prompt', 'timeoutSeconds', 'verify'], `${path}.handoff`);
+  const prompt = text(input.prompt, `${path}.handoff.prompt`, 300, known);
+  let timeoutSeconds: number | undefined;
+  if (input.timeoutSeconds !== undefined) {
+    if (typeof input.timeoutSeconds !== 'number' || !Number.isFinite(input.timeoutSeconds) || input.timeoutSeconds < 1 || input.timeoutSeconds > 3600) fail(`${path}.handoff.timeoutSeconds`, '应该是 1 到 3600 的秒数');
+    timeoutSeconds = input.timeoutSeconds as number;
+  }
+  let verify: HandoffVerify | { text?: string } | undefined;
+  if (input.verify !== undefined) {
+    const v = record(input.verify, `${path}.handoff.verify`);
+    if (desktop) {
+      only(v, ['text'], `${path}.handoff.verify`);
+      const verifyText = optionalText(v.text, `${path}.handoff.verify.text`, known);
+      if (!verifyText) fail(`${path}.handoff.verify`, '桌面上的 handoff 校验只支持 text');
+      verify = { text: verifyText };
+    } else {
+      verify = condition(v, `${path}.handoff.verify`, known);
+    }
+  }
+  return { prompt, ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }), ...(verify === undefined ? {} : { verify }) };
+}
 
 /** `bare` is for an extract field that names only an attribute: it reads the list item itself. */
 function anchor(value: unknown, path: string, known: ReadonlySet<string>, extra: readonly string[] = [], bare = false): Anchor {
   const input = record(value, path);
   only(input, [...ANCHOR_KEYS, ...extra], path);
   const out: Anchor = {};
-  for (const key of ['role', 'name', 'text', 'css'] as const) { const field = optionalText(input[key], `${path}.${key}`, known); if (field !== undefined) out[key] = field; }
-  if (!bare && !out.role && !out.name && !out.text && !out.css) fail(path, '至少要有 role、name、text、css 中的一个');
+  for (const key of ['role', 'name', 'text', 'css', 'testId'] as const) { const field = optionalText(input[key], `${path}.${key}`, known); if (field !== undefined) out[key] = field; }
+  if (!bare && !out.role && !out.name && !out.text && !out.css && !out.testId) fail(path, '至少要有 role、name、text、css、testId 中的一个');
   if (input.nth !== undefined) { if (!Number.isSafeInteger(input.nth) || (input.nth as number) < 0 || (input.nth as number) > 50) fail(`${path}.nth`, '应该是 0 到 50 的整数'); out.nth = input.nth as number; }
   return out;
 }
@@ -198,9 +246,10 @@ function step(value: unknown, path: string, known: Set<string>, taken: Set<strin
       if (allowEmpty !== undefined && as === undefined && saveAs === undefined) fail(`${path}.allowEmpty`, '只用在带 as 或 saveAs 的脚本上');
       return { script: text(input.script, `${path}.script`, MAX_SCRIPT), ...(as === undefined ? {} : { as }), ...(saveAs === undefined ? {} : { saveAs }), ...extra, ...empty };
     }
+    case 'handoff': return { handoff: handoffSpec(input.handoff, path, known, false) as HandoffSpec };
   }
 }
-const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'wait', 'uia'] as const;
+const DESKTOP_ACTIONS = ['open', 'click', 'drag', 'type', 'press', 'scroll', 'wait', 'uia', 'handoff'] as const;
 const DIRECTIONS: Direction[] = ['up', 'down', 'left', 'right'];
 function coordinate(value: unknown, path: string): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 4000 ? value : fail(path, '应该是截图上的像素（0 到 4000 的数）');
@@ -230,9 +279,12 @@ function desktopStep(value: unknown, path: string, known: Set<string>, savedVars
     case 'open': return { open: text(input.open, `${path}.open`, 200, known), ...named };
     case 'click': {
       const body = record(input.click, `${path}.click`);
-      only(body, ['x', 'y', 'double', 'right', 'hold'], `${path}.click`);
+      only(body, ['x', 'y', 'double', 'right', 'hold', 'anchor', 'strictAnchor'], `${path}.click`);
       const double = flag(body.double, `${path}.click.double`), right = flag(body.right, `${path}.click.right`);
-      return { click: { x: coordinate(body.x, `${path}.click.x`), y: coordinate(body.y, `${path}.click.y`), ...(double ? { double } : {}), ...(right ? { right } : {}), ...held(body.hold, `${path}.click.hold`) }, ...extra, ...named };
+      const anchor = body.anchor === undefined ? undefined : desktopAnchorSpec(body.anchor, `${path}.click.anchor`, known);
+      const strictAnchor = flag(body.strictAnchor, `${path}.click.strictAnchor`);
+      if (strictAnchor !== undefined && anchor === undefined) fail(`${path}.click.strictAnchor`, 'strictAnchor 只在带 anchor 时才有意义');
+      return { click: { x: coordinate(body.x, `${path}.click.x`), y: coordinate(body.y, `${path}.click.y`), ...(double ? { double } : {}), ...(right ? { right } : {}), ...held(body.hold, `${path}.click.hold`), ...(anchor === undefined ? {} : { anchor }), ...(strictAnchor === true ? { strictAnchor: true } : {}) }, ...extra, ...named };
     }
     case 'drag': {
       const body = record(input.drag, `${path}.drag`);
@@ -242,8 +294,11 @@ function desktopStep(value: unknown, path: string, known: Set<string>, savedVars
     }
     case 'type': {
       const body = record(input.type, `${path}.type`);
-      only(body, ['text', 'x', 'y'], `${path}.type`);
-      return { type: { text: text(body.text, `${path}.type.text`, 2000, known), ...optionalPoint(body, `${path}.type`) }, ...extra, ...named };
+      only(body, ['text', 'x', 'y', 'anchor', 'strictAnchor'], `${path}.type`);
+      const anchor = body.anchor === undefined ? undefined : desktopAnchorSpec(body.anchor, `${path}.type.anchor`, known);
+      const strictAnchor = flag(body.strictAnchor, `${path}.type.strictAnchor`);
+      if (strictAnchor !== undefined && anchor === undefined) fail(`${path}.type.strictAnchor`, 'strictAnchor 只在带 anchor 时才有意义');
+      return { type: { text: text(body.text, `${path}.type.text`, 2000, known), ...optionalPoint(body, `${path}.type`), ...(anchor === undefined ? {} : { anchor }), ...(strictAnchor === true ? { strictAnchor: true } : {}) }, ...extra, ...named };
     }
     case 'press': {
       const key = text(input.press, `${path}.press`, 40);
@@ -293,6 +348,7 @@ function desktopStep(value: unknown, path: string, known: Set<string>, savedVars
         ...named,
       };
     }
+    case 'handoff': return { handoff: handoffSpec(input.handoff, path, known, true) as DesktopHandoffSpec, ...named };
   }
 }
 function params(value: unknown): Record<string, Param> {
@@ -364,10 +420,15 @@ function parseWindow(value: unknown): { exe?: string; title?: string } {
 
 export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
   const input = record(value, '工具');
-  only(input, ['name', 'category', 'description', 'params', 'where', 'steps', 'onAlarm', 'summary', 'messages', 'window'], '工具');
+  only(input, ['name', 'category', 'description', 'params', 'where', 'steps', 'onAlarm', 'summary', 'messages', 'window', 'draft', 'draftNote'], '工具');
   const name = entryName(input.name, 'name');
   const own = input.category === undefined ? category : entryName(input.category, 'category');
   const declared = params(input.params);
+  const draft = flag(input.draft, 'draft');
+  if (draft === false) fail('draft', '只能写 true（草稿）或不写');
+  const draftNote = optionalText(input.draftNote, 'draftNote', undefined);
+  if (draftNote !== undefined && draft !== true) fail('draftNote', '只有草稿（draft: true）才能写 draftNote');
+  const draftFields = { ...(draft === true ? { draft: true as const } : {}), ...(draftNote === undefined ? {} : { draftNote }) };
   const known = new Set(Object.keys(declared));
   const savedVars = new Set<string>();
   if (!Array.isArray(input.steps) || !input.steps.length || input.steps.length > MAX_STEPS) fail('steps', `要有 1 到 ${MAX_STEPS} 步`);
@@ -392,6 +453,7 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
       name, category: own, description: text(input.description, 'description'), params: declared, where: 'mixed', steps: mixedSteps,
       ...(summary === undefined ? {} : { summary }),
       ...(win === undefined ? {} : { window: win }),
+      ...draftFields,
     };
   }
   if (input.where === 'desktop' || input.where === 'screen' || input.where === 'session') {
@@ -399,7 +461,7 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
     for (const key of ['onAlarm', 'summary', 'messages']) if (input[key] !== undefined) fail(key, '桌面上的操作不能用');
     const steps = (input.steps as unknown[]).map((item, index) => desktopStep(item, `steps[${index}]`, known, savedVars));
     const win = input.window === undefined ? undefined : parseWindow(input.window);
-    return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps, ...(win === undefined ? {} : { window: win }) };
+    return { name, category: own, description: text(input.description, 'description'), params: declared, where: input.where, steps, ...(win === undefined ? {} : { window: win }), ...draftFields };
   }
   const taken = new Set([...known, 'count']);
   const steps = (input.steps as unknown[]).map((item, index) => step(item, `steps[${index}]`, known, taken, savedVars));
@@ -414,6 +476,7 @@ export function parseProcedure(value: unknown, category = UNSORTED): Procedure {
     name, category: own, description: text(input.description, 'description'), params: declared, steps,
     ...(onAlarm === undefined ? {} : { onAlarm }), ...(summary === undefined ? {} : { summary }),
     ...(input.messages === undefined ? {} : { messages: messages(input.messages, fields) }),
+    ...draftFields,
   };
 }
 

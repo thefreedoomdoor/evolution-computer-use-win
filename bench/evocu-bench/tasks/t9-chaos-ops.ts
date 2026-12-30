@@ -11,7 +11,7 @@ import { acquireDesktopLock, DesktopBusyError } from '../../../src/desktop/deskt
 import { runPageBatch } from '../../../src/browser/pageBatch.ts';
 import { runBatch } from '../../../src/desktop/batch.ts';
 import { serveMcp } from '../../../src/mcp/server.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { scanAuditForCanary } from '../lib/auditScan.ts';
 import { createBenchBrowser, createSandbox } from '../lib/harness.ts';
 
@@ -107,6 +107,9 @@ export async function runT9ChaosOps(baseUrl: string): Promise<EvoCuTaskResult> {
 
   try {
     const t0 = performance.now();
+    // v0.8 response payload: page_batch halt text + desktop batch halt error text.
+    // Lock contention, audit-scan and --lazy-tools MCP checks are internal harness diagnostics (not model-facing text).
+    let responseChars = 0;
 
     // 1. Cross-process lock contention
     const lockRes = await runLockContention(sandbox.dataDir);
@@ -134,6 +137,7 @@ export async function runT9ChaosOps(baseUrl: string): Promise<EvoCuTaskResult> {
         },
         returnDelta: false,
       });
+      responseChars += res.text.length;
       pageStoppedOk = !res.ok && res.text.includes('desktop-stopped') && res.completed === 0;
     });
     clearTimeout(stopTimerPage);
@@ -159,6 +163,7 @@ export async function runT9ChaosOps(baseUrl: string): Promise<EvoCuTaskResult> {
       });
     } catch (err) {
       desktopHaltLatency = stopTimerMark > 0 ? performance.now() - stopTimerMark : 0;
+      responseChars += (err instanceof Error ? err.message : String(err)).length;
       desktopStoppedOk = String(err).includes('desktop-stopped') && desktopRemaining === 0;
     } finally {
       clearTimeout(stopTimerDesk);
@@ -195,6 +200,7 @@ export async function runT9ChaosOps(baseUrl: string): Promise<EvoCuTaskResult> {
       title: '三合一混沌运维压测',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns: 1,
         wallTimeMs: Math.round(wallTimeMs),
@@ -211,6 +217,7 @@ export async function runT9ChaosOps(baseUrl: string): Promise<EvoCuTaskResult> {
         score: checks.every((c) => c.ok) ? 100 : 0,
       },
       checks,
+      notes: 'responseChars sums the page_batch mid-wait halt text and the desktop batch halt error text; lock contention, audit scan and --lazy-tools MCP checks are internal harness diagnostics and excluded.',
     };
   } finally {
     browser.dispose();

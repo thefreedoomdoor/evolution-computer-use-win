@@ -90,6 +90,10 @@ export interface BatchOptions {
   checkPopup?(): Promise<string | undefined>;
   /** Abort immediately when an unexpected popup/new window appears between steps. */
   abortOnPopup?: boolean;
+  /** 当前绑定窗口的实时几何；有它时每一步前都比对，窗口换了/改了标题或尺寸就中止。 */
+  winState?: () => Promise<{ hwnd: number; title: string; exe: string; left: number; top: number; width: number; height: number } | undefined>;
+  /** 窗口状态在步骤之间变了就中止剩余步骤（默认 true；没给 winState 时不检查，行为与以前一样）。 */
+  abortOnStateChange?: boolean;
   /** Written into every step that did not bring its own reason. */
   reason?: string;
 }
@@ -102,6 +106,18 @@ const waitSeconds = (step: DesktopInput): number => {
   return Math.max(0, Math.min(10, seconds));
 };
 
+interface GuardState { hwnd: number; title: string; exe: string; left: number; top: number; width: number; height: number }
+/** Why the window state changed enough to stop: hwnd/title/exe changed, or width/height moved beyond max(8, 2%). */
+function stateChangeReasons(base: GuardState, now: GuardState): string[] {
+  const reasons: string[] = [];
+  if (now.hwnd === 0 || now.hwnd !== base.hwnd) reasons.push(`窗口句柄从 ${base.hwnd} 变成了 ${now.hwnd}`);
+  if (now.title !== base.title) reasons.push(`窗口从「${base.title}」变成了「${now.title}」`);
+  if (now.exe !== base.exe) reasons.push(`程序从 ${base.exe} 变成了 ${now.exe}`);
+  const dw = Math.abs(now.width - base.width), dh = Math.abs(now.height - base.height);
+  if (dw > Math.max(8, base.width * 0.02) || dh > Math.max(8, base.height * 0.02)) reasons.push(`窗口尺寸从 ${base.width}×${base.height} 变为 ${now.width}×${now.height}`);
+  return reasons;
+}
+
 /**
  * Run the parsed steps in order. Every step but the last is `quiet` (no settle wait, no picture); the last takes one
  * picture unless `verify` is false. Stops immediately on `outward: true` (unless `confirm: true`), failed `expect`,
@@ -111,6 +127,8 @@ export async function runBatch(steps: DesktopInput[], options: BatchOptions): Pr
   const stopOnError = options.stopOnError !== false;
   const verify = options.verify !== false;
   const confirm = options.confirm === true;
+  const guardState = options.abortOnStateChange !== false && typeof options.winState === 'function';
+  let baseline: GuardState | undefined;
   const lastRunnable = steps.reduce((last, step, index) => (step.action === 'wait' || step.action === 'expect' ? last : index), -1);
   const total = steps.filter(step => step.action !== 'wait').length;
   const lines: string[] = [];
@@ -122,6 +140,19 @@ export async function runBatch(steps: DesktopInput[], options: BatchOptions): Pr
       throw new Error([...lines, `第 ${i + 1} 步前检测到急停（desktop-stopped），已立即中止剩余步骤（已完成 ${completed}/${total} 步）。`].join('\n'));
     }
     const step = steps[i]! as DesktopInput & { optional?: boolean; outward?: boolean };
+    if (guardState) {
+      let now: GuardState | undefined;
+      try { now = await options.winState!(); } catch { now = undefined; }
+      if (now) {
+        if (!baseline) baseline = now;
+        else {
+          const reasons = stateChangeReasons(baseline, now);
+          if (reasons.length) {
+            throw new Error([...lines, `第 ${i + 1} 步 ${step.action} 失败：DESKTOP_STATE_CHANGED：${reasons.join('；')}；已停在第 ${i + 1} 步，先确认界面再继续`, `（已完成 ${completed}/${total} 步，后面的没有做）`].join('\n'));
+          }
+        }
+      }
+    }
     if (options.abortOnPopup && i > 0 && options.checkPopup) {
       const popup = await options.checkPopup();
       if (popup) {

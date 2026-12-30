@@ -6,19 +6,27 @@ import { findBrowser, launchBrowser, runningPort, type SystemLaunchArgs } from '
 import { createPage, type Page } from './page.ts';
 import { clearBrowserRuntimeModeFile, effectiveHeadedMode, headedRuntimeStatus, readBrowserRuntimeModeFile, writeBrowserRuntimeModeFile } from './headed.ts';
 import {
+  BridgeError, BRIDGE_NO_TAB_DETAIL, BRIDGE_READ_ONLY_ACTION_DETAIL, BRIDGE_READ_ONLY_PAGE_DETAIL, bridgeNotReadyDetail, bridgeTabSocket, createReadOnlyPage, listBridgeTabs,
+  type BridgeErrorCode, type BridgeTab,
+} from './bridge.ts';
+import { DEFAULT_BROWSER_SOURCE_PREF, parseBrowserSourcePref, readBrowserSourcePref, type BrowserSourcePref } from './bridgePref.ts';
+import {
   BrowserRuntimeError, DEFAULT_TASK_TIMEOUT_MS, MAX_TABS, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, launchBundledBrowser, readBrowserPolicy, runtimeStatus, verifyBundledRuntime,
   type BrowserRuntimeCode, type BrowserRuntimePolicy, type BundledRuntimeInfo, type RuntimeStatus,
 } from './runtime.ts';
 
+export { parseBrowserSourcePref, readBrowserSourcePref, type BrowserSource, type BrowserSourcePref } from './bridgePref.ts';
+export { BridgeError, bridgeTabSocket, listBridgeTabs, type BridgeErrorCode, type BridgeTab } from './bridge.ts';
+
 export interface BrowserStatus {
   state: 'missing' | 'stopped' | 'running';
   binary: string | null;
-  /** Where the binary came from: the bundled runtime is the only normal source; system is an explicit fallback. */
-  source?: 'bundled' | 'system' | null;
+  /** Where the browser came from: bundled runtime (normal), explicit system fallback, or the read-only system bridge. */
+  source?: 'bundled' | 'system' | 'bridge' | null;
   version?: string | null;
   /** True when the managed browser is configured/running with a visible GUI window. */
   headed?: boolean;
-  code?: BrowserRuntimeCode;
+  code?: BrowserRuntimeCode | BridgeErrorCode;
   detail?: string;
   hint?: string;
 }
@@ -35,6 +43,10 @@ export interface BrowserDeps {
   windowIds?: (port: number, ids: string[]) => Promise<Map<string, number>>;
   /** System Edge/Chrome is only an explicit fallback; it is never a prerequisite for page_*. */
   allowSystemFallback?: boolean;
+  /** Test hook: override the browser source preference normally read from `<dataDir>/browser-ui.json`. */
+  uiPref?: () => BrowserSourcePref;
+  /** Test hook: fetch used against the loopback debugging port in bridge mode (defaults to global fetch). */
+  bridgeFetch?: typeof fetch;
   /** Test hook for runtime resolution. */
   runtime?: { status?: () => RuntimeStatus; verify?: () => Promise<BundledRuntimeInfo>; launch?: (binary: string, profileDir: string, options?: { headless?: boolean }) => Promise<number>; configure?: (port: number) => Promise<void> };
 }
@@ -54,12 +66,22 @@ export function createBrowser(deps: BrowserDeps) {
   const windowIds = deps.windowIds ?? ((port, ids) => windowIdsForTargets(port, ids, deps.connect ?? (url => connectCdp(url))));
   // The policy is read lazily: a malformed proxy variable must fail the call that uses the browser, not host startup.
   const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
-  let main: { cdp: Cdp; page: Page; id: string } | undefined;
+  let main: { cdp: Cdp; page: Page; id: string; bridge?: boolean; title?: string } | undefined;
   let generation = 0;
   let runtimeInfo: BundledRuntimeInfo | undefined;
-  let source: 'bundled' | 'system' | null = injected ? 'system' : null;
+  let source: 'bundled' | 'system' | 'bridge' | null = injected ? 'system' : null;
   let lastRuntimeStatus: RuntimeStatus | undefined;
   let activeHeaded: boolean | undefined;
+  /** Title of the selected bridge tab, when known (used for status detail). */
+  let bridgeTitle: string | undefined;
+  /** Last bridge failure, so a synchronous status() can report BRIDGE_NOT_READY / BRIDGE_TAB_MISSING. */
+  let bridgeLastError: BridgeError | undefined;
+
+  function readUiPref(): BrowserSourcePref {
+    try { return deps.uiPref ? deps.uiPref() : readBrowserSourcePref(dataDir); }
+    catch { return DEFAULT_BROWSER_SOURCE_PREF; }
+  }
+  const bridgeFetch = (): typeof fetch => deps.bridgeFetch ?? fetch;
 
   function desiredHeadedBinary(): { headed: boolean; binary?: string; version?: string | null } {
     if (injected) return { headed: false };
@@ -73,7 +95,9 @@ export function createBrowser(deps: BrowserDeps) {
     return runtimeStatus();
   }
   function fallbackAllowed(): boolean {
-    return deps.allowSystemFallback ?? process.env['EVOCU_BROWSER_ALLOW_SYSTEM'] === '1';
+    if (deps.allowSystemFallback ?? process.env['EVOCU_BROWSER_ALLOW_SYSTEM'] === '1') return true;
+    // The settings page can explicitly allow borrowing the system Edge/Chrome (its own isolated profile).
+    return readUiPref().systemFallback === true;
   }
   /** System browsers obey the same policy as the bundled runtime: headless/proxy/cert flags and no downloads. */
   function systemLauncher(policy: BrowserRuntimePolicy): (binary: string, profileDir: string) => Promise<number> {
@@ -192,8 +216,15 @@ export function createBrowser(deps: BrowserDeps) {
     return main.page;
   }
   async function mainPage(): Promise<Page> {
+    const prefNow = readUiPref();
+    if (prefNow.source === 'system-bridge') {
+      if (main && !main.cdp.closed && main.bridge) return main.page;
+      if (main && !main.cdp.closed) dropMain();
+      return connectBridgeMain(prefNow);
+    }
     readBrowserPolicy();
     if (main && !main.cdp.closed) {
+      if (main.bridge) { dropMain(); return connectMain(); }
       if (!injected && activeHeaded !== undefined && desiredHeadedBinary().headed !== activeHeaded) {
         dropMain();
         cleanupOrphanRuntime(deps.profileDir);
@@ -205,6 +236,37 @@ export function createBrowser(deps: BrowserDeps) {
       }
     }
     return connectMain();
+  }
+  /**
+   * Bridge mode: the user's own browser was started with a debugging port; attach read-only to the one tab they
+   * picked in the settings page. Never launches, closes or rewrites that browser.
+   */
+  async function connectBridgeMain(prefNow: BrowserSourcePref): Promise<Page> {
+    const mine = generation;
+    const port = prefNow.bridge.port;
+    const tabId = prefNow.bridge.tabId.trim();
+    const fetchImpl = bridgeFetch();
+    let cdp: Cdp;
+    try {
+      cdp = await reach(async () => {
+        if (!tabId) throw new BridgeError('BRIDGE_NOT_READY', BRIDGE_NO_TAB_DETAIL);
+        const wsUrl = await bridgeTabSocket(port, tabId, fetchImpl);
+        try {
+          const tabs = await listBridgeTabs(port, fetchImpl);
+          bridgeTitle = tabs.find(tab => tab.id === tabId)?.title || undefined;
+        } catch { /* the tab title is cosmetic; the websocket url is what matters */ }
+        try { return await connect(wsUrl); }
+        catch { throw new BridgeError('BRIDGE_NOT_READY', bridgeNotReadyDetail(port)); }
+      });
+    } catch (error) {
+      if (error instanceof BridgeError) bridgeLastError = error;
+      throw error;
+    }
+    if (mine !== generation || queue.stopped) { cdp.close(); throw new Error('浏览器操作已取消'); }
+    bridgeLastError = undefined;
+    source = 'bridge';
+    main = { cdp, page: createReadOnlyPage(createPage(cdp)), id: tabId, bridge: true, ...(bridgeTitle ? { title: bridgeTitle } : {}) };
+    return main.page;
   }
   /** The socket/target dropped out from under a call (not a page that refused something). */
   const disconnected = (error: unknown) => /浏览器连接已断开/.test(errorText(error));
@@ -220,6 +282,11 @@ export function createBrowser(deps: BrowserDeps) {
       try { return await work(first, signal); }
       catch (error) {
         if (!retryOnDisconnect || signal.aborted || !disconnected(error)) throw error;
+        if (readUiPref().source === 'system-bridge') {
+          dropMain();
+          const again = await mainPage();
+          return await work(again, signal);
+        }
         const usedId = main?.id;
         const alive = await running(deps.profileDir).catch(() => 0);
         if (!alive) throw new Error('浏览器已经关掉了，这一步没有做成（之前的调试连接也断了）：先用 page_open 重新打开，再看当前页面。');
@@ -230,6 +297,7 @@ export function createBrowser(deps: BrowserDeps) {
     }, dropMain);
   }
   async function closePage(id?: string): Promise<{ closed: boolean; id: string | null }> {
+    if (readUiPref().source === 'system-bridge') throw new BridgeError('BRIDGE_READ_ONLY', BRIDGE_READ_ONLY_ACTION_DETAIL);
     readBrowserPolicy();
     if (queue.stopped) return { closed: false, id: id ?? null };
     return inQueue(async () => {
@@ -248,10 +316,31 @@ export function createBrowser(deps: BrowserDeps) {
       return { closed: true, id: wanted };
     }, dropMain);
   }
+  /** Synchronous bridge status: the connection state plus the last bridge failure (port down / tab gone). */
+  function bridgeStatus(prefNow: BrowserSourcePref): BrowserStatus {
+    const port = prefNow.bridge.port;
+    const tabId = prefNow.bridge.tabId.trim();
+    if (main && !main.cdp.closed && main.bridge) {
+      return { state: 'running', binary: null, source: 'bridge', version: null, detail: `只读桥接：${main.title || main.id}（127.0.0.1:${port}）` };
+    }
+    if (bridgeLastError) {
+      return {
+        state: 'missing', binary: null, source: 'bridge', version: null,
+        code: bridgeLastError.code,
+        detail: bridgeLastError.detail,
+        hint: bridgeLastError.code === 'BRIDGE_TAB_MISSING' ? '请先在 DSH 设置页「浏览器来源」里点「刷新标签页」并重新选中一个标签页' : bridgeLastError.detail,
+      };
+    }
+    if (!tabId) {
+      return { state: 'missing', binary: null, source: 'bridge', version: null, code: 'BRIDGE_NOT_READY', detail: BRIDGE_NO_TAB_DETAIL, hint: BRIDGE_NO_TAB_DETAIL };
+    }
+    return { state: 'stopped', binary: null, source: 'bridge', version: null, detail: `只读桥接：${bridgeTitle || tabId}（127.0.0.1:${port}）` };
+  }
   return {
     run,
     /** Work in a tab of its own, closed afterwards, so the page the agent is on stays as it was. */
     scratch<T>(work: (page: Page, signal: AbortSignal) => Promise<T>, caller?: AbortSignal): Promise<T> {
+      if (readUiPref().source === 'system-bridge') return Promise.reject(new BridgeError('BRIDGE_READ_ONLY', BRIDGE_READ_ONLY_PAGE_DETAIL));
       let cdp: Cdp | undefined;
       return inQueue(async signal => {
         // The caller may have given up while this waited in the queue; then it must not open a tab nobody reads.
@@ -269,10 +358,27 @@ export function createBrowser(deps: BrowserDeps) {
       }, () => cdp?.close());
     },
     /** Brings its window forward, for the user to scan a login code or watch. The bundled headless shell has no window; use page_shot for QR codes. */
-    show(): Promise<void> { return run(page => page.bringToFront()); },
+    show(): Promise<void> {
+      if (readUiPref().source === 'system-bridge') return Promise.reject(new BridgeError('BRIDGE_READ_ONLY', BRIDGE_READ_ONLY_ACTION_DETAIL));
+      return run(page => page.bringToFront());
+    },
     /** The browser's open tabs (a window.open/popup included), current one marked, with the OS window each is in. */
     tabs(): Promise<{ id: string; title: string; url: string; current: boolean; windowId?: number }[]> {
       return inQueue(async () => {
+        const prefNow = readUiPref();
+        if (prefNow.source === 'system-bridge') {
+          const port = prefNow.bridge.port;
+          let list: BridgeTab[];
+          try {
+            list = await reach(() => listBridgeTabs(port, bridgeFetch()));
+            bridgeLastError = undefined;
+          } catch (error) {
+            if (error instanceof BridgeError) bridgeLastError = error;
+            throw error;
+          }
+          const currentId = main && !main.cdp.closed && main.bridge ? main.id : undefined;
+          return list.map(entry => ({ id: entry.id, title: entry.title || '（无标题）', url: entry.url, current: entry.id === currentId }));
+        }
         const at = await reach(port);
         const list = await reach(() => targets(at));
         const currentId = main && !main.cdp.closed ? main.id : undefined;
@@ -284,6 +390,7 @@ export function createBrowser(deps: BrowserDeps) {
     },
     /** Makes one of `tabs()` the tab the page tools act on; a new or popup tab is adopted here. */
     switchTab(id: string): Promise<void> {
+      if (readUiPref().source === 'system-bridge') return Promise.reject(new BridgeError('BRIDGE_READ_ONLY', BRIDGE_READ_ONLY_ACTION_DETAIL));
       return inQueue(async () => {
         const at = await reach(port);
         const list = await reach(() => targets(at));
@@ -315,6 +422,8 @@ export function createBrowser(deps: BrowserDeps) {
       source = null;
     },
     status(): BrowserStatus {
+      const prefNow = readUiPref();
+      if (prefNow.source === 'system-bridge') return bridgeStatus(prefNow);
       try { readBrowserPolicy(); }
       catch (error) {
         return {
@@ -326,9 +435,9 @@ export function createBrowser(deps: BrowserDeps) {
       }
       if (injected) {
         const binary = find() ?? null;
-        return { state: !binary ? 'missing' : main && !main.cdp.closed ? 'running' : 'stopped', binary, source: 'system', version: null };
+        return { state: !binary ? 'missing' : main && !main.cdp.closed && !main.bridge ? 'running' : 'stopped', binary, source: 'system', version: null };
       }
-      const runningNow = Boolean(main && !main.cdp.closed);
+      const runningNow = Boolean(main && !main.cdp.closed && !main.bridge);
       if (runtimeInfo || source === 'bundled') {
         const want = desiredHeadedBinary();
         return { state: runningNow ? 'running' : 'stopped', binary: want.headed && want.binary ? want.binary : (runtimeInfo?.binary ?? null), source: 'bundled', version: runtimeInfo?.version ?? want.version ?? null, headed: activeHeaded ?? want.headed };
@@ -349,6 +458,11 @@ export function createBrowser(deps: BrowserDeps) {
         ...(status.code ? { code: status.code } : {}), ...(status.detail ? { detail: status.detail } : {}), ...(status.hint ? { hint: status.hint } : {}),
       };
     },
-    stop(): void { generation++; queue.stop(); dropMain(); },
+    /** Drops the connection only; in bridge mode the user's browser is left untouched and can be re-attached later. */
+    stop(): void {
+      generation++;
+      if (readUiPref().source !== 'system-bridge') queue.stop();
+      dropMain();
+    },
   };
 }

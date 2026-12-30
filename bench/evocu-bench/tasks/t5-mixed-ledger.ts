@@ -7,8 +7,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDesktop } from '../../../src/desktop/desktop.ts';
 import { parseProcedure } from '../../../src/procedures/format.ts';
-import { runProcedure } from '../../../src/procedures/run.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { failureText, resultText, runProcedure } from '../../../src/procedures/run.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { generateLedgerRows } from '../targets/data.mjs';
 import { createBenchBrowser, createBenchDriver, createSandbox, killProcess, spawnWinFormsTarget } from '../lib/harness.ts';
 
@@ -49,6 +49,8 @@ export async function runT5MixedLedger(baseUrl: string): Promise<EvoCuTaskResult
         promptTokens: null, cacheReadTokens: null, toolsListChangesAfterExpand: null,
         haltLatencyMs: null, auditLeaks: null, errorCode: null, score: null,
       },
+      responseChars: 0,
+      responseTokensEst: 0,
       checks: [],
     };
   }
@@ -109,6 +111,12 @@ export async function runT5MixedLedger(baseUrl: string): Promise<EvoCuTaskResult
       ),
     );
     const wallTimeMs = performance.now() - t0;
+    // v0.8 response payload: UIA open text + the procedure_run tool text the agent would receive.
+    const responseChars = opened.text.length + (
+      runRes.ok
+        ? resultText(runRes).length
+        : failureText(`${mixedProc.category}/${mixedProc.name}`, runRes).length
+    );
 
     let written: { count?: number; totalAmount?: number; payloadLength?: number; rows?: Array<{ orderId: string; amount: number }> } | null = null;
     for (let i = 0; i < 15 && !existsSync(outFile); i += 1) {
@@ -137,6 +145,7 @@ export async function runT5MixedLedger(baseUrl: string): Promise<EvoCuTaskResult
       title: '网页→桌面跨端零上下文回填',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns: 1,
         wallTimeMs: Math.round(wallTimeMs),
@@ -153,7 +162,7 @@ export async function runT5MixedLedger(baseUrl: string): Promise<EvoCuTaskResult
         score: exactMatch ? 100 : 0,
       },
       checks,
-      notes: `Transferred ${expected.charCount} chars via {{vars.rowsJson}} directly in runtime memory without model echo.`,
+      notes: `Transferred ${expected.charCount} chars via {{vars.rowsJson}} directly in runtime memory without model echo. responseChars sums desktop open text and the procedure_run result text (which echoes values, cut to 2000 chars).`,
     };
   } finally {
     await killProcess(proc);

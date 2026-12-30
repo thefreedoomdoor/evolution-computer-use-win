@@ -5,7 +5,7 @@
 
 import { computeBlockHash, hammingDistanceHex, dirtyBoundingBox } from '../../../src/shared/perceptual.ts';
 import type { VisualFrame } from '../../../src/trace/visualDiff.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { createPassiveMonitor } from '../lib/focusMonitor.ts';
 import { createBenchBrowser, createBenchDriver, createSandbox } from '../lib/harness.ts';
 
@@ -44,6 +44,9 @@ export async function runT4CardCanvas(baseUrl: string): Promise<EvoCuTaskResult>
     let imageCount = 0;
     let hashDeltaDetected = false;
     let dirtyBoxNonEmpty = false;
+    // v0.8 response payload: only page.read() returns model-facing text here; screenshots are images
+    // (counted in imageCount) and the canvas-frame / layout / grader evaluates are internal or grader-only.
+    let responseChars = 0;
 
     const finalState = await browser.run(async (page) => {
       await page.open(`${baseUrl}/card?seed=42`);
@@ -56,6 +59,7 @@ export async function runT4CardCanvas(baseUrl: string): Promise<EvoCuTaskResult>
 
       // Confirm zero-UIA DOM surface (only canvas present, no button controls)
       const domText = await page.read();
+      responseChars = domText.length;
       if (/\[1\] button/.test(domText)) {
         throw new Error('T4 Canvas target unexpectedly leaked DOM button controls');
       }
@@ -120,6 +124,7 @@ export async function runT4CardCanvas(baseUrl: string): Promise<EvoCuTaskResult>
       title: '无控件树 Canvas 卡牌残局',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns,
         wallTimeMs: Math.round(wallTimeMs),

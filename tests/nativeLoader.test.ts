@@ -156,7 +156,7 @@ test('manifest sourceHash equals the live source block hash for both helpers', {
   assert.equal(manifest.helpers.win32.sourceHash, WIN32_SOURCE_HASH);
   assert.equal(manifest.helpers.session.sourceHash, SESSION_SOURCE_HASH);
   assert.equal(manifest.helpers.takeover.sourceHash, TAKEOVER_SOURCE_HASH);
-  assert.equal(WIN32_SOURCE_HASH, '31ce06b2cbc1055a');
+  assert.equal(WIN32_SOURCE_HASH, 'f6dce34da2c29545');
   assert.equal(SESSION_SOURCE_HASH, 'ef69dd8dae5045be');
   assert.equal(TAKEOVER_SOURCE_HASH, 'e751dc06b15f9dd6');
 });

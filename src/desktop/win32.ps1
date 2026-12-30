@@ -248,6 +248,35 @@ public static class Desk {
     return list;
   }
 
+  /**
+   * Fresh identity and geometry of one window for stale-state refusal: a window that is gone, or whose title, exe,
+   * position or size changed since the caller looked, is told apart from the one it meant. Null when it is gone.
+   */
+  public static System.Collections.Hashtable WindowState(long hwnd) {
+    Aware();
+    var h = new IntPtr(hwnd);
+    if (hwnd == 0 || !IsWindow(h)) return null;
+    RECT r;
+    if (!GetWindowRect(h, out r)) return null;
+    var title = new StringBuilder(1024);
+    GetWindowText(h, title, title.Capacity);
+    uint pid;
+    GetWindowThreadProcessId(h, out pid);
+    string exe = "";
+    try { exe = Process.GetProcessById((int)pid).ProcessName; } catch (Exception) { }
+    var state = new System.Collections.Hashtable();
+    state["hwnd"] = h.ToInt64();
+    state["title"] = title.ToString();
+    state["exe"] = exe;
+    state["pid"] = (int)pid;
+    state["left"] = r.L;
+    state["top"] = r.T;
+    state["width"] = r.R - r.L;
+    state["height"] = r.B - r.T;
+    state["visible"] = IsWindowVisible(h);
+    return state;
+  }
+
   static IntPtr Live(long hwnd) {
     var h = new IntPtr(hwnd);
     if (!IsWindow(h)) throw new Exception("window " + hwnd + " is gone");
@@ -1249,9 +1278,9 @@ if ($Pipe) {
 # The notification listener is loaded on first use: a machine without it still gets every other operation.
 $listener = $null
 $asTask = $null
-function Await($operation, $type) {
+function Await($operation, $type, $timeoutMs = 15000, $what = 'the notification listener') {
   $task = $asTask.MakeGenericMethod($type).Invoke($null, @($operation))
-  if (-not $task.Wait(15000)) { throw 'the notification listener did not answer' }
+  if (-not $task.Wait([int]$timeoutMs)) { throw "$what did not answer" }
   return $task.Result
 }
 function Notifications {
@@ -2235,6 +2264,98 @@ public static class Flash {
   return @{ flashes = @([Flash]::Take()) }
 }
 
+# Windows' own OCR (Windows.Media.Ocr), loaded on first use. A machine without an OCR language pack reports
+# OCR_NO_LANGUAGE_PACK instead of guessing coordinates, and any other WinRT failure reports OCR_UNAVAILABLE.
+$script:ocrLoaded = $false
+function Ocr($a) {
+  $file = [string]$a.file
+  if (-not $file) { throw 'OCR_FILE_MISSING: file required' }
+  try { $path = [System.IO.Path]::GetFullPath($file) } catch { throw "OCR_FILE_MISSING: $file" }
+  if (-not [System.IO.File]::Exists($path)) { throw "OCR_FILE_MISSING: $path" }
+  try {
+    if ($null -eq $script:asTask) {
+      Add-Type -AssemblyName System.Runtime.WindowsRuntime
+      $script:asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+    }
+    if (-not $script:ocrLoaded) {
+      $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+      $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+      $null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType = WindowsRuntime]
+      $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+      $script:ocrLoaded = $true
+    }
+    $engine = $null
+    $anyCall = $false
+    $langError = ''
+    try { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); $anyCall = $true } catch { $langError = [string]$_.Exception.Message }
+    if ($null -eq $engine) {
+      foreach ($tag in @('zh-Hans-CN', 'en-US')) {
+        try {
+          $language = [Windows.Globalization.Language]::new($tag)
+          $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+          $anyCall = $true
+        } catch { $engine = $null; $langError = [string]$_.Exception.Message }
+        if ($null -ne $engine) { break }
+      }
+    }
+    if ($null -eq $engine) {
+      if (-not $anyCall) { if ($langError) { throw $langError } else { throw 'OCR engine creation failed' } }
+      return @{ available = $false; code = 'OCR_NO_LANGUAGE_PACK'; detail = 'no OCR language pack is installed (tried user profile languages, zh-Hans-CN, en-US)' }
+    }
+    $budget = 18000
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $ms = [Math]::Max(1, $budget - [int]$watch.ElapsedMilliseconds)
+    $image = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile]) $ms 'OCR'
+    $ms = [Math]::Max(1, $budget - [int]$watch.ElapsedMilliseconds)
+    $stream = Await ($image.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]) $ms 'OCR'
+    $ms = [Math]::Max(1, $budget - [int]$watch.ElapsedMilliseconds)
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]) $ms 'OCR'
+    $ms = [Math]::Max(1, $budget - [int]$watch.ElapsedMilliseconds)
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]) $ms 'OCR'
+    $ms = [Math]::Max(1, $budget - [int]$watch.ElapsedMilliseconds)
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]) $ms 'OCR'
+    # Bounding boxes are image pixels, rounded to integers; a line's box is the union of its words' boxes.
+    $lines = @()
+    foreach ($line in $result.Lines) {
+      $words = @()
+      $first = $true
+      $minX = 0.0; $minY = 0.0; $maxX = 0.0; $maxY = 0.0
+      foreach ($word in $line.Words) {
+        $rect = $word.BoundingRect
+        $x = [double]$rect.X; $y = [double]$rect.Y; $w = [double]$rect.Width; $h = [double]$rect.Height
+        $words += @{ text = [string]$word.Text; x = [int][Math]::Round($x); y = [int][Math]::Round($y); w = [int][Math]::Round($w); h = [int][Math]::Round($h) }
+        if ($first) { $minX = $x; $minY = $y; $maxX = $x + $w; $maxY = $y + $h; $first = $false }
+        else {
+          if ($x -lt $minX) { $minX = $x }
+          if ($y -lt $minY) { $minY = $y }
+          if (($x + $w) -gt $maxX) { $maxX = $x + $w }
+          if (($y + $h) -gt $maxY) { $maxY = $y + $h }
+        }
+      }
+      if ($first) { $lx = 0; $ly = 0; $lw = 0; $lh = 0 }
+      else { $lx = [int][Math]::Round($minX); $ly = [int][Math]::Round($minY); $lw = [int][Math]::Round($maxX - $minX); $lh = [int][Math]::Round($maxY - $minY) }
+      $lines += @{ text = [string]$line.Text; x = $lx; y = $ly; w = $lw; h = $lh; words = @($words) }
+    }
+    return @{ available = $true; engine = 'winrt-ocr'; language = [string]$engine.RecognizerLanguage.LanguageTag; width = [int]$decoder.PixelWidth; height = [int]$decoder.PixelHeight; lines = @($lines) }
+  } catch {
+    $detail = [string]$_.Exception.Message
+    if (-not $detail) { $detail = [string]$_ }
+    return @{ available = $false; code = 'OCR_UNAVAILABLE'; detail = $detail }
+  }
+}
+
+# Fresh identity, geometry and visibility of one window, for callers refusing a stale window binding.
+function WinState($a) {
+  $hwnd = 0
+  try { if ($null -ne $a -and $null -ne $a.hwnd) { $hwnd = [long]$a.hwnd } } catch { $hwnd = 0 }
+  if ($hwnd -eq 0) { return @{ hwnd = 0 } }
+  $state = $null
+  try { $state = [Desk]::WindowState($hwnd) } catch { $state = $null }
+  if ($null -eq $state) { return @{ hwnd = 0 } }
+  return $state
+}
+
+
 # --- Common primitives: monitors, registry read, process kill, user notification. PowerShell-level, no C# changes. ---
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads a BOM-less .ps1 in the system ANSI code page, so a raw
 # UTF-8 Chinese literal is decoded into garbage. Model-facing Chinese lives in TypeScript or C# \uXXXX escapes.
@@ -2564,6 +2685,9 @@ function Run($op, $a) {
     'sheet' { return [Desk]::Sheet([string[]]@($a.files), [string[]]@($a.labels), [string]$a.file, [int]$a.columns, [int]$a.tile) }
     'notifications' { return Notifications }
     'flashes' { return Flashes }
+    # Windows' own OCR on a PNG's pixels, and the fresh identity/geometry of one window for stale-state checks.
+    'ocr' { return Ocr $a }
+    'winstate' { return WinState $a }
     'displays' { return @{ displays = @(Displays) } }
     'registry' { return RegistryRead $a }
     'prockill' { return KillProcess $a }

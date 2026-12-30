@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { setDefaultResultOrder } from 'node:dns';
-import { appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,7 +27,11 @@ const VERSION = '159.0.8154.112';
 const REVISION = '1739869';
 const PLATFORM = 'win64';
 const ARCHIVE_NAME = 'chrome-headless-shell-win64.zip';
-const SOURCE_URL = `https://storage.googleapis.com/chrome-for-testing-public/${VERSION}/${PLATFORM}/${ARCHIVE_NAME}`;
+const OFFICIAL_SOURCE_URL = `https://storage.googleapis.com/chrome-for-testing-public/${VERSION}/${PLATFORM}/${ARCHIVE_NAME}`;
+// Built-in mirror (npmmirror). Tried before the official URL; skipped when SOURCE_URL is overridden
+// to a custom/local endpoint so tests and offline setups never reach the public mirror.
+const MIRROR_URL = `https://cdn.npmmirror.com/binaries/chrome-for-testing/${VERSION}/${PLATFORM}/${ARCHIVE_NAME}`;
+const SOURCE_URL = OFFICIAL_SOURCE_URL;
 const METADATA_URL = `https://googlechromelabs.github.io/chrome-for-testing/${VERSION}.json`;
 const ARCHIVE_SHA256 = '7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd';
 const ENTRY_SHA256 = '3447dd83b710b350a045daa0590ad126d1923840b6907d3e19b4965982e20c41';
@@ -51,11 +55,15 @@ const HELP = [
   '',
   `Pinned: chromium-headless-shell ${VERSION} (${PLATFORM})`,
   `Source:  ${SOURCE_URL}`,
+  `Mirror:  ${MIRROR_URL}`,
   `Archive: ${ARCHIVE_SHA256}`,
   `Entry:   ${ENTRY_SHA256}`,
   '',
   'The optional download cache is artifacts/chromium-download/chrome-headless-shell-win64.zip',
   '(override with the EVOCU_CHROMIUM_ZIP environment variable).',
+  'Downloads try EVOCU_CHROMIUM_MIRROR (a URL template with {version}/{platform}/{archive} or a base',
+  'directory) first, then the built-in npmmirror mirror, then the official source; every source is',
+  'checked against the pinned archive SHA-256 and interrupted downloads resume with HTTP Range.',
 ].join('\n');
 
 function parseArgs(argv) {
@@ -116,6 +124,7 @@ function runPowerShell(script) {
 
 const DOWNLOAD_STALL_MS = 30_000;
 const DOWNLOAD_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 1000;
 let downloadLogFile = null;
 
 function dlog(message) {
@@ -135,39 +144,96 @@ function timeoutAfter(ms, message) {
   return { promise, cancel: () => { if (timer) clearTimeout(timer); } };
 }
 
-function writeChunk(stream, chunk) {
-  if (stream.write(chunk)) return Promise.resolve();
-  return new Promise((resolvePromise, reject) => {
-    const onDrain = () => { stream.off('error', onError); resolvePromise(); };
-    const onError = (error) => { stream.off('drain', onDrain); reject(error); };
-    stream.once('drain', onDrain);
-    stream.once('error', onError);
-  });
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-// Read the body with an explicit Promise.race timeout per read instead of relying on abort()
-// errors propagating through Readable.fromWeb(pipeline): on some VM/NAT networks the body
-// never yields a chunk and the abort error alone did not settle the pipeline.
-async function downloadOnce(partial) {
+function fileSize(file) {
+  try { return statSync(file).size; } catch { return 0; }
+}
+
+// EVOCU_CHROMIUM_MIRROR accepts either a URL template with {version}/{platform}/{archive}
+// placeholders, a full .zip URL, or a base directory that is expanded to <base>/<version>/<platform>/<archive>.
+function expandMirrorTemplate(raw) {
+  const template = String(raw ?? '').trim();
+  if (!template) return null;
+  if (/\{(version|platform|archive)\}/.test(template)) {
+    return template
+      .replaceAll('{version}', VERSION)
+      .replaceAll('{platform}', PLATFORM)
+      .replaceAll('{archive}', ARCHIVE_NAME);
+  }
+  const trimmed = template.replace(/\/+$/, '');
+  if (/\.zip$/i.test(trimmed)) return trimmed;
+  return `${trimmed}/${VERSION}/${PLATFORM}/${ARCHIVE_NAME}`;
+}
+
+function resolveSources() {
+  const sources = [];
+  const add = (label, url) => {
+    if (!url) return;
+    if (sources.some((source) => source.url === url)) return;
+    sources.push({ label, url });
+  };
+  add('env-mirror', expandMirrorTemplate(process.env.EVOCU_CHROMIUM_MIRROR));
+  if (SOURCE_URL === OFFICIAL_SOURCE_URL) add('builtin-mirror', MIRROR_URL);
+  add(SOURCE_URL === OFFICIAL_SOURCE_URL ? 'official' : 'source', SOURCE_URL);
+  return sources;
+}
+
+// One HTTP attempt against one source. If the partial file already holds N > 0 bytes (from a previous
+// failed attempt or another source) the request asks for Range: bytes=N-. A 206 response appends,
+// a 200 response (server ignored Range) rewrites from byte 0, and a 416 response means the partial
+// is already complete and should go straight to the SHA-256 check.
+async function downloadOnce(source, partial) {
   const startedAt = Date.now();
   const controller = new AbortController();
+  const existing = fileSize(partial);
+  const rangeHeader = existing > 0 ? `bytes=${existing}-` : null;
+  dlog(`request ${source.url} (${source.label}) range=${rangeHeader ?? 'none'} existing=${existing}`);
   const connectWait = timeoutAfter(DOWNLOAD_STALL_MS, '连接 30 秒没有响应，已放弃本次尝试');
   let response;
   try {
-    const fetchPromise = fetch(SOURCE_URL, { signal: controller.signal });
+    const fetchPromise = fetch(source.url, {
+      signal: controller.signal,
+      headers: rangeHeader ? { Range: rangeHeader } : undefined,
+    });
     fetchPromise.catch(() => {});
     response = await Promise.race([fetchPromise, connectWait.promise]);
   } finally {
     connectWait.cancel();
   }
-  dlog(`response ${response.status} after ${Date.now() - startedAt}ms`);
-  if (!response.ok || !response.body) throw new Error(`下载失败：HTTP ${response.status} ${response.statusText}`);
+  const status = response.status;
+  if (status === 416) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    try { controller.abort(); } catch { /* best effort */ }
+    dlog(`response 416 after ${Date.now() - startedAt}ms source=${source.url} range=${rangeHeader ?? 'none'} offset=${existing} total=${existing} (treated as complete)`);
+    return { status, offset: existing, received: 0, total: existing };
+  }
+  if ((status !== 200 && status !== 206) || !response.body) {
+    try { await response.body?.cancel?.(); } catch { /* best effort */ }
+    try { controller.abort(); } catch { /* best effort */ }
+    throw new Error(`下载失败：HTTP ${status} ${response.statusText}`);
+  }
+  const append = status === 206 && existing > 0;
+  const offset = append ? existing : 0;
+  let total = null;
+  const contentRange = response.headers.get('content-range');
+  if (contentRange) {
+    const match = /\/(\d+)$/.exec(contentRange);
+    if (match) total = Number(match[1]);
+  }
+  if (total === null) {
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > 0) total = offset + contentLength;
+  }
+  dlog(`response ${status} after ${Date.now() - startedAt}ms source=${source.url} range=${rangeHeader ?? 'none'} offset=${offset} total=${total === null ? 'unknown' : total} mode=${append ? 'append' : 'rewrite'}`);
   const reader = response.body.getReader();
-  const out = createWriteStream(partial);
-  let writeError = null;
-  out.on('error', (error) => { writeError = error; });
-  let bytes = 0;
-  let lastLogged = 0;
+  // Synchronous writes keep the bytes that already arrived on disk when an attempt is interrupted,
+  // so the next attempt can resume from the real partial size with Range.
+  const fd = openSync(partial, append ? 'a' : 'w');
+  let received = 0;
+  let lastLogged = offset;
   try {
     for (;;) {
       const readWait = timeoutAfter(DOWNLOAD_STALL_MS, '下载 30 秒没有新数据，已放弃本次尝试');
@@ -182,25 +248,24 @@ async function downloadOnce(partial) {
       if (result.done) break;
       const chunk = result.value;
       if (chunk && chunk.length > 0) {
-        bytes += chunk.length;
-        await writeChunk(out, chunk);
-        if (writeError) throw writeError;
-        if (bytes - lastLogged >= 1024 * 1024) {
-          lastLogged = bytes;
-          dlog(`received ${bytes} bytes after ${Date.now() - startedAt}ms`);
+        writeSync(fd, chunk);
+        received += chunk.length;
+        if (offset + received - lastLogged >= 1024 * 1024) {
+          lastLogged = offset + received;
+          dlog(`received ${offset + received}/${total === null ? '?' : total} bytes (offset ${offset}) after ${Date.now() - startedAt}ms`);
         }
       }
     }
-    await new Promise((resolvePromise, reject) => {
-      out.end((error) => (error ? reject(error) : resolvePromise()));
-    });
-    dlog(`attempt complete: ${bytes} bytes in ${Date.now() - startedAt}ms`);
+    dlog(`attempt complete: ${received} bytes this attempt, ${offset + received} bytes total (offset ${offset}) in ${Date.now() - startedAt}ms`);
+    return { status, offset, received, total };
   } catch (error) {
-    try { out.destroy(); } catch { /* best effort */ }
     try { await reader.cancel(); } catch { /* best effort */ }
     try { controller.abort(); } catch { /* best effort */ }
-    dlog(`attempt failed after ${Date.now() - startedAt}ms at ${bytes} bytes: ${error && error.message ? error.message : error}`);
-    throw new Error(`${error && error.message ? error.message : error}（已接收 ${bytes} 字节）`);
+    const message = error && error.message ? error.message : error;
+    dlog(`attempt failed after ${Date.now() - startedAt}ms at ${offset + received} bytes: ${message}`);
+    throw new Error(`${message}（已接收 ${offset + received} 字节）`);
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
   }
 }
 
@@ -208,26 +273,43 @@ async function downloadArchive(destination) {
   mkdirSync(dirname(destination), { recursive: true });
   const partial = `${destination}.partial-${process.pid}`;
   downloadLogFile = join(dirname(destination), 'download.log');
-  dlog(`start ${SOURCE_URL} -> ${partial}`);
-  console.log(`downloading ${SOURCE_URL}`);
-  let lastError = null;
-  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
-    dlog(`attempt ${attempt}/${DOWNLOAD_ATTEMPTS}`);
-    try {
-      await downloadOnce(partial);
-      renameSync(partial, destination);
-      dlog(`saved ${destination}`);
-      console.log(`saved ${destination}`);
-      return;
-    } catch (error) {
-      lastError = error;
-      dlog(`attempt ${attempt} error: ${lastError && lastError.message ? lastError.message : lastError}`);
-      try { rmSync(partial, { force: true }); } catch { /* best effort */ }
-      console.log(`download attempt ${attempt} failed: ${lastError && lastError.message ? lastError.message : lastError}`);
-      if (attempt < DOWNLOAD_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 1000));
+  const sources = resolveSources();
+  const failures = [];
+  dlog(`start ${destination} -> ${partial} (sources: ${sources.map((source) => source.url).join(', ')})`);
+  for (let index = 0; index < sources.length; index += 1) {
+    const source = sources[index];
+    let reason = null;
+    for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+      dlog(`source ${index + 1}/${sources.length} ${source.label} attempt ${attempt}/${DOWNLOAD_ATTEMPTS}`);
+      console.log(`downloading ${source.url}`);
+      try {
+        const outcome = await downloadOnce(source, partial);
+        const archiveHash = existsSync(partial) ? (await sha256File(partial)).toLowerCase() : '';
+        if (archiveHash === ARCHIVE_SHA256) {
+          renameSync(partial, destination);
+          dlog(`saved ${destination} from ${source.url} (${outcome.status})`);
+          console.log(`saved ${destination}`);
+          return;
+        }
+        // Bad content: drop this source's product and try the next source (no point retrying the same bytes).
+        reason = `archive SHA-256 不符（${partial}）：期望 ${ARCHIVE_SHA256}，实际 ${archiveHash || '<缺失>'}`;
+        try { rmSync(partial, { force: true }); } catch { /* best effort */ }
+        break;
+      } catch (error) {
+        reason = error && error.message ? error.message : String(error);
+        dlog(`attempt ${attempt} failed: ${reason}`);
+        console.log(`download attempt ${attempt} failed: ${reason}`);
+        if (attempt < DOWNLOAD_ATTEMPTS) await sleep(RETRY_DELAY_MS);
+      }
     }
+    failures.push({ label: source.label, url: source.url, reason: reason || '未知原因' });
+    dlog(`source ${source.label} failed: ${reason || '未知原因'}`);
+    console.log(`source ${source.label} failed: ${reason || '未知原因'}`);
+    if (index + 1 < sources.length) dlog(`source switch: ${source.label} -> ${sources[index + 1].label}`);
   }
-  throw lastError;
+  try { rmSync(partial, { force: true }); } catch { /* best effort */ }
+  const summary = failures.map((failure) => `${failure.url}：${failure.reason}`).join('；');
+  throw new Error(`所有下载源都失败（${failures.length} 个源）：${summary}`);
 }
 
 function findCachedArchive() {

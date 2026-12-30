@@ -16,7 +16,7 @@
 - **Prompt Cache 友好**：`--lazy-tools`（DSH 插件默认开启）展开后冻结 `tools/list`；在线修补与蒸馏复用 `procedure_save`，不膨胀工具列表。
 - **自进化操作库与混合编排**：操作为可读 JSON 文件（保留 `.v<n>.json` 历史），支持 `computer_use` BM25 召回、`saveAs` / `{{vars.*}}`、`where: "mixed"` 浏览器+桌面混合流程，以及失败现场包 + 局部 `patch` / `fromTrace` 在线自愈。
 - **实时可视化与零 LLM 审计**：顶部操作胶囊（含无头浏览器提示）、双击 `Esc` / 按钮急停、思考与审计浮窗、可选画中画缩略窗（`DwmRegisterThumbnail` + `IsIconic` 最新帧回退与点击落点淡出）、全屏截屏原子隐藏防套娃；所有护栏走 0ms 确定性规则，不引入额外审计模型。
- - **自动化验证**：1,151 个 `node:test` 测试用例（1,149 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
+ - **自动化验证**：1,264 个 `node:test` 测试用例（1,262 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
 
 > **演示占位**：后续可在此补入实测动图（如 `![高速网页批处理](docs/demo-web-batch.gif)`、`![纯后台操作桌面软件](docs/demo-desktop-bg.gif)`）。
 
@@ -35,10 +35,10 @@
 
 ```powershell
 # GitHub 简短命令安装（锁定已发布版本）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.1
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.0
 
 # 或安装 Release 包（免 git、免构建；npm 包不含 Chromium，首次启动自动下载）
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.1/evolution-computer-use-win-0.7.1.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.0/evolution-computer-use-win-0.8.0.tgz"
 ```
 
 安装完成后**完整重启 DSH**。npm 包不含 Chromium 二进制（解压后运行时约 230MB）：插件加载时若内置 Chromium 未安装且自动下载为开（默认开），会在后台自动下载并安装；完成后即可使用 `page_*`。
@@ -92,9 +92,10 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 | `appearance.json` | 横幅、思考/审计浮窗及 `pip` 开关持久化 |
 | `app-policies.json` | 按应用策略（支持 `mode` 与 `maxMode` 上限） |
 | `desktop-mode.json`、`desktop-stopped` | 运行模式与急停标记（`session`/`foreground` 启动时安全回落 `background`） |
-| `browser-ui.json`、`foreground-sound.json` | 有头/无头与自动下载（`autoInstall`）偏好、前台授权提示音设置 |
+| `browser-ui.json`、`foreground-sound.json` | 有头/无头、自动下载（`autoInstall`）、浏览器来源（`source`/`systemFallback`/`bridge`）、前台授权提示音设置 |
 | `owned-child-sessions.json`、`session-control.json`、`session-preview-control.json` | 子会话归属与回环控制桥描述 |
 | `desktop.lock`、`overlay.lock` | 跨进程桌面互斥锁与浮窗单实例锁 |
+| `handoff.json`、`handoff-control.json` | 人工盲接管（handoff）等待态与设置页「继续/取消」回传（结束即清理） |
 | `audit/` | 23 字段 `audit-YYYY-MM-DD.jsonl`、9 列 `audit-live.tsv`、紧凑 `.trc(.gz)` 与 CAS 截图 |
 | `init-report.json` / `.md`、`startup-report.json` | 自测报告与启动摘要 |
 
@@ -122,11 +123,20 @@ git diff --check
 
 改动 `src/desktop/win32.ps1` 或 `scripts/windows-takeover.cs` 的已编译 C# 部分后需运行 `scripts/build-native.ps1` 重建原生 DLL；`win32.ps1` 与 `child-session-*.ps1` 须保持纯 ASCII 无 BOM。
 
+## 基准（EvoCU-Bench）
+
+工具层 9 题（A 浏览器 / B 桌面 / C 混合 / D 自进化 / E 安全）在隔离靶场里确定性复现，一条命令：
+
+```powershell
+npm run bench    # 等价于 node --experimental-strip-types --disable-warning=ExperimentalWarning bench/evocu-bench/run.ts
+```
+
+最近一次 Windows 宿主实测（2026-12-30，Node v24.21.0）：**9/9 PASS**，合计耗时 15.5s，工具返回负载 24,850 字符 / 估算 6,216 tokens（`Math.ceil(字符/4)`，确定性估算，不是真实模型 tokenizer 计数）；改版自愈（T7 双坑串行修复 + `.v1/.v2` 备份）通过；零焦点抢占 / 零剪贴板变更 / 审计金丝雀零泄露。逐题表、口径与四模式矩阵见 [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md)；真实 LLM 的轮次/Token 对照见 [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md)。手动 CI：`.github/workflows/bench.yml`（`workflow_dispatch`）。
 ## 更新记录
 
 完整发布历史与实测基准见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **当前版本（`v0.7.1`）**：npm 包剔除 Chromium 二进制（仅保留 manifest/许可证/SBOM），安装/更新后首次启动后台自动下载（默认开，`EVOCU_BROWSER_AUTO_INSTALL=0` 可关）；设置页新增自动下载开关、卸载内置浏览器（二次确认）与下载进度/失败重试；`scripts/fetch-chromium.mjs --remove`；并包含本轮审查修复（子会话管道/启动守卫、后台输入红线与 L3、浏览器策略与白名单、设置页字段保留、安装器校验与 CI 阻塞测试门禁）。
+- **当前版本（`v0.8.0`）**：自进化引擎 2.0（脏会话保存桌面/outward/script 操作先落**草稿**，设置页「操作审阅」看 diff 批准/拒绝；保存时选择器体检 + `testId` 锚点；`handoff` 人工盲接管步骤与隐私态）；桌面感知补齐（零依赖 **WinRT OCR**：`desktop` 新增 `locate_text` / `click_text` / `shot ocr:true` 文字布局，`inspect_window` 给 OCR 指引；桌面步骤语义锚点 `automationId/controlType+name/OCR 文本` 优先、坐标兜底，`DESKTOP_STATE_CHANGED` 过期状态拒绝）；**浏览器来源**设置页可选「专用浏览器」或「系统默认浏览器（只读单标签桥接，切换时弹仿 DSH 完全权限风险确认框）」，专用浏览器下可勾选临时借用本机 Edge/Chrome；下载器支持镜像源与 HTTP Range 断点续传；DSH 冲突检测与一键停用本插件；EvoCU-Bench 增加工具返回负载字符/估算 tokens 与公开 `RESULTS.md`。
 - **上一版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
 - **更早版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
 

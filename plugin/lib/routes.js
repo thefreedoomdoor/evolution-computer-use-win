@@ -1038,26 +1038,45 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       return entryRel.length > 0 && existsSync(join(root, entryRel));
     } catch { return false; }
   }
-  function readBrowserPref() {
+  function readBrowserPrefRaw() {
     try {
       const raw = JSON.parse(readFileSync(BROWSER_UI_PREF_FILE, 'utf8').replace(/^\uFEFF/, ''));
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        return { headed: raw.headed === true, autoInstall: raw.autoInstall !== false };
-      }
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
     } catch { /* 缺文件或坏文件都回到默认 */ }
-    return { headed: false, autoInstall: true };
+    return {};
+  }
+  function readBrowserPref() {
+    const raw = readBrowserPrefRaw();
+    const bridge = raw.bridge && typeof raw.bridge === 'object' && !Array.isArray(raw.bridge) ? raw.bridge : {};
+    return {
+      headed: raw.headed === true,
+      autoInstall: raw.autoInstall !== false,
+      source: raw.source === 'system-bridge' ? 'system-bridge' : 'bundled',
+      systemFallback: raw.systemFallback === true,
+      bridgeConsent: raw.bridgeConsent && typeof raw.bridgeConsent === 'object' ? raw.bridgeConsent : null,
+      bridge: {
+        port: Number.isSafeInteger(bridge.port) && bridge.port > 0 && bridge.port <= 65535 ? bridge.port : 9222,
+        tabId: typeof bridge.tabId === 'string' ? bridge.tabId : '',
+      },
+    };
   }
   function writeBrowserPref(patch) {
-    const current = readBrowserPref();
-    const next = {
-      headed: patch && patch.headed !== undefined ? patch.headed === true : current.headed,
-      autoInstall: patch && patch.autoInstall !== undefined ? patch.autoInstall !== false : current.autoInstall,
-    };
+    const raw = readBrowserPrefRaw();
+    const next = { ...raw };
+    next.headed = patch && patch.headed !== undefined ? patch.headed === true : raw.headed === true;
+    next.autoInstall = patch && patch.autoInstall !== undefined ? patch.autoInstall !== false : raw.autoInstall !== false;
+    if (patch && patch.source !== undefined) next.source = patch.source === 'system-bridge' ? 'system-bridge' : 'bundled';
+    if (patch && patch.systemFallback !== undefined) next.systemFallback = patch.systemFallback === true;
+    if (patch && patch.bridgeConsent !== undefined) {
+      if (patch.bridgeConsent === null) delete next.bridgeConsent;
+      else next.bridgeConsent = patch.bridgeConsent;
+    }
+    if (patch && patch.bridge !== undefined) next.bridge = { ...(raw.bridge && typeof raw.bridge === 'object' && !Array.isArray(raw.bridge) ? raw.bridge : {}), ...patch.bridge };
     mkdirSync(dataDir, { recursive: true });
     const tmp = BROWSER_UI_PREF_FILE + '.' + process.pid + '.' + Date.now() + '.tmp';
     writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
     renameSync(tmp, BROWSER_UI_PREF_FILE);
-    return next;
+    return readBrowserPref();
   }
   function readHeadedPref() {
     return readBrowserPref().headed;
@@ -1280,6 +1299,10 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       browser,
       browserInstall: browserInstallSnapshot(),
       autoInstall: readAutoInstallPref(),
+      browserSource: (() => { const pref = readBrowserPref(); return { source: pref.source, systemFallback: pref.systemFallback, bridge: pref.bridge, bridgeConsent: pref.bridgeConsent }; })(),
+      proceduresDrafts: listDraftProcedures().length,
+      handoff: readHandoffState(),
+      conflicts: detectConflicts(),
       headedBrowser,
       headedEnabled,
       checks,
@@ -1617,6 +1640,275 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     });
   }
 
+
+  // ---------------- v0.8: 操作草稿审阅 / 人工盲接管 / 浏览器来源与只读桥接 / 冲突检测 ----------------
+  const proceduresDir = join(dataDir, 'procedures');
+  const HANDOFF_FILE = join(dataDir, 'handoff.json');
+  const HANDOFF_CONTROL_FILE = join(dataDir, 'handoff-control.json');
+
+  function readJsonIfAny(file) {
+    try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return undefined; }
+  }
+  function atomicJson(file, value) {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = file + '.' + process.pid + '.' + Date.now() + '.tmp';
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+    renameSync(tmp, file);
+  }
+  function procedureEntries() {
+    const out = [];
+    const ls = (dir) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
+    const isOwn = (name) => name.endsWith('.json') && !name.startsWith('.') && !/\.v\d+\.json$/.test(name);
+    const root = ls(proceduresDir);
+    for (const dir of root.filter(entry => entry.isDirectory())) {
+      for (const file of ls(join(proceduresDir, dir.name))) {
+        if (file.isFile() && isOwn(file.name)) out.push({ category: dir.name, name: file.name.slice(0, -5), folder: join(proceduresDir, dir.name), file: join(proceduresDir, dir.name, file.name), path: `${dir.name}/${file.name.slice(0, -5)}` });
+      }
+    }
+    for (const file of root.filter(entry => entry.isFile() && isOwn(entry.name))) {
+      out.push({ category: '未分类', name: file.name.slice(0, -5), folder: proceduresDir, file: join(proceduresDir, file.name), path: `未分类/${file.name.slice(0, -5)}` });
+    }
+    return out;
+  }
+  function fileRevision(file) {
+    try { const s = statSync(file); return `${s.mtimeMs}:${s.size}`; } catch { return ''; }
+  }
+  function backupVersionOf(name, file) {
+    const prefix = name + '.v';
+    if (!file.startsWith(prefix) || !file.endsWith('.json')) return 0;
+    const middle = file.slice(prefix.length, -5);
+    if (!/^\d+$/.test(middle)) return 0;
+    return Number(middle) || 0;
+  }
+  function newestProcedureBackup(folder, name) {
+    let best;
+    try {
+      for (const entry of readdirSync(folder)) {
+        const version = backupVersionOf(name, entry);
+        if (!version) continue;
+        if (!best || version > best.version) best = { version, file: join(folder, entry) };
+      }
+    } catch { /* 文件夹不存在 */ }
+    if (!best) return undefined;
+    const obj = readJsonIfAny(best.file);
+    return obj && typeof obj === 'object' ? { ...best, obj } : undefined;
+  }
+  function summarizeDraftDiff(currentSteps, oldSteps) {
+    const clip = (value) => { const text = JSON.stringify(value); return text.length > 80 ? text.slice(0, 80) + '…' : text; };
+    const now = Array.isArray(currentSteps) ? currentSteps : [];
+    if (!Array.isArray(oldSteps)) return ['（没有旧版本可对比）'];
+    const lines = [];
+    const max = Math.max(now.length, oldSteps.length);
+    for (let i = 0; i < max && lines.length < 8; i += 1) {
+      const a = now[i], b = oldSteps[i];
+      if (i >= oldSteps.length) lines.push(`+ 第 ${i + 1} 步 ${clip(a)}`);
+      else if (i >= now.length) lines.push(`- 第 ${i + 1} 步 ${clip(b)}`);
+      else if (JSON.stringify(a) !== JSON.stringify(b)) lines.push(`~ 第 ${i + 1} 步 ${clip(b)} → ${clip(a)}`);
+    }
+    if (max > 8 && lines.length >= 8) lines.push('…');
+    return lines.length ? lines : ['（步骤没有变化）'];
+  }
+  function listDraftProcedures() {
+    const drafts = [];
+    for (const entry of procedureEntries()) {
+      const obj = readJsonIfAny(entry.file);
+      if (!obj || obj.draft !== true) continue;
+      const backup = newestProcedureBackup(entry.folder, entry.name);
+      drafts.push({
+        path: entry.path, category: entry.category, name: entry.name,
+        description: typeof obj.description === 'string' ? obj.description : '',
+        where: typeof obj.where === 'string' ? obj.where : 'page',
+        draftNote: typeof obj.draftNote === 'string' ? obj.draftNote : '',
+        steps: Array.isArray(obj.steps) ? obj.steps.length : 0,
+        revision: fileRevision(entry.file),
+        diff: summarizeDraftDiff(obj.steps, backup ? backup.obj.steps : undefined),
+      });
+      if (drafts.length >= 20) break;
+    }
+    return drafts;
+  }
+  function findProcedureEntry(path) { return procedureEntries().find(entry => entry.path === path); }
+  async function proceduresDraftsRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    writeJson(res, 200, { ok: true, drafts: listDraftProcedures() });
+  }
+  async function proceduresApproveRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const path = typeof payload.path === 'string' ? payload.path.trim() : '';
+    const entry = findProcedureEntry(path);
+    if (!entry) { writeJson(res, 404, { ok: false, message: `没有 ${path || '（空）'} 这个操作。` }); return; }
+    if (payload.revision !== undefined && payload.revision !== fileRevision(entry.file)) { writeJson(res, 409, { ok: false, message: '这个操作刚被改过，请刷新后再看。' }); return; }
+    const obj = readJsonIfAny(entry.file);
+    if (!obj || obj.draft !== true) { writeJson(res, 400, { ok: false, message: '这个操作不是草稿，不用批准。' }); return; }
+    let highest = 0;
+    try { for (const name of readdirSync(entry.folder)) highest = Math.max(highest, backupVersionOf(entry.name, name)); } catch { /* ignore */ }
+    writeFileSync(join(entry.folder, `${entry.name}.v${highest + 1}.json`), readFileSync(entry.file, 'utf8'), 'utf8');
+    const clean = { ...obj };
+    delete clean.draft;
+    delete clean.draftNote;
+    atomicJson(entry.file, clean);
+    writeJson(res, 200, { ok: true, path: entry.path, message: `已批准 ${entry.path}，现在可以用 procedure_run 跑了。`, drafts: listDraftProcedures() });
+  }
+  async function proceduresRejectRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const path = typeof payload.path === 'string' ? payload.path.trim() : '';
+    const entry = findProcedureEntry(path);
+    if (!entry) { writeJson(res, 404, { ok: false, message: `没有 ${path || '（空）'} 这个操作。` }); return; }
+    if (payload.revision !== undefined && payload.revision !== fileRevision(entry.file)) { writeJson(res, 409, { ok: false, message: '这个操作刚被改过，请刷新后再看。' }); return; }
+    const obj = readJsonIfAny(entry.file);
+    if (!obj || obj.draft !== true) { writeJson(res, 400, { ok: false, message: '这个操作不是草稿，不能用拒绝。' }); return; }
+    const versions = [];
+    try { for (const name of readdirSync(entry.folder)) { const version = backupVersionOf(entry.name, name); if (version) versions.push({ version, file: join(entry.folder, name) }); } } catch { /* ignore */ }
+    versions.sort((a, b) => b.version - a.version);
+    let restored = null;
+    for (const item of versions) {
+      const candidate = readJsonIfAny(item.file);
+      if (!candidate || candidate.draft === true) continue;
+      writeFileSync(entry.file, readFileSync(item.file, 'utf8'), 'utf8');
+      restored = item.version;
+      break;
+    }
+    if (restored === null) unlinkSync(entry.file);
+    writeJson(res, 200, { ok: true, path: entry.path, restored, message: restored === null ? `已拒绝并删除 ${entry.path}（没有旧版本可恢复）。` : `已拒绝 ${entry.path}，已恢复第 ${restored} 版。`, drafts: listDraftProcedures() });
+  }
+
+  function readHandoffState() {
+    const raw = readJsonIfAny(HANDOFF_FILE);
+    if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || typeof raw.prompt !== 'string') return null;
+    const deadline = Date.parse(String(raw.deadlineAt || ''));
+    const remainingSeconds = Number.isFinite(deadline) ? Math.max(0, Math.round((deadline - Date.now()) / 1000)) : 0;
+    return { id: raw.id, prompt: raw.prompt, path: typeof raw.path === 'string' ? raw.path : '', step: typeof raw.step === 'number' ? raw.step : null, surface: typeof raw.surface === 'string' ? raw.surface : '', startedAt: raw.startedAt || null, deadlineAt: raw.deadlineAt || null, remainingSeconds, status: 'waiting' };
+  }
+  async function handoffRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const handoff = readHandoffState();
+    writeJson(res, 200, { ok: true, active: Boolean(handoff), handoff });
+  }
+  async function handoffControl(req, res, action) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const state = readHandoffState();
+    if (!state) { writeJson(res, 409, { ok: false, message: '当前没有等待你手动操作的步骤。' }); return; }
+    if (payload.id !== undefined && payload.id !== state.id) { writeJson(res, 409, { ok: false, message: '这次手动接管已经过期或不是同一个。' }); return; }
+    try { atomicJson(HANDOFF_CONTROL_FILE, { id: state.id, action, at: new Date().toISOString() }); }
+    catch (error) { writeJson(res, 500, { ok: false, message: '写手动接管控制文件失败：' + messageOf(error) }); return; }
+    writeJson(res, 200, { ok: true, action, message: action === 'continue' ? '已继续；接下来会做只读校验。' : '已取消这次手动接管。' });
+  }
+  function handoffContinueRoute(req, res) { return handoffControl(req, res, 'continue'); }
+  function handoffCancelRoute(req, res) { return handoffControl(req, res, 'cancel'); }
+
+  async function browserSourceRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (payload.source !== 'bundled' && payload.source !== 'system-bridge') { writeJson(res, 400, { ok: false, message: 'source 只能是 bundled 或 system-bridge。' }); return; }
+    if (payload.source === 'system-bridge' && payload.confirmRisk !== true) { writeJson(res, 409, { ok: false, code: 'confirm-required', message: '切换到系统默认浏览器（只读桥接）前，需要先确认风险弹窗。' }); return; }
+    const next = writeBrowserPref(payload.source === 'system-bridge' ? { source: 'system-bridge', bridgeConsent: { at: new Date().toISOString(), version: '0.8.0' } } : { source: 'bundled', bridgeConsent: null, bridge: { tabId: '' } });
+    logBrowserInstall({ kind: 'browser-source', state: 'done', message: next.source });
+    writeJson(res, 200, { ok: true, source: next.source, message: next.source === 'system-bridge' ? '已切换到系统默认浏览器（只读桥接）：只读、单标签，请在下方选择标签页。' : '已切回专用浏览器。', status: collectPluginStatus(false) });
+  }
+  async function browserSystemFallbackRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (typeof payload.enabled !== 'boolean') { writeJson(res, 400, { ok: false, message: 'enabled 必须是 true 或 false。' }); return; }
+    const next = writeBrowserPref({ systemFallback: payload.enabled });
+    writeJson(res, 200, { ok: true, systemFallback: next.systemFallback, message: next.systemFallback ? '已开启「临时借用本机 Edge/Chrome（独立 profile）」。' : '已关闭「临时借用本机 Edge/Chrome」。', status: collectPluginStatus(false) });
+  }
+  async function browserBridgeTabsRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    let payload = {};
+    if (method === 'POST') {
+      const body = await readBody(req, SMALL_BODY);
+      if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+      payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    }
+    const pref = readBrowserPref();
+    const port = payload.port === undefined ? pref.bridge.port : payload.port;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) { writeJson(res, 400, { ok: false, message: 'port 应该是 1 到 65535 的整数。' }); return; }
+    let response;
+    try { response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) }); } catch { response = undefined; }
+    if (!response || !response.ok) {
+      writeJson(res, 502, { ok: false, code: 'BRIDGE_NOT_READY', message: `连不上本机浏览器的调试端口（127.0.0.1:${port}）。请先用调试端口启动浏览器（例如 chrome.exe --remote-debugging-port=${port}）；插件不会启动或修改你的浏览器。` });
+      return;
+    }
+    let list = [];
+    try { list = await response.json(); } catch { list = []; }
+    const tabs = (Array.isArray(list) ? list : []).filter(item => item && item.type === 'page' && typeof item.id === 'string').map(item => ({ id: item.id, title: typeof item.title === 'string' ? item.title : '', url: typeof item.url === 'string' ? item.url : '' }));
+    const next = writeBrowserPref({ bridge: { port } });
+    writeJson(res, 200, { ok: true, port: next.bridge.port, tabs, selected: next.bridge.tabId });
+  }
+  async function browserBridgeSelectRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (typeof payload.tabId !== 'string' || !payload.tabId.trim()) { writeJson(res, 400, { ok: false, message: 'tabId 必须是非空字符串。' }); return; }
+    const next = writeBrowserPref({ bridge: { tabId: payload.tabId.trim() } });
+    writeJson(res, 200, { ok: true, tabId: next.bridge.tabId, message: `已绑定标签页（只读）：${next.bridge.tabId}` });
+  }
+  async function browserBridgeDisconnectRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const next = writeBrowserPref({ bridge: { tabId: '' } });
+    writeJson(res, 200, { ok: true, tabId: next.bridge.tabId, message: '已断开只读桥接（保留端口设置）。' });
+  }
+
+  const CONFLICT_PATTERNS = [/computer[-_]?use/i, /desktop[-_]?use/i, /gui[-_]?agent/i];
+  const SELF_PLUGIN_NAMES = new Set(['evolution-computer-use-win', 'evolution-computer-use-win/plugin', 'evolution-desktop-mode', 'evolution-computer-use']);
+  function resolveProfileDir() {
+    return opts.profileDir || process.env.DSH_PROFILE_DIR || join(homedir(), '.dsh', 'profiles', 'desktop');
+  }
+  function detectConflicts() {
+    const profileDir = resolveProfileDir();
+    const found = new Map();
+    const add = (name, source) => {
+      if (typeof name !== 'string' || !name.trim() || SELF_PLUGIN_NAMES.has(name)) return;
+      if (!CONFLICT_PATTERNS.some(re => re.test(name))) return;
+      if (!found.has(name)) found.set(name, source);
+    };
+    const pkg = readJsonIfAny(join(profileDir, 'package.json'));
+    if (pkg && typeof pkg === 'object') {
+      if (pkg.dependencies && typeof pkg.dependencies === 'object') for (const name of Object.keys(pkg.dependencies)) add(name, 'dependencies');
+      if (pkg.dsh && pkg.dsh.profile && Array.isArray(pkg.dsh.profile.bundles)) for (const name of pkg.dsh.profile.bundles) add(name, 'bundles');
+    }
+    try {
+      const patch = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8');
+      for (const line of patch.split(/\r?\n/)) {
+        const nameMatch = /^\s*(?:-\s*)?name:\s*['"]?([^'"\s#]+)['"]?/.exec(line);
+        if (nameMatch) add(nameMatch[1], 'cordis.patch.yml');
+        const idMatch = /^\s*-\s*id:\s*['"]?([^'"\s#]+)['"]?/.exec(line);
+        if (idMatch) add(idMatch[1], 'cordis.patch.yml');
+      }
+    } catch { /* 没有 patch 文件 */ }
+    return [...found.entries()].map(([name, source]) => ({ name, source })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async function conflictsDisableSelfRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    try { writeMode('off'); } catch (error) { writeJson(res, 500, { ok: false, message: '停用本插件失败：' + messageOf(error) }); return; }
+    writeJson(res, 200, { ok: true, message: '已停用本插件（桌面模式写为 off）。请在 DSH 插件页停用其他电脑操控插件，然后重启 DSH。', status: collectPluginStatus(false) });
+  }
+
   const guarded = (handler) =>
     function guardedHandler(req, res) {
       const method = String(req.method || 'GET').toUpperCase();
@@ -1672,6 +1964,18 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       { path: '/browser/auto-install', handler: guarded(browserAutoInstallRoute) },
       { path: '/browser/headed/install', handler: guarded(browserHeadedInstallRoute) },
       { path: '/browser/headed/mode', handler: guarded(browserHeadedModeRoute) },
+      { path: '/procedures/drafts', handler: guarded(proceduresDraftsRoute) },
+      { path: '/procedures/approve', handler: guarded(proceduresApproveRoute) },
+      { path: '/procedures/reject', handler: guarded(proceduresRejectRoute) },
+      { path: '/handoff', handler: guarded(handoffRoute) },
+      { path: '/handoff/continue', handler: guarded(handoffContinueRoute) },
+      { path: '/handoff/cancel', handler: guarded(handoffCancelRoute) },
+      { path: '/browser/source', handler: guarded(browserSourceRoute) },
+      { path: '/browser/system-fallback', handler: guarded(browserSystemFallbackRoute) },
+      { path: '/browser/bridge/tabs', handler: guarded(browserBridgeTabsRoute) },
+      { path: '/browser/bridge/select', handler: guarded(browserBridgeSelectRoute) },
+      { path: '/browser/bridge/disconnect', handler: guarded(browserBridgeDisconnectRoute) },
+      { path: '/conflicts/disable-self', handler: guarded(conflictsDisableSelfRoute) },
       { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },
     ],
   };

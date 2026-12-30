@@ -133,6 +133,8 @@ export function createProcedureLibrary(dir: string, deps: { faults?: Faults } = 
       return keptNumbers(folder, name, 'json').flatMap(version => {
         try {
           const procedure = parseProcedure(JSON.parse(readFileSync(join(folder, `${name}.v${version}.json`), 'utf8')), stored.procedure.category);
+          // 草稿版本不参与回退：没经用户批准的新版不能悄悄替掉旧版。
+          if (procedure.draft) return [];
           const key = JSON.stringify(procedure);
           if (seen.has(key)) return [];
           seen.add(key);
@@ -153,6 +155,39 @@ export function createProcedureLibrary(dir: string, deps: { faults?: Faults } = 
       entryName(category, 'category');
       if (typeof text !== 'string' || !text.trim() || [...text].length > MAX_GUIDE) throw new ProcedureError(`说明应该是 1 到 ${MAX_GUIDE} 字`);
       return replace(join(dir, category), GUIDE_NAME, 'md', text);
+    },
+    /** 用户在设置页批准草稿：去掉 draft/draftNote 写成新版本，旧草稿进 `.v<n>.json`（但回退跳过草稿版本）。 */
+    approve(path: string): { procedure: Procedure; path: string; version: number } {
+      const stored = find(path);
+      if (!stored) throw new ProcedureError(`没有 ${path} 这个操作`);
+      if (!stored.procedure.draft) throw new ProcedureError(`${path} 不是草稿，不用批准`);
+      const { draft: _draft, draftNote: _note, ...rest } = stored.procedure as Procedure & { draft?: unknown; draftNote?: unknown };
+      const procedure = parseProcedure(rest);
+      const version = replace(dirname(stored.file), procedure.name, 'json', JSON.stringify(procedure, null, 2) + '\n');
+      cache = undefined;
+      return { procedure, path: procedurePath(procedure), version };
+    },
+    /** 用户拒绝草稿：删掉当前草稿文件，并把最新一个非草稿的历史版本复原为当前版本（没有就删除）。 */
+    reject(path: string): { path: string; restored: number | null } {
+      const stored = find(path);
+      if (!stored) throw new ProcedureError(`没有 ${path} 这个操作`);
+      if (!stored.procedure.draft) throw new ProcedureError(`${path} 不是草稿，不能用拒绝`);
+      const folder = dirname(stored.file), name = stored.procedure.name;
+      const versions = keptNumbers(folder, name, 'json');
+      let restored: number | null = null;
+      for (const version of versions) {
+        const file = join(folder, `${name}.v${version}.json`);
+        try {
+          const candidate = parseProcedure(JSON.parse(readFileSync(file, 'utf8')), stored.procedure.category);
+          if (candidate.draft) continue;
+          durableWrite(stored.file, readFileSync(file, 'utf8'));
+          restored = version;
+          break;
+        } catch { /* 旧版坏了就跳过 */ }
+      }
+      if (restored === null) rmSync(stored.file, { force: true });
+      cache = undefined;
+      return { path, restored };
     },
     /** For when the module stops: its load faults would otherwise outlive the operations they describe. */
     clearFaults(): void { for (const key of faulted) deps.faults?.clear(key); faulted.clear(); cache = undefined; },

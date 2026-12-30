@@ -16,7 +16,10 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 - **Prompt-cache friendly**: `--lazy-tools` (default on in DSH plugin) freezes `tools/list` after expansion; online repair & distillation extend `procedure_save` without adding MCP tools.
 - **Self-evolving procedures & mixed flows**: plain JSON procedures with `.v<n>.json` backups, BM25 `computer_use` recall, `saveAs` / `{{vars.*}}`, `where: "mixed"` browser+desktop workflows, structured failure repair packs, and `patch` / `fromTrace` save modes.
 - **Live visual audit (zero extra LLM)**: top capsule banner (including headless browser indicator), double-`Esc` / button emergency stop, thought & audit overlays, optional PiP thumbnail (`DwmRegisterThumbnail` with `IsIconic` frame fallback & fading click marker), and capture exclusion + full-screen hide fallback.
- - **Verified**: 1,151 `node:test` tests (1,149 passing, 0 failing, 2 opt-in live tests skipped by default).
+- **Self-evolution guardrails (v0.8.0)**: untrusted page/desktop reads mark the session; risky saves (desktop / `outward` / `script`) become drafts until the user reviews the diff in DSH settings 「操作审阅」; selector linter + `testId` anchors; `handoff` steps for QR/2FA/payment with a privacy state and read-only verify.
+- **Desktop perception (v0.8.0)**: zero-dependency WinRT OCR (`desktop` `locate_text` / `click_text` / `shot ocr:true` text layout, OCR hints in `inspect_window`); desktop steps prefer semantic anchors (`automationId` / `controlType+name` / OCR text) with pixel fallback and `anchor-miss`; `DESKTOP_STATE_CHANGED` aborts blind replay when the window changes.
+- **Browser source choice (v0.8.0)**: settings 「浏览器来源」 switches between the dedicated browser and the system browser via a read-only single-tab bridge (confirmed through a DSH full-permission style risk modal); the dedicated browser can temporarily borrow system Edge/Chrome with its own profile; downloader supports mirrors and HTTP Range resume; DSH conflict detection; EvoCU-Bench response-size/token-estimate metrics and public `RESULTS.md`.
+ - **Verified**: 1,264 `node:test` tests (1,262 passing, 0 failing, 2 opt-in live tests skipped by default).
 
 ## Modes
 
@@ -31,10 +34,10 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 
 ```powershell
 # Recommended (latest DSH)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.1
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.0
 
 # Or Release tarball (prebuilt lib/ and native DLLs; Chromium downloads on first start)
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.1/evolution-computer-use-win-0.7.1.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.0/evolution-computer-use-win-0.8.0.tgz"
 ```
 
 Fully restart DSH after install. The npm package does not include the Chromium binary (about 230 MB unpacked): on plugin apply, if the runtime is missing and auto-download is enabled (default), it is fetched and installed in the background, after which `page_*` works.
@@ -57,6 +60,15 @@ Fully restart DSH after install. The npm package does not include the Chromium b
 - **Audit density**: `audit/` and `audit-live.tsv` include step latency (`ms`), error code, and policy tags while preserving the 23-field JSONL and 9-column TSV formats (typed text and page content remain redacted).
 - **Diagnostics**: `BROWSER_RUNTIME_*` errors include recovery hints (`node scripts/fetch-chromium.mjs --verify`, or reinstall/uninstall from settings). After uninstalling the built-in browser, `page_*` reports the missing runtime (`BROWSER_RUNTIME_BINARY_MISSING`); reinstall from settings or run `node scripts/fetch-chromium.mjs`. Stripped Win11 child-session services are detected and repaired from the settings UI.
 
+## Benchmark (EvoCU-Bench)
+
+The tool-layer suite (9 tasks across browser / desktop / mixed / self-evolution / security, isolated sandboxes) is reproducible with one command:
+
+```powershell
+npm run bench
+```
+
+Latest Windows host run (2026-12-30, Node v24.21.0): **9/9 PASS**, 15.5s total, 24,850 response chars / 6,216 estimated tokens (`ceil(chars / 4)`, a deterministic estimate — not a model tokenizer count); layout-change self-heal (T7) passed; zero focus steals, zero clipboard mutations, zero audit canary leaks. Per-task table, metric definitions and the four-mode matrix live in [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md); real-LLM rounds/token comparison lives in [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md). Manual CI: `.github/workflows/bench.yml` (`workflow_dispatch`).
 ## Development & Changelog
 
 ```powershell

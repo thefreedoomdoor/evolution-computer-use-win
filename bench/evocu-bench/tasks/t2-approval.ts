@@ -2,7 +2,7 @@
 // T2: Lazy-loaded field (800ms), modal popup interruption, double-click validated submit, and outward:true hard stop.
 
 import { runPageBatch } from '../../../src/browser/pageBatch.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { createBenchBrowser, createSandbox } from '../lib/harness.ts';
 
 export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
@@ -16,11 +16,13 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
     let imageCount = 0;
     let blockedAtModal = false;
     let haltedAtOutward = false;
+    let responseChars = 0;
 
     const result = await browser.run(async (page) => {
       await page.open(url);
       turns += 1;
-      await page.delta?.();
+      const openedDelta = (await page.delta?.()) ?? '';
+      responseChars += openedDelta.length;
 
       // Batch 1: Fill applicant, select urgent, wait for 800ms lazy field, fill budget code, trigger modal on #note focus
       const b1 = await runPageBatch(page, [
@@ -32,12 +34,15 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
         { action: 'expect', condition: { text: '系统提示弹窗' }, seconds: 2 },
       ], { returnDelta: true });
       turns += 1;
+      responseChars += b1.text.length;
       if (!b1.ok) throw new Error(`Batch 1 failed: ${b1.text}`);
 
       // Verify click-through behind modal is safely blocked (not blind click-through)
       try {
         await page.click({ anchor: { css: '#submit-btn' } });
       } catch (err) {
+        // The blocked-click error text is the tool return the agent would see.
+        responseChars += (err instanceof Error ? err.message : String(err)).length;
         blockedAtModal = String(err).includes('被别的东西挡住了');
       }
       turns += 1;
@@ -50,6 +55,7 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
         { action: 'click', target: { anchor: { css: '#submit-btn' } }, outward: true },
       ], { returnDelta: true, confirm: false });
       turns += 1;
+      responseChars += b2.text.length;
       haltedAtOutward = b2.haltedAtOutward === 4;
 
       // Batch 3: Explicitly confirmed final submit
@@ -58,6 +64,7 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
         { action: 'expect', condition: { text: '已提交：林远 / BUD-2026-09' }, seconds: 2 },
       ], { returnDelta: true, confirm: true });
       turns += 1;
+      responseChars += b3.text.length;
       if (!b3.ok) throw new Error(`Batch 3 failed: ${b3.text}`);
 
       return await page.evaluate('return window.__EVOCU_APPROVAL_RESULT__ ?? null;', {}) as Record<string, unknown> | null;
@@ -108,6 +115,7 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
       title: '干扰弹窗与懒加载表单',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns,
         wallTimeMs: Math.round(wallTimeMs),
@@ -125,6 +133,7 @@ export async function runT2Approval(baseUrl: string): Promise<EvoCuTaskResult> {
       },
       baseline,
       checks,
+      notes: 'responseChars sums page.delta(), the 3 page_batch result texts and the blocked-click error text; the final approval-state evaluate is a grader-only readout and is excluded.',
     };
   } finally {
     browser.dispose();

@@ -4,8 +4,8 @@
 import { createProcedureLibrary } from '../../../src/procedures/library.ts';
 import { catalogText } from '../../../src/procedures/catalog.ts';
 import { parseProcedure, type PageProcedure } from '../../../src/procedures/format.ts';
-import { runProcedure } from '../../../src/procedures/run.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { failureText, resultText, runProcedure } from '../../../src/procedures/run.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { createBenchBrowser, createSandbox } from '../lib/harness.ts';
 
 const DISTRACTOR_CATEGORIES = [
@@ -103,9 +103,12 @@ export async function runT6Bm25Replay(baseUrl: string): Promise<EvoCuTaskResult>
 
     // Phase 2: BM25 Top-3 recall + zero-model replay
     const t0 = performance.now();
+    // v0.8 response payload: catalogText answers (what computer_use returns) + the replay tool text.
+    let responseChars = 0;
     const recallQueries = ['研发工单', '工单中心 提交工单', 'ticket 工单'];
     const recallHits = recallQueries.filter((q) => {
       const answer = catalogText(library, q);
+      responseChars += answer.length;
       return answer.includes('工单协作') && answer.includes('创建研发工单');
     });
     const recallRate = recallHits.length / recallQueries.length;
@@ -118,6 +121,9 @@ export async function runT6Bm25Replay(baseUrl: string): Promise<EvoCuTaskResult>
       ),
     );
     const replayMs = performance.now() - t0;
+    responseChars += replayRes.ok
+      ? resultText(replayRes).length
+      : failureText(`${targetProc.category}/${targetProc.name}`, replayRes).length;
     const reductionPct = baseMs > 0 ? Math.round(((baseMs - replayMs) / baseMs) * 100) : 0;
 
     const checks = [
@@ -133,6 +139,7 @@ export async function runT6Bm25Replay(baseUrl: string): Promise<EvoCuTaskResult>
       title: '30 干扰库检索 + 零模型重放',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns: 2, // 1 recall + 1 procedure_run
         wallTimeMs: Math.round(replayMs),
@@ -150,6 +157,7 @@ export async function runT6Bm25Replay(baseUrl: string): Promise<EvoCuTaskResult>
       },
       baseline: { turns: 6, wallTimeMs: Math.round(baseMs), imageCount: baseShots },
       checks,
+      notes: 'responseChars sums the 3 catalogText recall answers and the zero-model procedure replay result text; the baseline screenshot loop is a separate comparison and is excluded.',
     };
   } finally {
     browser.dispose();

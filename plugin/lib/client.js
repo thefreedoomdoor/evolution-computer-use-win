@@ -2130,6 +2130,7 @@ window.__ModuleLoader__.load({
       { id: 'audit', label: '审计窗' },
       { id: 'apps', label: '按应用' },
       { id: 'sound', label: '提示音' },
+      { id: 'review', label: '操作审阅' },
       { id: 'status', label: '状态检测' },
     ];
 
@@ -2366,6 +2367,8 @@ window.__ModuleLoader__.load({
         body = h(PerAppPanel, null);
       } else if (tab === 'sound') {
         body = h(ForegroundSoundPanel, null);
+      } else if (tab === 'review') {
+        body = h(ProcedureReviewPanel, null);
       } else if (tab === 'status') {
         body = h(PluginStatusPanel, null);
       } else if (!appearance) {
@@ -2784,7 +2787,154 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // --- 操作审阅（v0.8 操作草稿：批准后生效 / 拒绝后恢复旧版） -----------------
+
+    function ProcedureReviewPanel() {
+      const [drafts, setDrafts] = react.useState(null);
+      const [loading, setLoading] = react.useState(false);
+      const [working, setWorking] = react.useState('');
+      const [message, setMessage] = react.useState('');
+      const [error, setError] = react.useState('');
+      const alive = react.useRef(true);
+
+      const loadDrafts = (silent) => {
+        if (!silent) setLoading(true);
+        fetchJson(API + '/procedures/drafts', { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setDrafts(Array.isArray(data.drafts) ? data.drafts : []);
+              setError('');
+            } else {
+              setError(data.message || '读取待审阅草稿失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('读取待审阅草稿失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setLoading(false); });
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        setLoading(true);
+        loadDrafts(true);
+        return () => { alive.current = false; };
+      }, []);
+
+      const review = (draft, decision) => {
+        if (working) return;
+        setWorking(decision + ':' + draft.path);
+        setMessage('');
+        setError('');
+        fetchJson(API + '/procedures/' + decision, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: draft.path, revision: draft.revision }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setMessage(data.message || (decision === 'approve' ? '已批准。' : '已拒绝。'));
+              if (Array.isArray(data.drafts)) setDrafts(data.drafts);
+              loadDrafts(true);
+            } else {
+              setError(data.message || (decision === 'approve' ? '批准操作草稿失败' : '拒绝操作草稿失败') + '（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const busy = loading || Boolean(working);
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '待审阅的操作草稿'),
+          h('div', { style: hintStyle }, 'Agent 自学的新操作或修复版会先存成草稿，你批准后才放进操作目录；拒绝会恢复到旧版本（没有旧版就删除）。'),
+          h(
+            'div',
+            { style: rowStyle },
+            h('button', {
+              type: 'button',
+              style: buttonStyle,
+              disabled: busy,
+              onClick: () => loadDrafts(false),
+            }, loading ? '刷新中…' : '刷新草稿')
+          ),
+          message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, message) : null,
+          h(ErrorLine, { text: error }),
+          drafts === null
+            ? h('div', { style: hintStyle }, loading ? '正在读取待审阅草稿…' : '')
+            : drafts.length === 0
+              ? h('div', { style: hintStyle }, '没有待审阅的草稿')
+              : drafts.map((draft) => {
+                  const where = typeof draft.where === 'string' ? draft.where : '';
+                  const description = typeof draft.description === 'string' ? draft.description : '';
+                  const diff = Array.isArray(draft.diff) ? draft.diff : [];
+                  return h(
+                    'div',
+                    {
+                      key: draft.path,
+                      style: {
+                        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+                        borderRadius: '6px',
+                        padding: '8px 10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '4px',
+                        minWidth: 0,
+                      },
+                    },
+                    h('div', { style: { fontSize: '12px', fontWeight: 600, wordBreak: 'break-all' } }, String(draft.path || '')),
+                    where || description
+                      ? h('div', { style: { fontSize: '11px', lineHeight: '16px', opacity: 0.82 } }, [where, description].filter(Boolean).join(' · '))
+                      : null,
+                    draft.draftNote
+                      ? h('div', { style: { fontSize: '11px', lineHeight: '16px' } }, '草稿原因：' + String(draft.draftNote))
+                      : null,
+                    diff.length
+                      ? h(
+                          'div',
+                          { style: { fontSize: '11px', lineHeight: '16px', fontFamily: 'Consolas, Menlo, monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-all', opacity: 0.85 } },
+                          diff.map((line, index) => h('div', { key: index }, String(line)))
+                        )
+                      : null,
+                    h(
+                      'div',
+                      { style: rowStyle },
+                      h('button', {
+                        type: 'button',
+                        style: buttonStyle,
+                        disabled: busy,
+                        onClick: () => review(draft, 'approve'),
+                      }, '批准'),
+                      h('button', {
+                        type: 'button',
+                        style: buttonStyle,
+                        disabled: busy,
+                        onClick: () => review(draft, 'reject'),
+                      }, '拒绝')
+                    )
+                  );
+                })
+        )
+      );
+    }
+
     // --- 插件状态检测与专用浏览器安装 ---------------------------------------
+
+    const BROWSER_BRIDGE_RISKS = [
+      '会读取你当前浏览器里已打开页面的文字与地址，可能包含个人信息与登录态内容',
+      '只读：不点击、不输入、不执行脚本、不切换标签页，只绑定你选中的一个标签页',
+      '需要你自己用调试端口启动浏览器，插件不会启动或修改你的浏览器 profile',
+      '每次读取都记入审计，可随时在设置页切回专用浏览器',
+    ];
 
     function PluginStatusPanel() {
       const [status, setStatus] = react.useState(null);
@@ -2797,6 +2947,17 @@ window.__ModuleLoader__.load({
       const alive = react.useRef(true);
       const removeTimer = react.useRef(null);
       const [confirmRemove, setConfirmRemove] = react.useState(false);
+      const [riskOpen, setRiskOpen] = react.useState(false);
+      const [bridgeTabs, setBridgeTabs] = react.useState([]);
+      const [bridgeSelected, setBridgeSelected] = react.useState('');
+      const [portInput, setPortInput] = react.useState('');
+
+      const browserSource = (status && status.browserSource) || { source: 'bundled', systemFallback: false, bridge: { port: 9222, tabId: '' }, bridgeConsent: null };
+      const browserSourceValue = browserSource.source === 'system-bridge' ? 'system-bridge' : 'bundled';
+      const bridge = browserSource.bridge || {};
+      const portText = portInput !== '' ? portInput : String(bridge.port ? bridge.port : 9222);
+      const selectedTabId = bridgeSelected || (typeof bridge.tabId === 'string' ? bridge.tabId : '');
+      const conflicts = status && Array.isArray(status.conflicts) ? status.conflicts : [];
 
       const clearRemoveTimer = () => {
         if (removeTimer.current) {
@@ -2960,6 +3121,219 @@ window.__ModuleLoader__.load({
           .finally(() => { if (alive.current) setWorking(''); });
       };
 
+      const patchBrowserSource = (patch) => {
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const current = prev.browserSource || { source: 'bundled', systemFallback: false, bridge: { port: 9222, tabId: '' }, bridgeConsent: null };
+          return Object.assign({}, prev, { browserSource: Object.assign({}, current, patch) });
+        });
+      };
+
+      const patchBridgeTabId = (tabId) => {
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const current = prev.browserSource || { source: 'bundled', systemFallback: false, bridge: { port: 9222, tabId: '' }, bridgeConsent: null };
+          const nextBridge = Object.assign({ port: 9222, tabId: '' }, current.bridge || {}, { tabId: tabId });
+          return Object.assign({}, prev, { browserSource: Object.assign({}, current, { bridge: nextBridge }) });
+        });
+      };
+
+      const setBrowserSource = (source, confirmRisk) => {
+        if (working) return;
+        setWorking('browser-source');
+        setError('');
+        setMessage('');
+        const payload = confirmRisk ? { source: source, confirmRisk: true } : { source: source };
+        fetchJson(API + '/browser/source', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              if (data.status) setStatus(data.status);
+              patchBrowserSource({ source: source });
+              setMessage(data.message || (source === 'system-bridge' ? '已切换到系统默认浏览器（只读桥接）。' : '已切回专用浏览器。'));
+            } else {
+              setError(data.message || '切换浏览器来源失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const confirmSystemBridge = () => {
+        setRiskOpen(false);
+        setBrowserSource('system-bridge', true);
+      };
+
+      const setSystemFallback = (enabled) => {
+        if (working) return;
+        setWorking('system-fallback');
+        setError('');
+        setMessage('');
+        const next = Boolean(enabled);
+        fetchJson(API + '/browser/system-fallback', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: next }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              if (data.status) setStatus(data.status);
+              const value = typeof data.systemFallback === 'boolean' ? data.systemFallback : next;
+              patchBrowserSource({ systemFallback: value });
+              setMessage(data.message || (value ? '已开启「临时借用本机 Edge/Chrome（独立 profile）」。' : '已关闭「临时借用本机 Edge/Chrome」。'));
+            } else {
+              setError(data.message || '设置临时借用本机浏览器失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const loadBridgeTabs = () => {
+        if (working) return;
+        const port = Number(portText);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          setError('端口应为 1 到 65535 的整数。');
+          return;
+        }
+        setWorking('bridge-tabs');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/tabs', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ port: port }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              const tabs = Array.isArray(data.tabs) ? data.tabs : [];
+              const selected = typeof data.selected === 'string' ? data.selected : '';
+              setBridgeTabs(tabs);
+              setBridgeSelected(selected);
+              patchBridgeTabId(selected);
+              setMessage(data.message || ('已检测到调试端口，共 ' + tabs.length + ' 个标签页。'));
+            } else {
+              setBridgeTabs([]);
+              setError(data.message || '检测调试端口失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const selectBridgeTab = (tabId) => {
+        if (working || !tabId) return;
+        setWorking('bridge-select');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/select', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ tabId: tabId }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              const selected = typeof data.tabId === 'string' && data.tabId ? data.tabId : tabId;
+              setBridgeSelected(selected);
+              patchBridgeTabId(selected);
+              setMessage(data.message || '已绑定标签页（只读）。');
+            } else {
+              setError(data.message || '绑定标签页失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const disconnectBridge = () => {
+        if (working) return;
+        setWorking('bridge-disconnect');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/disconnect', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setBridgeSelected('');
+              patchBridgeTabId('');
+              setMessage(data.message || '已断开只读桥接（保留端口设置）。');
+            } else {
+              setError(data.message || '断开只读桥接失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const runHandoff = (action) => {
+        const current = status && status.handoff ? status.handoff : null;
+        if (!current || working) return;
+        setWorking('handoff-' + action);
+        setError('');
+        setMessage('');
+        fetchJson(API + '/handoff/' + action, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: current.id }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setMessage(data.message || (action === 'continue' ? '已继续；接下来会做只读校验。' : '已取消这次手动接管。'));
+              load(false);
+            } else {
+              setError(data.message || '手动接管操作失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const disableSelf = () => {
+        if (working) return;
+        setWorking('disable-self');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/conflicts/disable-self', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.status) setStatus(data.status);
+            if (data.ok) setMessage(data.message || '已停用本插件（桌面模式写为 off）。');
+            else setError(data.message || '停用本插件失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
       react.useEffect(() => {
         alive.current = true;
         load(false);
@@ -2977,6 +3351,15 @@ window.__ModuleLoader__.load({
         const timer = setInterval(() => { load(false); }, 2000);
         return () => clearInterval(timer);
       }, [installRunning]);
+
+      const handoff = status && status.handoff ? status.handoff : null;
+      const handoffActive = Boolean(handoff);
+
+      react.useEffect(() => {
+        if (!handoffActive) return undefined;
+        const timer = setInterval(() => { load(false); }, 2000);
+        return () => clearInterval(timer);
+      }, [handoffActive]);
 
       const checks = status && Array.isArray(status.checks) ? status.checks : [];
       const browser = status && status.browser ? status.browser : null;
@@ -2996,9 +3379,243 @@ window.__ModuleLoader__.load({
       const shownError = error || (installFailed ? String(browserInstall.message || '') : '');
       const shownOutput = installFailed ? (String(browserInstall.output || '') || output) : '';
 
+      const handoffBanner = handoff
+        ? h(
+            'div',
+            {
+              role: 'status',
+              style: Object.assign({}, cardStyle, {
+                borderColor: 'var(--dsw-alias-state-warning, #e0a33b)',
+                background: 'var(--dsw-alias-bg-layer-2, rgba(224,163,59,.12))',
+              }),
+            },
+            h('div', { style: { fontSize: '13px', fontWeight: 700 } }, '等待你手动操作'),
+            h('div', { style: { fontSize: '12px', lineHeight: 1.5, wordBreak: 'break-word' } }, String(handoff.prompt || '')),
+            h('div', { style: hintStyle }, '剩余 ' + Number(handoff.remainingSeconds || 0) + ' 秒'),
+            h(
+              'div',
+              { style: rowStyle },
+              h('button', {
+                type: 'button',
+                style: buttonStyle,
+                disabled: busy,
+                onClick: () => runHandoff('continue'),
+              }, '继续'),
+              h('button', {
+                type: 'button',
+                style: buttonStyle,
+                disabled: busy,
+                onClick: () => runHandoff('cancel'),
+              }, '取消')
+            )
+          )
+        : null;
+
+      const radioActiveStyle = {
+        background: 'var(--dsw-alias-brand-primary, #5b8def)',
+        // 选中态文字取页面底色（浅色主题白字、深色主题深字），与其它选中按钮一致。
+        color: 'var(--dsw-alias-bg-base, #ffffff)',
+        borderColor: 'var(--dsw-alias-brand-primary, #5b8def)',
+      };
+      const dangerButtonStyle = {
+        background: 'var(--dsw-alias-state-error-primary, #e5484d)',
+        color: '#ffffff',
+        borderColor: 'var(--dsw-alias-state-error-primary, #e5484d)',
+      };
+
+      const browserSourceCard = h(
+        Card,
+        null,
+        h(CardTitle, null, '浏览器来源'),
+        h('div', { style: hintStyle }, '默认使用内置 Chromium（专用浏览器）。也可以只读桥接你自己的 Edge/Chrome 已打开页面：需要你自己用调试端口启动浏览器，插件不会启动或修改你的浏览器 profile。'),
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button',
+            role: 'radio',
+            'aria-checked': browserSourceValue === 'bundled' ? 'true' : 'false',
+            style: Object.assign({}, buttonStyle, browserSourceValue === 'bundled' ? radioActiveStyle : {}),
+            disabled: busy,
+            onClick: () => setBrowserSource('bundled'),
+          }, '专用浏览器（内置 Chromium）'),
+          h('button', {
+            type: 'button',
+            role: 'radio',
+            'aria-checked': browserSourceValue === 'system-bridge' ? 'true' : 'false',
+            style: Object.assign({}, buttonStyle, browserSourceValue === 'system-bridge' ? radioActiveStyle : {}),
+            disabled: busy,
+            onClick: () => {
+              if (working) return;
+              if (browserSourceValue !== 'system-bridge') setRiskOpen(true);
+            },
+          }, '系统默认浏览器（只读桥接）')
+        ),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(browserSource.systemFallback),
+            disabled: busy,
+            onChange: (event) => setSystemFallback(Boolean(event.target.checked)),
+          }),
+          '临时借用本机 Edge/Chrome（独立 profile）'
+        ),
+        h('div', { style: hintStyle }, '仅在内置浏览器未安装时临时使用本机 Edge/Chrome（独立 profile，不读取你日常浏览器的数据）'),
+        browserSourceValue === 'system-bridge'
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h(
+                'div',
+                { style: rowStyle },
+                h('span', { style: labelStyle }, '调试端口'),
+                h('input', {
+                  type: 'number',
+                  min: 1,
+                  max: 65535,
+                  value: portText,
+                  disabled: busy,
+                  style: Object.assign({}, boxStyle, { width: '84px' }),
+                  onChange: (event) => setPortInput(String(event.target.value)),
+                }),
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy,
+                  onClick: loadBridgeTabs,
+                }, working === 'bridge-tabs' ? '检测中…' : '检测端口 / 刷新标签页'),
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy,
+                  onClick: disconnectBridge,
+                }, working === 'bridge-disconnect' ? '断开中…' : '断开')
+              ),
+              bridgeTabs.length
+                ? h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    bridgeTabs.map((tab) => {
+                      const selected = tab.id === selectedTabId;
+                      return h(
+                        'button',
+                        {
+                          key: tab.id,
+                          type: 'button',
+                          'aria-pressed': selected ? 'true' : 'false',
+                          disabled: Boolean(working),
+                          style: Object.assign({}, buttonStyle, {
+                            textAlign: 'left',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'stretch',
+                            gap: '2px',
+                            padding: '4px 8px',
+                            borderColor: selected ? 'var(--dsw-alias-brand-primary, #5b8def)' : undefined,
+                            background: selected ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12))' : 'transparent',
+                            fontWeight: selected ? 600 : 400,
+                          }),
+                          onClick: () => selectBridgeTab(tab.id),
+                        },
+                        h('span', { style: { fontSize: '12px', wordBreak: 'break-all' } }, (selected ? '✓ ' : '') + (tab.title || tab.url || tab.id)),
+                        h('span', { style: { fontSize: '10px', opacity: 0.65, wordBreak: 'break-all' } }, tab.url || '')
+                      );
+                    })
+                  )
+                : h('div', { style: hintStyle }, '还没有检测到可绑定的标签页。先点「检测端口 / 刷新标签页」。')
+            )
+          : null
+      );
+
+      const conflictsCard = h(
+        Card,
+        null,
+        h(CardTitle, null, conflicts.length ? '检测到其他电脑操控插件' : '冲突检测'),
+        conflicts.length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                conflicts.map((item) => h(
+                  'div',
+                  { key: String(item.name || ''), style: { fontSize: '12px', wordBreak: 'break-all' } },
+                  '· ' + String(item.name || '') + (item.source ? '（' + String(item.source) + '）' : '')
+                ))
+              ),
+              h('div', { style: hintStyle }, '同一会话装多套电脑操控工具会让模型分不清该用哪一套'),
+              h(
+                'div',
+                { style: rowStyle },
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy,
+                  onClick: disableSelf,
+                }, working === 'disable-self' ? '停用中…' : '停用本插件')
+              ),
+              h('div', { style: hintStyle }, '其他插件请在 DSH 插件页停用后重启 DSH。')
+            )
+          : h('div', { style: hintStyle }, '没有检测到其他电脑操控插件。')
+      );
+
+      const riskModal = riskOpen
+        ? h(
+            'div',
+            {
+              role: 'dialog',
+              'aria-modal': 'true',
+              style: {
+                position: 'fixed',
+                inset: 0,
+                background: 'rgba(0,0,0,.5)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 2147483000,
+              },
+            },
+            h(
+              'div',
+              {
+                style: {
+                  width: 'min(460px, 92vw)',
+                  maxHeight: '86vh',
+                  overflow: 'auto',
+                  borderRadius: '12px',
+                  border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+                  background: 'var(--dsw-alias-bg-layer-2, #2c2c2e)',
+                  color: 'var(--dsw-alias-label-primary, #f9fafb)',
+                  padding: '16px 18px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                  boxShadow: '0 12px 40px rgba(0,0,0,.45)',
+                },
+              },
+              h('div', { style: { fontSize: '14px', fontWeight: 700 } }, '允许读取你的日常浏览器？'),
+              h(
+                'ul',
+                { style: { margin: 0, paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', lineHeight: 1.5 } },
+                BROWSER_BRIDGE_RISKS.map((line, index) => h('li', { key: index }, line))
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
+                h('button', { type: 'button', style: buttonStyle, onClick: () => setRiskOpen(false) }, '取消'),
+                h('button', { type: 'button', style: Object.assign({}, buttonStyle, dangerButtonStyle), onClick: confirmSystemBridge }, '我已知悉并继续')
+              )
+            )
+          )
+        : null;
+
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        handoffBanner,
         h(
           Card,
           null,
@@ -3092,6 +3709,8 @@ window.__ModuleLoader__.load({
               : null
           )
         ),
+        browserSourceCard,
+        conflictsCard,
         lastSelftest
           ? h(
               Card,
@@ -3150,7 +3769,8 @@ window.__ModuleLoader__.load({
                 },
               }, output)
             )
-          : null
+          : null,
+        riskModal
       );
     }
 
@@ -3190,6 +3810,7 @@ window.__ModuleLoader__.load({
     exports.PerAppPanel = PerAppPanel;
     exports.ForegroundSoundPanel = ForegroundSoundPanel;
     exports.PluginStatusPanel = PluginStatusPanel;
+    exports.ProcedureReviewPanel = ProcedureReviewPanel;
     exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;

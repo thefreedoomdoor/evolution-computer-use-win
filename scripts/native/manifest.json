@@ -10,8 +10,8 @@
                                  },
                     "win32":  {
                                   "file":  "wcu-win32-netfx.dll",
-                                  "sourceHash":  "31ce06b2cbc1055a",
-                                  "sha256":  "6e89de728dea55d018f64f12f46238079798d0ef53600c0e6c26f228f50a08ab"
+                                  "sourceHash":  "f6dce34da2c29545",
+                                  "sha256":  "968a1a3919b2096b4c46832378abe6011efbc1f725b9dcaba0d4047ae3f2f5d5"
                               },
                     "session":  {
                                     "file":  "wcu-session-netfx.dll",

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDesktop } from '../../../src/desktop/desktop.ts';
 import { runBatch } from '../../../src/desktop/batch.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { createPassiveMonitor } from '../lib/focusMonitor.ts';
 import { createBenchDriver, createSandbox, killProcess, spawnWinFormsTarget } from '../lib/harness.ts';
 
@@ -49,6 +49,8 @@ export async function runT3BackgroundUia(): Promise<EvoCuTaskResult> {
         promptTokens: null, cacheReadTokens: null, toolsListChangesAfterExpand: null,
         haltLatencyMs: null, auditLeaks: null, errorCode: null, score: null,
       },
+      responseChars: 0,
+      responseTokensEst: 0,
       checks: [],
     };
   }
@@ -68,10 +70,12 @@ export async function runT3BackgroundUia(): Promise<EvoCuTaskResult> {
     const t0 = performance.now();
     let turns = 0;
     let imageCount = 0;
+    let responseChars = 0;
 
     // Turn 1: bind with observe="delta" (0 PNG)
     const opened = await desktop.act({ action: 'open', app: title, observe: 'delta' });
     turns += 1;
+    responseChars += opened.text.length;
     if (opened.image) imageCount += 1;
 
     const nodes = parseUiaTextLines(opened.text);
@@ -103,6 +107,7 @@ export async function runT3BackgroundUia(): Promise<EvoCuTaskResult> {
       checkPopup: async () => undefined,
     });
     turns += 1;
+    responseChars += batchOut.text.length;
     if (batchOut.image) imageCount += 1;
 
     const wallTimeMs = performance.now() - t0;
@@ -136,6 +141,7 @@ export async function runT3BackgroundUia(): Promise<EvoCuTaskResult> {
       title: 'L1 纯后台零图 UIA 录入',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns,
         wallTimeMs: Math.round(wallTimeMs),
@@ -152,7 +158,7 @@ export async function runT3BackgroundUia(): Promise<EvoCuTaskResult> {
         score: dataOk ? 100 : 0,
       },
       checks,
-      notes: 'Uses ShowWithoutActivation WinForms target + real win32.ps1 background UIA helper; PiP minimized fallback requires interactive sign host.',
+      notes: 'Uses ShowWithoutActivation WinForms target + real win32.ps1 background UIA helper; PiP minimized fallback requires interactive sign host. responseChars sums desktop(open, observe="delta") text and the desktop batch result text.',
     };
   } finally {
     await killProcess(proc);

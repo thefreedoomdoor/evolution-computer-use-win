@@ -7,8 +7,8 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createProcedureLibrary } from '../../../src/procedures/library.ts';
 import { parseProcedure, type PageProcedure } from '../../../src/procedures/format.ts';
-import { buildRepairPack, repairPackText, runProcedure, runVersions } from '../../../src/procedures/run.ts';
-import type { EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
+import { buildRepairPack, failureText, repairPackText, resultText, runProcedure, runVersions } from '../../../src/procedures/run.ts';
+import { estimateResponsePayload, type EvoCuTaskResult } from '../../../src/shared/benchMetrics.ts';
 import { createBenchBrowser, createSandbox } from '../lib/harness.ts';
 import { buildT6TicketProcedure } from './t6-bm25-replay.ts';
 
@@ -28,6 +28,8 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
   try {
     const t0 = performance.now();
     let turns = 0;
+    // v0.8 response payload: failure text + repair pack per failed run, result text per successful run.
+    let responseChars = 0;
 
     // Save v1 procedure (from T6)
     const v1 = buildT6TicketProcedure();
@@ -40,6 +42,7 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
     const failAtStep6 = !run1.result.ok && run1.result.step === 6 && !run1.result.outwardDone;
     const pack1Text = !run1.result.ok ? repairPackText(storedPath, buildRepairPack(v1, run1.result)) : '';
     const hasPack1 = pack1Text.includes('【修复现场包】') && pack1Text.includes('"step":6');
+    responseChars += (run1.result.ok ? resultText(run1.result).length : failureText(storedPath, run1.result).length) + pack1Text.length;
 
     // Patch 1: replace ONLY step 6 -> #confirm-dispatch-v2 (backs up .v1.json)
     const v2 = applyPatch(v1, 6, { click: { css: '#confirm-dispatch-v2' } });
@@ -52,6 +55,7 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
     const emptyRefused = !run2.ok && run2.step === 9 && run2.error.includes('一条都没有提取到');
     const pack2Text = !run2.ok ? repairPackText(storedPath, buildRepairPack(v2, run2)) : '';
     const hasPack2 = pack2Text.includes('【修复现场包】') && pack2Text.includes('"step":9');
+    responseChars += (run2.ok ? resultText(run2).length : failureText(storedPath, run2).length) + pack2Text.length;
 
     // Patch 2: replace ONLY step 9 -> .ticket-feed-v2 .ticket-item (backs up .v2.json)
     const v3 = applyPatch(v2, 9, {
@@ -71,6 +75,7 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
     // Attempt 3: final zero-model replay must PASS 100%
     const run3 = await browser.run((page) => runProcedure(v3, args, page));
     turns += 1;
+    responseChars += run3.ok ? resultText(run3).length : failureText(storedPath, run3).length;
 
     const wallTimeMs = performance.now() - t0;
     const procFile = library.list().find((entry) => entry.path === storedPath)?.file;
@@ -92,6 +97,7 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
       title: '破坏性 UI 改版自愈与空结果防误判',
       status: checks.every((c) => c.ok) ? 'PASS' : 'FAIL',
       layer: 'tool',
+      ...estimateResponsePayload(responseChars),
       metrics: {
         turns,
         wallTimeMs: Math.round(wallTimeMs),
@@ -108,6 +114,7 @@ export async function runT7SelfHeal(baseUrl: string): Promise<EvoCuTaskResult> {
         score: checks.every((c) => c.ok) ? 100 : 0,
       },
       checks,
+      notes: 'responseChars sums each replay tool text (failureText + repairPackText for the 2 failed attempts, resultText for the final pass); procedure_save confirmations are not simulated in the tool layer and are excluded.',
     };
   } finally {
     browser.dispose();

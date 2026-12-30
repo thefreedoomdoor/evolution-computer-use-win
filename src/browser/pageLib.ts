@@ -5,7 +5,7 @@
  * from dsh-inner-browser-use's read.js (MIT, see NOTICE.md).
  */
 export const PAGE_LIB = String.raw`(() => {
-  const VERSION = 2;
+  const VERSION = 3;
   if (window.__evolutionCU && window.__evolutionCU.version === VERSION) return;
   const SELECTOR = 'a[href],button,input:not([type="hidden"]),select,textarea,summary,label[for],[contenteditable="true"],[tabindex]:not([tabindex="-1"]),[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="menuitem"],[role="option"],[role="textbox"],[role="searchbox"]';
   const refs = new Map(); const ids = new WeakMap(); let seq = Number(window.__evolutionCUBase) || 0;
@@ -63,7 +63,7 @@ export const PAGE_LIB = String.raw`(() => {
       const r = hit.getBoundingClientRect(); hx -= r.left; hy -= r.top; doc = inner;
     }
   };
-  const matches = (el, a) => (!a.role || role(el) === a.role) && (!a.name || name(el).includes(a.name)) && (!a.text || (clean(el.textContent).includes(a.text) && clean(el.innerText).includes(a.text)));
+  const matches = (el, a) => (!a.role || role(el) === a.role) && (!a.name || name(el).includes(a.name)) && (!a.text || (clean(el.textContent).includes(a.text) && clean(el.innerText).includes(a.text))) && (!a.testId || el.getAttribute('data-testid') === a.testId);
   const visibleMatches = (a, scope, rs) => all(a.css || '*', scope, rs).filter(el => matches(el, a) && shown(el));
   // The innermost of nested matches: a page wraps the same words in several boxes.
   const innermost = hits => hits.filter(el => !hits.some(other => other !== el && el.contains(other)));

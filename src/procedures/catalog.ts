@@ -200,7 +200,9 @@ function rankGroups(all: Group[], target: string): RankedGroup[] {
 function section(library: ProcedureLibrary, group: Group): string {
   const lines = [group.name];
   if (group.guide.trim()) lines.push(cut(group.guide.trim(), GUIDE_SHOWN));
-  lines.push(group.operations.length ? `操作：${group.operations.map(({ procedure }) => procedure.name).join('、')}` : '（这一类还没有操作）');
+  const draftNames = group.operations.filter(({ procedure }) => procedure.draft).map(({ procedure }) => procedure.name);
+  lines.push(group.operations.length ? `操作：${group.operations.map(({ procedure }) => procedure.draft ? `${procedure.name}（草稿，待审阅，不能回放）` : procedure.name).join('、')}` : '（这一类还没有操作）');
+  if (draftNames.length) lines.push(`草稿要在 DSH 设置页「操作审阅」批准后才能回放：${draftNames.join('、')}`);
   // Files the development build left flat sit in the root, not in the 未分类 folder.
   const folders = group.operations.length ? [...new Set(group.operations.map(({ file }) => dirname(file)))] : [join(library.dir, group.name)];
   lines.push(`文件在 ${folders.join('、')}，一个操作一个 <名字>.json；要看参数和步骤就读它。`);

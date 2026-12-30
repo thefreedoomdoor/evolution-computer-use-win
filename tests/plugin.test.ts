@@ -22,7 +22,7 @@ test('bridgeConfig wires the bundled CLI as an MCP stdio server', () => {
   assert.match(config.args[0] ?? '', /[\\/]cli\.js$/);
   assert.equal(config.env.ELECTRON_RUN_AS_NODE, '1');
   assert.equal(config.env.EVOLUTION_DESKTOP_MODE, undefined);
-  assert.equal(config.toolCallTimeoutMs, 90_000);
+  assert.equal(config.toolCallTimeoutMs, 1_800_000, 'handoff 等用户手动操作可长达 30 分钟');
   assert.equal(config.failOnStartupError, false);
 });
 
