@@ -169,7 +169,17 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     defineTool({ name: 'page_shot', description: '截当前页面一张图；只在读文字看不明白时用，图片很占地方。', parameters: { reason: REASON },
       execute: async () => ({ text: '这是专用浏览器当前页面的截图。', images: [{ data: await run(p => p.shot(), true), mediaType: 'image/png' }] }) }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS 函数体（必须写 return 返回能转成 JSON 的值，不要传未调用的 () => ...），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ script }) => run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000), true) }),
+      execute: async ({ script }) => {
+        try { return await run(async p => cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000)); }
+        catch (error) {
+          const text = errorText(error);
+          // Arbitrary JS is not idempotent: never replay it after a dropped socket or a timeout, and say so.
+          if (/浏览器连接已断开|浏览器已经关掉了|浏览器操作超时/.test(text)) {
+            throw new Error(`${text}；page_eval 不会自动重试：断线或超时前脚本可能已经在这个页面执行过，先 page_read 看当前状态再决定。`);
+          }
+          throw error;
+        }
+      } }),
     defineTool({ name: 'page_delta', description: '只读当前页面相对上次读取/增量观察的变化（+ 新增 / ~ 变更 / - 消失 的控件 ref，以及新增文字），大幅减少 token 消耗；跳转或无基线时返回精简快照。', parameters: { reason: REASON },
       execute: async () => run(async p => p.delta ? p.delta() : p.read({ page: 1 }), true) }),
     defineTool({ name: 'page_batch', description: '一次 MCP 往返连跑多步网页操作（click/type/press/scroll/wait/expect/eval/open），支持 optional 与本地 expect 断言，遇到 outward:true（未传 confirm:true）或断言失败立刻停下。等待请优先用 expect 或带 condition 的 wait（满足即返回，别盲写 seconds:10）。末尾默认已返回最终页面增量，无需再紧跟一次 page_read。', parameters: {

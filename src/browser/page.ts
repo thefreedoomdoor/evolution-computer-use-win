@@ -2,7 +2,7 @@ import type { Cdp } from './cdp.ts';
 import { PAGE_LIB } from './pageLib.ts';
 import { diffControls, diffTextLines, formatControlDelta } from '../shared/delta.ts';
 import { CLEAR_OBSERVER_DIRTY_SCRIPT, MUTATION_OBSERVER_SCRIPT, PageFastState, READ_OBSERVER_STATE_SCRIPT, type ObserverState } from './fastLoop.ts';
-import type { Anchor, Condition, ExtractSpec, Target } from '../procedures/format.ts';
+import { isWebAddress, WEB_ONLY, type Anchor, type Condition, type ExtractSpec, type Target } from '../procedures/format.ts';
 
 export interface Control { ref: number; role: string; name: string; view: boolean; value: string }
 interface Snapshot { url: string; title: string; controls: Control[]; text: string }
@@ -116,6 +116,7 @@ export function createPage(cdp: Cdp): Page {
   async function has(condition: Condition): Promise<boolean> { return await call<boolean>(`window.__evolutionCU.has(${JSON.stringify(condition)})`); }
   return {
     async open(url) {
+      if (!isWebAddress(url)) throw new Error(WEB_ONLY);
       briefCache = undefined;
       lastSnapshot = undefined;
       fastState.invalidate();

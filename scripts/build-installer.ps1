@@ -5,6 +5,9 @@
   默认：读 package.json 的 version，在 artifacts\installer 生成 .iss，再找一个 ISCC.exe 调它。
   找不到 Inno Setup 时会明确提示安装方式并以退出码 2 结束；.iss 仍会留在磁盘上供检查。
   用 -GenerateOnly 只生成 .iss，不编译。
+  无论是否 -GenerateOnly，生成前都会校验必需产物（lib\index.js、lib\cli.js、LICENSE、
+  vendor\chromium 的 manifest.json / LICENSE.headless_shell / 入口可执行文件及 SHA-256）；
+  缺件或哈希不符时以退出码 1 结束。
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -GenerateOnly
@@ -20,6 +23,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 中文提示固定按 UTF-8 输出：不随宿主控制台代码页（中文 Windows 默认 936/GBK）变化，
+# 否则重定向 stdout 时中文会变成 GBK 字节，被按 UTF-8 读取的调用方/测试当成乱码。
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $packagePath = Join-Path $repoRoot 'package.json'
 $package = Get-Content -LiteralPath $packagePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -92,14 +98,49 @@ Write-Host "已生成 Inno Setup 脚本：$issPath"
 
 $missing = @()
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'lib\index.js'))) { $missing += 'lib\index.js（先 npm run build）' }
-if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'vendor\chromium\manifest.json'))) { $missing += 'vendor\chromium\manifest.json（先 node scripts/fetch-chromium.mjs）' }
-if ($missing.Count -gt 0) {
-  if ($GenerateOnly -or $PrintIss) {
-    Write-Warning ("安装包可能缺文件：" + ($missing -join '；'))
-  } else {
-    Write-Error ("拒绝打包：缺少必需产物：" + ($missing -join '；'))
-    exit 1
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'lib\cli.js'))) { $missing += 'lib\cli.js（先 npm run build）' }
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'LICENSE'))) { $missing += 'LICENSE' }
+$chromiumDir = Join-Path $repoRoot 'vendor\chromium'
+$manifestPath = Join-Path $chromiumDir 'manifest.json'
+if (-not (Test-Path -LiteralPath (Join-Path $chromiumDir 'LICENSE.headless_shell'))) { $missing += 'vendor\chromium\LICENSE.headless_shell（先 node scripts/fetch-chromium.mjs）' }
+if (-not (Test-Path -LiteralPath $manifestPath)) {
+  $missing += 'vendor\chromium\manifest.json（先 node scripts/fetch-chromium.mjs）'
+} else {
+  $manifest = $null
+  try {
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  } catch {
+    $missing += 'vendor\chromium\manifest.json（无法解析，重新 node scripts/fetch-chromium.mjs）'
   }
+  if ($null -ne $manifest) {
+    $entry = [string]$manifest.entry
+    $entrySha = [string]$manifest.entrySha256
+    if ([string]::IsNullOrWhiteSpace($entry) -or [string]::IsNullOrWhiteSpace($entrySha)) {
+      $missing += 'vendor\chromium\manifest.json（缺少 entry / entrySha256，重新 node scripts/fetch-chromium.mjs）'
+    } else {
+      $entryRel = 'vendor\chromium\' + ($entry -replace '/', '\')
+      $entryPath = Join-Path $repoRoot $entryRel
+      if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) {
+        $missing += "$entryRel（Chromium 可执行文件不存在，先 node scripts/fetch-chromium.mjs）"
+      } else {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($entryPath)
+        try {
+          $actualSha = ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+        } finally {
+          $stream.Dispose()
+          $sha.Dispose()
+        }
+        if ($actualSha.ToLowerInvariant() -ne $entrySha.ToLowerInvariant()) {
+          $missing += "$entryRel（SHA-256 与 manifest.entrySha256 不一致，重新 node scripts/fetch-chromium.mjs）"
+        }
+      }
+    }
+  }
+}
+if ($missing.Count -gt 0) {
+  [Console]::Error.WriteLine("拒绝打包：缺少必需产物：" + ($missing -join '；'))
+  exit 1
 }
 
 if ($GenerateOnly) { Write-Host '只生成 .iss（-GenerateOnly），不调用 ISCC。'; exit 0 }

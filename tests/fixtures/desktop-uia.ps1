@@ -117,11 +117,11 @@ function Start-Helper([string]$path) {
   return $process
 }
 
-# One uia request, one reply. The first call pays the helper's Add-Type compile, so it gets the long timeout.
-function Send-Uia([hashtable]$payload, [int]$timeoutMs = 15000) {
+# One helper request, one reply. The first call pays the helper's Add-Type compile, so it gets the long timeout.
+function Send-Op([string]$op, [hashtable]$payload, [int]$timeoutMs = 15000) {
   $script:sentId = $script:sentId + 1
   $id = $script:sentId
-  $line = @{ id = $id; op = 'uia'; args = $payload } | ConvertTo-Json -Compress -Depth 6
+  $line = @{ id = $id; op = $op; args = $payload } | ConvertTo-Json -Compress -Depth 6
   # Windows PowerShell 5.1's StandardInput is not UTF-8 by default and ProcessStartInfo has no
   # StandardInputEncoding there, so hand the helper the UTF-8 bytes it decodes straight from this stream.
   $bytes = $script:utf8.GetBytes($line + [string][char]10)
@@ -144,6 +144,7 @@ function Send-Uia([hashtable]$payload, [int]$timeoutMs = 15000) {
     }
   }
 }
+function Send-Uia([hashtable]$payload, [int]$timeoutMs = 15000) { return (Send-Op 'uia' $payload $timeoutMs) }
 
 function Wait-For([scriptblock]$condition, [int]$timeoutMs = 5000) {
   $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
@@ -317,6 +318,7 @@ try {
   $hwnd = [long]$script:sync.hwnd
 
   $script:helper = Start-Helper $helperPath
+  $frontBefore = [long](Send-Op 'windows' @{} 30000).foreground
 
   # ---- 1. list says how many it found and whether it cut the tree short
   $first = Send-Uia -payload @{ hwnd = $hwnd; op = 'list' } -timeoutMs 30000
@@ -473,33 +475,34 @@ try {
     return $null
   }
 
-  # ---- 10. expand: the helper must do what it reports, and say so plainly when it cannot
+  # ---- 10. expand: refused before touching the tree (no background-safe path exists)
   $node = Element '根节点'
   $expanded = Send-Uia -payload @{ hwnd = $hwnd; op = 'expand'; ref = [string]$node.ref }
-  Check 'expand either opens the tree node or refuses in so many words, never both and never neither' {
-    if ((Error-Of $expanded)) {
-      if (-not (Has-Pattern $node 'ExpandCollapse')) {
-        $expected = '控件「根节点」不支持 expand，它支持：' + ((PatternsOf $node) -join '、')
-        if ((PatternsOf $node).Count -eq 0) { $expected = '控件「根节点」不支持 expand，它支持：没有可操作的 Pattern' }
-        if ((Error-Of $expanded) -ne $expected) { return ('the refusal is「' + (Error-Of $expanded) + '」, expected「' + $expected + '」') }
-        Note 'this window exposes no ExpandCollapse on its tree node, so expand could only be proved as a precise refusal (the desktop layer covers the success path offline)'
-        return $null
-      }
-      return ('the node says it supports ExpandCollapse but the helper refused: ' + (Error-Of $expanded))
+  Check 'expand is refused before execution because no background-safe path exists' {
+    if (Has-Pattern $node 'ExpandCollapse') {
+      $expected = '控件「根节点」的 expand 没有后台安全的替代方式（ExpandCollapsePattern.Expand 可能把窗口顶到前台），后台模式拒绝执行；改用前台模式（先征得用户同意并过 L3 授权），或改用 desktop 的 click / press 等后台动作。'
+      if ((Error-Of $expanded) -ne $expected) { return ('the reply was「' + ($expanded | ConvertTo-Json -Compress -Depth 4) + '」, expected「' + $expected + '」') }
+      if ($expanded.PSObject.Properties.Name -contains 'data') { return 'a refusal also carried data' }
+      if (([string]$script:sync.expanded).Contains('根节点')) { return ('the tree node was expanded anyway: ' + [string]$script:sync.expanded) }
+      return $null
     }
-    if (-not (Has-Pattern $node 'ExpandCollapse')) { return 'the helper expanded a node that never claimed ExpandCollapse' }
-    if (-not (Wait-For { ([string]$script:sync.expanded).Contains('根节点') } 4000)) { return ('the window reports expanded nodes as「' + [string]$script:sync.expanded + '」') }
+    $expected = '控件「根节点」不支持 expand，它支持：' + ((PatternsOf $node) -join '、')
+    if ((PatternsOf $node).Count -eq 0) { $expected = '控件「根节点」不支持 expand，它支持：没有可操作的 Pattern' }
+    if ((Error-Of $expanded) -ne $expected) { return ('the refusal is「' + (Error-Of $expanded) + '」, expected「' + $expected + '」') }
+    Note 'this window exposes no ExpandCollapse on its tree node, so expand was refused as unsupported'
     return $null
   }
 
-  # ---- 11. scrollIntoView: same rule, the reply has to match what the control can do
+  # ---- 11. scrollIntoView: no background-safe path, so it is refused before touching the control
   $scroller = $null
   foreach ($element in $script:elements) { if (Has-Pattern $element 'ScrollItem') { $scroller = $element; break } }
   if ($scroller) {
     $scrolled = Send-Uia -payload @{ hwnd = $hwnd; op = 'scrollIntoView'; ref = [string]$scroller.ref }
-    Check 'scrollIntoView on an element that supports it answers without complaint' {
-      if ((Error-Of $scrolled)) { return ('the helper refused: ' + (Error-Of $scrolled)) }
-      if ($scrolled.uia.op -ne 'scrollIntoView') { return ('the reply names the wrong op: ' + [string]$scrolled.uia.op) }
+    $scrollerLabel = if ([string]$scroller.name) { '控件「' + [string]$scroller.name + '」' } else { '编号 ' + [string]$scroller.ref + ' 的控件' }
+    Check 'scrollIntoView is refused before execution because no background-safe path exists' {
+      $expected = $scrollerLabel + '的 scrollIntoView 没有后台安全的替代方式（ScrollItemPattern.ScrollIntoView 可能把窗口顶到前台），后台模式拒绝执行；改用前台模式（先征得用户同意并过 L3 授权），或改用 desktop 的 scroll 等后台动作。'
+      if ((Error-Of $scrolled) -ne $expected) { return ('the reply was「' + ($scrolled | ConvertTo-Json -Compress -Depth 4) + '」, expected「' + $expected + '」') }
+      if ($scrolled.PSObject.Properties.Name -contains 'data') { return 'a refusal also carried data' }
       return $null
     }
   } else {
@@ -565,6 +568,13 @@ try {
     $sync = Send-Uia -payload @{ hwnd = $hwnd; op = 'invoke'; ref = $syncRef }
     if ((Error-Of $sync)) { return ('acting on the shifted ref failed: ' + (Error-Of $sync)) }
     if ([string]$sync.uia.name -ne '同步') { return ('the shifted ref resolved to「' + [string]$sync.uia.name + '」, not 同步') }
+    return $null
+  }
+
+  # ---- 16. none of the uia actions changed the foreground window
+  $frontAfter = [long](Send-Op 'windows' @{} 15000).foreground
+  Check 'no uia action changed the foreground window (before == after)' {
+    if ($frontAfter -ne $frontBefore) { return ('the foreground window changed from ' + $frontBefore + ' to ' + $frontAfter) }
     return $null
   }
 

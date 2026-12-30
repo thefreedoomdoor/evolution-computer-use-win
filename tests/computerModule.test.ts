@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Faults } from '../src/shared/faults.ts';
 import { createComputerUse, type ComputerUseOptions } from '../src/index.ts';
 import { decodeMessageLine } from '../src/procedures/messages.ts';
+import { forgetPolicies } from '../src/policies.ts';
 import type { Page } from '../src/browser/page.ts';
 
 const browser = () => ({ run: async () => '', scratch: async () => '', show: async () => {}, status: () => ({ state: 'stopped' as const, binary: 'msedge.exe' }), stop() {} });
@@ -70,6 +71,38 @@ test('stopping clears the browser fault and the faults of broken procedure files
   assert.match((await computer.call('computer_use', {})).text, /现在有问题的：[\s\S]*broken\.json/);
   computer.stop();
   assert.deepEqual(faults.list(), []);
+});
+
+test('a corrupt policy file surfaces as an app-policies fault once and clears when fixed', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'computer-module-policies-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const policyFile = join(dataDir, 'app-policies.json');
+  writeFileSync(policyFile, '{broken');
+  const saved = process.env.EVOCU_POLICIES_FILE;
+  process.env.EVOCU_POLICIES_FILE = policyFile;
+  forgetPolicies();
+  t.after(() => {
+    if (saved === undefined) delete process.env.EVOCU_POLICIES_FILE; else process.env.EVOCU_POLICIES_FILE = saved;
+    forgetPolicies();
+  });
+  const notices: Array<{ key: string; text: string | undefined }> = [];
+  const faults = new Faults((key, text) => { notices.push({ key, text }); });
+  const driver = { call: async (op: string) => op === 'windows' ? { windows: [] } : {}, running: () => true, stop() {} };
+  const computer = createComputerUse({ dataDir, faults, browser: browser() as never, platform: 'win32', inbox: false, desktopDriver: () => driver });
+  t.after(() => computer.stop());
+  computer.setDesktop(true);
+  await computer.call('desktop', { action: 'open' });
+  assert.equal(faults.list().filter(line => line.includes('应用策略文件读取失败')).length, 1);
+  const policyNotices = () => notices.filter(entry => entry.key === 'app-policies');
+  assert.equal(policyNotices().length, 1, 'the fault is announced once');
+  await computer.call('desktop', { action: 'open' });
+  assert.equal(policyNotices().length, 1, 'repeating the same broken file does not spam the fault channel');
+  writeFileSync(policyFile, JSON.stringify({ apps: [{ match: 'app:notepad', label: '记事本', mode: 'background' }] }));
+  const later = new Date(Date.now() + 1000);
+  utimesSync(policyFile, later, later);
+  await computer.call('desktop', { action: 'open' });
+  assert.equal(faults.list().filter(line => line.includes('应用策略文件读取失败')).length, 0, 'fixing the file clears the fault');
+  assert.deepEqual(policyNotices().map(entry => entry.text === undefined), [false, true], 'clearing is announced once');
 });
 
 test('the desktop switch adds and removes the desktop tool and tells the host; on another system it is a fault, not a tool', async t => {

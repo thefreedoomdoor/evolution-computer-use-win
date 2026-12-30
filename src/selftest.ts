@@ -724,7 +724,7 @@ async function checkL3Auth(_ctx: Context): Promise<Outcome> {
     const partial = l3TestAuthorizer({ captureState: async () => snapshot, restoreState: async () => ({ foreground: false }) });
     const bad = await partial.execute(request, async () => 'ok');
     if (bad.restore?.ok !== false) throw new Error('restoreState 有 false 时应 restore.ok=false');
-    return 'execute 先 captureState 快照，执行后 restoreState 收到同一快照；全部恢复 → restore.ok=true，有失败项 → false。';
+    return 'execute 授权通过后 captureState 快照，执行后 restoreState 收到同一快照；全部恢复 → restore.ok=true，有失败项 → false。';
   });
 
   await runCheck('l3-audit', '审计事件完整', async () => {
@@ -772,8 +772,9 @@ async function checkL3Auth(_ctx: Context): Promise<Outcome> {
     let caught: unknown;
     try { await auth.execute(request, async () => { ran = true; return 'no'; }); } catch (error) { caught = error; }
     if (l3CodeOf(caught) !== 'L3_SNAPSHOT_FAILED') throw new Error('应返回 L3_SNAPSHOT_FAILED，实际 ' + (l3CodeOf(caught) || '无错误'));
-    if (ran || prompts !== 0) throw new Error('快照失败时不应请求授权或执行');
-    return 'captureState 抛错 → L3_SNAPSHOT_FAILED，不请求授权也不执行动作。';
+    if (ran) throw new Error('快照失败时不应执行动作');
+    if (prompts !== 1) throw new Error('快照在授权之后才拍：应先请求一次授权，实际 prompts=' + prompts);
+    return '授权通过后 captureState 抛错 → L3_SNAPSHOT_FAILED，不执行动作（快照在授权之后、执行之前拍）。';
   });
 
   const failed = subchecks.filter(item => item.status === 'failed');

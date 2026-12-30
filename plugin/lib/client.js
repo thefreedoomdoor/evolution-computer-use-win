@@ -2309,8 +2309,14 @@ window.__ModuleLoader__.load({
         loadAppearance();
         loadFonts(false);
         return () => {
+          const pending = timer.current;
+          timer.current = null;
           alive.current = false;
-          if (timer.current) clearTimeout(timer.current);
+          if (pending) {
+            clearTimeout(pending);
+            // 防抖等待期间卸载（切页/关面板）也要把最后一次改动立即发给服务端，不能丢。
+            save(draft.current, seq.current);
+          }
         };
       }, []);
 
@@ -2540,6 +2546,7 @@ window.__ModuleLoader__.load({
             match: match,
             label: String(win.title || win.exe || match).trim().slice(0, 120),
             mode: mode,
+            ...(existing && existing.maxMode ? { maxMode: existing.maxMode } : {}),
             ...(existing && existing.perception ? { perception: existing.perception } : {}),
           });
         }
@@ -2562,6 +2569,7 @@ window.__ModuleLoader__.load({
           label: String(win.title || win.exe || match).trim().slice(0, 120),
           mode: existing ? existing.mode : 'background',
         };
+        if (existing && existing.maxMode) next.maxMode = existing.maxMode;
         if (perception && perception !== 'inherit') next.perception = perception;
         send({ version: 1, apps: keep.concat([next]) });
       };
@@ -2787,8 +2795,19 @@ window.__ModuleLoader__.load({
       const [quickResult, setQuickResult] = react.useState(null);
       const [error, setError] = react.useState('');
       const alive = react.useRef(true);
+      const removeTimer = react.useRef(null);
+      const [confirmRemove, setConfirmRemove] = react.useState(false);
+
+      const clearRemoveTimer = () => {
+        if (removeTimer.current) {
+          clearTimeout(removeTimer.current);
+          removeTimer.current = null;
+        }
+      };
 
       const load = (verify) => {
+        clearRemoveTimer();
+        setConfirmRemove(false);
         setLoading(true);
         setError('');
         fetchJson(API + '/plugin-status' + (verify ? '?verify=1' : ''), { cache: 'no-store' })
@@ -2804,6 +2823,8 @@ window.__ModuleLoader__.load({
 
       const runBrowser = (opts, label) => {
         if (working) return;
+        clearRemoveTimer();
+        setConfirmRemove(false);
         setWorking(label);
         setError('');
         setMessage('');
@@ -2819,8 +2840,53 @@ window.__ModuleLoader__.load({
             const data = result.data || {};
             if (data.status) setStatus(data.status);
             if (typeof data.output === 'string' && data.output) setOutput(data.output);
-            if (data.ok) setMessage(data.message || '操作已完成。');
+            if (data.ok) {
+              setMessage(data.message || '操作已完成。');
+              if (opts && opts.remove) load(false);
+            }
             else setError(data.message || '操作失败（HTTP ' + result.status + '）');
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const removeBrowser = () => {
+        if (working) return;
+        if (!confirmRemove) {
+          clearRemoveTimer();
+          setConfirmRemove(true);
+          removeTimer.current = setTimeout(() => {
+            removeTimer.current = null;
+            if (alive.current) setConfirmRemove(false);
+          }, 3000);
+          return;
+        }
+        clearRemoveTimer();
+        setConfirmRemove(false);
+        runBrowser({ remove: true }, 'remove');
+      };
+
+      const setAutoInstall = (enabled) => {
+        if (working) return;
+        setWorking('auto-install');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/auto-install', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: Boolean(enabled) }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              const next = typeof data.autoInstall === 'boolean' ? data.autoInstall : Boolean(enabled);
+              setStatus((prev) => Object.assign({}, prev || {}, { autoInstall: next }));
+              setMessage(next ? '已开启自动下载内置浏览器。' : '已关闭自动下载内置浏览器。');
+            } else {
+              setError(data.message || '设置自动下载失败（HTTP ' + result.status + '）');
+            }
           })
           .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
           .finally(() => { if (alive.current) setWorking(''); });
@@ -2897,8 +2963,20 @@ window.__ModuleLoader__.load({
       react.useEffect(() => {
         alive.current = true;
         load(false);
-        return () => { alive.current = false; };
+        return () => {
+          alive.current = false;
+          clearRemoveTimer();
+        };
       }, []);
+
+      const browserInstall = status && status.browserInstall ? status.browserInstall : null;
+      const installRunning = Boolean(browserInstall && browserInstall.state === 'running');
+
+      react.useEffect(() => {
+        if (!installRunning) return undefined;
+        const timer = setInterval(() => { load(false); }, 2000);
+        return () => clearInterval(timer);
+      }, [installRunning]);
 
       const checks = status && Array.isArray(status.checks) ? status.checks : [];
       const browser = status && status.browser ? status.browser : null;
@@ -2906,6 +2984,17 @@ window.__ModuleLoader__.load({
       const headedEnabled = Boolean(status && status.headedEnabled);
       const lastSelftest = (quickResult && quickResult.summary) || (status && status.lastSelftest) || null;
       const busy = loading || Boolean(working);
+      const installDone = Boolean(browserInstall && browserInstall.state === 'done');
+      const installFailed = Boolean(browserInstall && browserInstall.state === 'failed');
+      const installLastLine = installRunning && browserInstall.output
+        ? (String(browserInstall.output).split(/\r?\n/).filter((line) => line.trim()).pop() || '').slice(0, 200)
+        : '';
+      const installHint = installRunning
+        ? (browserInstall.kind === 'auto' ? '正在自动下载内置浏览器…' : '正在处理内置浏览器…')
+        : '';
+      const shownMessage = message || (installDone ? String(browserInstall.message || '') : '');
+      const shownError = error || (installFailed ? String(browserInstall.message || '') : '');
+      const shownOutput = installFailed ? (String(browserInstall.output || '') || output) : '';
 
       return h(
         'div',
@@ -2919,7 +3008,7 @@ window.__ModuleLoader__.load({
             'div',
             { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
             h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => load(false) }, loading ? '检测中…' : '刷新检测'),
-            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => runBrowser({ verifyOnly: true }, 'verify') }, working === 'verify' ? '校验中…' : '校验浏览器哈希'),
+            h('button', { type: 'button', style: buttonStyle, disabled: busy || installRunning, onClick: () => runBrowser({ verifyOnly: true }, 'verify') }, working === 'verify' ? '校验中…' : '校验浏览器哈希'),
             h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: runQuickSelftest }, working === 'selftest' ? '自检中…' : '运行快速自检'),
             h('button', {
               type: 'button',
@@ -2928,12 +3017,40 @@ window.__ModuleLoader__.load({
                 color: onBrandText,
                 borderColor: 'var(--dsw-alias-brand-primary, #5b8def)',
               }),
-              disabled: busy || (status && status.canInstallBrowser === false),
+              disabled: busy || installRunning || (status && status.canInstallBrowser === false),
               onClick: () => runBrowser({ force: false }, 'install'),
-            }, working === 'install' ? '安装中…' : (browser && browser.ready ? '检查/修复专用浏览器' : '下载并安装专用浏览器'))
+            }, working === 'install' ? '安装中…' : (browser && browser.ready ? '检查/修复专用浏览器' : '下载并安装专用浏览器')),
+            browser && browser.ready
+              ? h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy || installRunning,
+                  onClick: removeBrowser,
+                }, working === 'remove' ? '卸载中…' : (confirmRemove ? '确认卸载内置浏览器？' : '卸载内置浏览器'))
+              : null
           ),
-          message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, message) : null,
-          error ? h(ErrorLine, { text: error }) : null
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+            h('input', {
+              type: 'checkbox',
+              checked: status ? status.autoInstall !== false : true,
+              onChange: (event) => setAutoInstall(Boolean(event.target.checked)),
+            }),
+            '安装插件后自动下载内置浏览器'
+          ),
+          confirmRemove && !working
+            ? h('div', { style: hintStyle }, '会删除已下载的内置浏览器，重新安装需再次下载。')
+            : null,
+          installRunning ? h('div', { style: hintStyle, role: 'status' }, installHint) : null,
+          installRunning && installLastLine
+            ? h('div', { style: { fontSize: '11px', lineHeight: '16px', opacity: 0.75, wordBreak: 'break-all' } }, installLastLine)
+            : null,
+          shownMessage ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, shownMessage) : null,
+          shownError ? h(ErrorLine, { text: shownError }) : null,
+          shownOutput
+            ? h('pre', { style: { fontSize: '11px', lineHeight: '16px', margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: '160px', overflow: 'auto', opacity: 0.8 } }, shownOutput)
+            : null
         ),
         h(
           Card,

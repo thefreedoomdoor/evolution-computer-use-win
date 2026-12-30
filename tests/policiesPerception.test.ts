@@ -3,10 +3,10 @@
 // without it still parse; a bad value is dropped; inspect_window surfaces the policy as advice.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkPolicyCeiling, forgetPolicies, parsePolicies, PolicyCeilingError, policyMode, policyPerception } from '../src/policies.ts';
+import { checkPolicyCeiling, forgetPolicies, parsePolicies, policiesFault, PolicyCeilingError, policyMode, policyPerception, readAppPolicies } from '../src/policies.ts';
 import { inspectWindow } from '../src/desktop/inspect.ts';
 import type { Listed } from '../src/desktop/desktop.ts';
 
@@ -108,4 +108,67 @@ test('parsePolicies keeps valid maxMode and checkPolicyCeiling blocks silent esc
       return true;
     },
   );
+});
+
+test('a corrupt or unreadable policy file keeps the last-known-good rules and records a fault', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'evocu-policies-'));
+  const file = join(dir, 'app-policies.json');
+  process.env.EVOCU_POLICIES_FILE = file;
+  forgetPolicies();
+  try {
+    assert.deepEqual(readAppPolicies(), [], 'a missing file is a normal empty list');
+    assert.equal(policiesFault(), undefined);
+
+    // First read ever fails: conservative empty list, but the fault is recorded for the user.
+    writeFileSync(file, '{not-json', 'utf8');
+    assert.deepEqual(readAppPolicies(), []);
+    const firstPrefix = `应用策略文件读取失败，暂按空策略处理（${file}）：`;
+    const firstFault = policiesFault() ?? '';
+    assert.equal(firstFault.slice(0, firstPrefix.length), firstPrefix);
+    assert.ok(firstFault.length > firstPrefix.length, 'the parse error is included');
+
+    const good = { apps: [{ match: 'exe:notepad.exe', label: '记事本', mode: 'background', maxMode: 'session' }] };
+    writeFileSync(file, JSON.stringify(good), 'utf8');
+    const t1 = new Date(Date.now() + 1000);
+    utimesSync(file, t1, t1);
+    assert.deepEqual(readAppPolicies(), [{ match: 'exe:notepad.exe', label: '记事本', mode: 'background', maxMode: 'session' }]);
+    assert.equal(policiesFault(), undefined, 'a good read clears the fault');
+
+    // Corrupt edit: keep the last-known-good rules (maxMode included), record a fault, retry next time.
+    writeFileSync(file, '{broken', 'utf8');
+    const t2 = new Date(Date.now() + 2000);
+    utimesSync(file, t2, t2);
+    assert.deepEqual(readAppPolicies(), [{ match: 'exe:notepad.exe', label: '记事本', mode: 'background', maxMode: 'session' }]);
+    const keptPrefix = `应用策略文件读取失败，沿用上一次生效的策略（${file}）：`;
+    const keptFault = policiesFault() ?? '';
+    assert.equal(keptFault.slice(0, keptPrefix.length), keptPrefix);
+    assert.ok(keptFault.length > keptPrefix.length, 'the parse error is included');
+    assert.equal(policyMode({ exe: 'notepad.exe' }), 'background', 'last-known-good mode still applies');
+    assert.deepEqual(readAppPolicies(), [{ match: 'exe:notepad.exe', label: '记事本', mode: 'background', maxMode: 'session' }], 'the failure is not cached');
+
+    // Fixing the file clears the fault.
+    writeFileSync(file, JSON.stringify({ apps: [{ match: 'exe:notepad.exe', label: '记事本', mode: 'foreground' }] }), 'utf8');
+    const t3 = new Date(Date.now() + 3000);
+    utimesSync(file, t3, t3);
+    assert.equal(policyMode({ exe: 'notepad.exe' }), 'foreground');
+    assert.equal(policiesFault(), undefined);
+
+    // Deleting the file clears the fault and returns the empty list.
+    rmSync(file, { force: true });
+    assert.deepEqual(readAppPolicies(), []);
+    assert.equal(policiesFault(), undefined);
+
+    // A path that exists but cannot be read as a file is a read failure, not an absent file.
+    const dirPath = join(dir, 'not-a-file');
+    mkdirSync(dirPath);
+    process.env.EVOCU_POLICIES_FILE = dirPath;
+    forgetPolicies();
+    assert.deepEqual(readAppPolicies(), []);
+    const readPrefix = `应用策略文件读取失败，暂按空策略处理（${dirPath}）：`;
+    assert.equal((policiesFault() ?? '').slice(0, readPrefix.length), readPrefix);
+  } finally {
+    delete process.env.EVOCU_POLICIES_FILE;
+    forgetPolicies();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

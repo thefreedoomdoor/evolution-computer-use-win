@@ -4,14 +4,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BUNDLED_MANIFEST_FILE, DEFAULT_LAUNCH_TIMEOUT_MS, DEFAULT_TASK_TIMEOUT_MS, MAX_TABS, MAX_UPLOAD_BYTES, RUNTIME_PID_FILE,
-  BrowserRuntimeError, bundledLaunchArgs, bundledRuntimeRoot, cleanupOrphanRuntime, cleanupRuntimeData, parseRuntimeManifest,
+  BrowserRuntimeError, bundledLaunchArgs, bundledRuntimeRoot, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, parseRuntimeManifest,
   readBrowserPolicy, runtimeManifestPath, runtimeStatus, sha256File, verifyBundledRuntime,
 } from '../src/browser/runtime.ts';
+import { createBrowser } from '../src/browser/browser.ts';
+import { createComputerUse } from '../src/computer.ts';
+import { Faults } from '../src/shared/faults.ts';
 
 const roots: string[] = [];
 function tempRoot(prefix: string): string {
@@ -143,6 +146,104 @@ test('verifyBundledRuntime accepts a pinned binary and rejects a hash mismatch w
   const after = runtimeStatus({ root: bad.root, platform: 'win32', arch: 'x64' });
   assert.equal(after.state, 'corrupt');
   assert.equal(after.code, 'BROWSER_RUNTIME_HASH_MISMATCH');
+});
+
+test('a cached hash mismatch is re-judged after the binary is repaired, and force re-hashes the same file', async () => {
+  const runtime = writeRuntime('pinned!');
+  writeFileSync(runtime.binary, 'tamper!');
+  await assert.rejects(verifyBundledRuntime({ root: runtime.root, platform: 'win32', arch: 'x64' }), (error: unknown) => {
+    assert.ok(error instanceof BrowserRuntimeError);
+    assert.equal(error.code, 'BROWSER_RUNTIME_HASH_MISMATCH');
+    return true;
+  });
+  assert.equal(runtimeStatus({ root: runtime.root, platform: 'win32', arch: 'x64' }).code, 'BROWSER_RUNTIME_HASH_MISMATCH');
+
+  // Repairing the file changes its size:mtimeMs key -> status is ready again and verify re-hashes successfully.
+  writeFileSync(runtime.binary, 'pinned!');
+  const repaired = new Date(Date.now() + 1000);
+  utimesSync(runtime.binary, repaired, repaired);
+  assert.equal(runtimeStatus({ root: runtime.root, platform: 'win32', arch: 'x64' }).state, 'ready');
+  const info = await verifyBundledRuntime({ root: runtime.root, platform: 'win32', arch: 'x64' });
+  assert.equal(info.binary, runtime.binary);
+
+  // force:true still re-hashes even when the stat key matches the cached failure.
+  writeFileSync(runtime.binary, 'tamper!');
+  await assert.rejects(verifyBundledRuntime({ root: runtime.root, platform: 'win32', arch: 'x64' }), /BROWSER_RUNTIME_HASH_MISMATCH/);
+  // Same file (same stat key), new manifest pinning the current bytes: the cached failure still blocks status, force recomputes.
+  const tamperedSha = createHash('sha256').update('tamper!').digest('hex');
+  writeFileSync(join(runtime.root, BUNDLED_MANIFEST_FILE), JSON.stringify(manifest({ entrySha256: tamperedSha })));
+  assert.equal(runtimeStatus({ root: runtime.root, platform: 'win32', arch: 'x64' }).code, 'BROWSER_RUNTIME_HASH_MISMATCH', 'the stale failure still matches this stat key');
+  const forced = await verifyBundledRuntime({ root: runtime.root, platform: 'win32', arch: 'x64', force: true });
+  assert.equal(forced.binary, runtime.binary);
+  assert.equal(forced.manifest.entrySha256, tamperedSha);
+});
+
+test('an invalid proxy env fails browser use with BROWSER_POLICY_INVALID instead of crashing startup', async t => {
+  const saved = {
+    EVOCU_BROWSER_PROXY: process.env.EVOCU_BROWSER_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY, HTTP_PROXY: process.env.HTTP_PROXY, ALL_PROXY: process.env.ALL_PROXY,
+  };
+  process.env.EVOCU_BROWSER_PROXY = 'not a url';
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const profileDir = tempRoot('badproxy');
+  const browser = createBrowser({ profileDir, faults: new Faults() });
+  const status = browser.status();
+  assert.equal(status.state, 'missing');
+  assert.equal(status.code, 'BROWSER_POLICY_INVALID');
+  assert.equal(status.detail, '浏览器代理地址不合法：not a url（只接受 http/https/socks4/socks5 URL）。');
+  assert.equal(status.hint, '检查浏览器代理环境变量（EVOCU_BROWSER_PROXY / HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）：只接受 http://、https://、socks4:// 或 socks5:// 地址。');
+  await assert.rejects(() => browser.run(async p => p.location()), (error: unknown) => {
+    assert.ok(error instanceof BrowserRuntimeError);
+    assert.equal(error.code, 'BROWSER_POLICY_INVALID');
+    assert.match(error.message, /^\[BROWSER_POLICY_INVALID\] 浏览器代理地址不合法：not a url/);
+    return true;
+  });
+  browser.stop();
+
+  // createComputerUse builds the browser eagerly; a bad proxy must not kill MCP/plugin startup.
+  const dataDir = tempRoot('badproxy-data');
+  let computer: ReturnType<typeof createComputerUse> | undefined;
+  assert.doesNotThrow(() => { computer = createComputerUse({ dataDir }); });
+  assert.equal(computer!.status().browser.code, 'BROWSER_POLICY_INVALID');
+  computer!.stop();
+});
+
+test('configureBrowserPolicy sends Browser.setDownloadBehavior deny and reports policy failures', async () => {
+  const sent: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  let closed = 0;
+  const cdp = {
+    send: async <T>(method: string, params?: Record<string, unknown>): Promise<T> => { sent.push({ method, params }); return {} as T; },
+    on: () => () => {}, close: () => { closed++; }, closed: false,
+  };
+  const fetchImpl = (async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://fake/browser' }) })) as unknown as typeof fetch;
+  let connectedUrl = '';
+  await configureBrowserPolicy(4321, { fetchImpl, connect: async url => { connectedUrl = url; return cdp; } });
+  assert.equal(connectedUrl, 'ws://fake/browser');
+  assert.deepEqual(sent, [{ method: 'Browser.setDownloadBehavior', params: { behavior: 'deny', eventsEnabled: false } }]);
+  assert.equal(closed, 1, 'the browser-level socket is always closed');
+
+  await assert.rejects(configureBrowserPolicy(4321, {
+    fetchImpl,
+    connect: async () => ({ ...cdp, send: async () => { throw new Error('nope'); } }),
+  }), (error: unknown) => {
+    assert.ok(error instanceof BrowserRuntimeError);
+    assert.equal(error.code, 'BROWSER_POLICY_FAILED');
+    assert.equal(error.message, '[BROWSER_POLICY_FAILED] 下载策略设置失败：nope');
+    return true;
+  });
+
+  await assert.rejects(configureBrowserPolicy(4321, {
+    fetchImpl: (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch,
+  }), (error: unknown) => {
+    assert.ok(error instanceof BrowserRuntimeError);
+    assert.equal(error.code, 'BROWSER_POLICY_FAILED');
+    assert.equal(error.message, '[BROWSER_POLICY_FAILED] 连不上内置浏览器策略端点：ECONNREFUSED');
+    return true;
+  });
 });
 
 test('verifyBundledRuntime surfaces the runtime status code when the runtime is missing', async () => {

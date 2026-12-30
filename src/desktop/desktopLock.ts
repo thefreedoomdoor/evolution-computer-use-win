@@ -35,6 +35,10 @@ export interface DesktopLockOptions {
   isPidAlive?: (pid: number) => boolean;
   /** 是否启动后台心跳定时器（默认 true）。 */
   heartbeat?: boolean;
+  /** 退避等待（供单测注入，避免真的等）。 */
+  sleep?: (ms: number) => void;
+  /** 判定旧锁过期后、重读确认并抢占前的测试钩子（模拟并发抢占）。 */
+  beforeReclaim?: () => void;
 }
 
 export interface DesktopLockHandle {
@@ -43,6 +47,10 @@ export interface DesktopLockHandle {
   pid: number;
   renew(): boolean;
   release(): void;
+  /** 心跳续租或显式 renew 失败后变 false；调用方在继续下一步前必须检查。 */
+  isHeld(): boolean;
+  /** 失锁原因；仍持有时为空串。 */
+  lostReason(): string;
 }
 
 export class DesktopBusyError extends Error {
@@ -111,16 +119,37 @@ function atomicWriteRecord(file: string, record: DesktopLockRecord): void {
   }
 }
 
+const MAX_ATTEMPTS = 4;
+const RETRY_BASE_MS = 15;
+
+function defaultSleep(ms: number): void {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms)); } catch { /* ignore */ }
+}
+
+function busyError(message: string): Error & { code: string } {
+  const error = new Error(`DESKTOP_BUSY: ${message}`) as Error & { code: string };
+  error.code = 'DESKTOP_BUSY';
+  return error;
+}
+
+function lockLostError(handle: DesktopLockHandle): Error & { code: string } {
+  const error = new Error(`DESKTOP_LOCK_LOST: 桌面互斥锁已失效（${handle.lostReason() || '租约未续上'}），这一步可能与其他任务交错，请重试。`) as Error & { code: string };
+  error.code = 'DESKTOP_LOCK_LOST';
+  return error;
+}
+
 /**
  * 尝试原子获取跨进程桌面互斥锁。
  * - 若已有存活且未过期的锁，抛 DesktopBusyError（DESKTOP_BUSY）。
- * - 若锁已过期或持有者 PID 已死亡（且不是正在创建中的空文件），原子改名抢占。
+ * - 若锁已过期或持有者 PID 已死亡，重读确认仍是同一把旧锁后才改名抢占。
+ * - 空文件/半写入文件按 busy 退避重试，绝不搬走别人可能刚创建的新锁。
  */
 export function acquireDesktopLock(options: DesktopLockOptions): DesktopLockHandle {
   const file = resolveLockFile(options);
   const pid = options.pid ?? process.pid;
   const nowFn = options.now ?? Date.now;
   const aliveFn = options.isPidAlive ?? defaultIsPidAlive;
+  const sleepFn = options.sleep ?? defaultSleep;
   const leaseMs = Math.max(500, Math.round(options.leaseMs ?? DEFAULT_DESKTOP_LOCK_LEASE_MS));
   const token = randomBytes(12).toString('hex');
   mkdirSync(dirname(file), { recursive: true });
@@ -133,8 +162,15 @@ export function acquireDesktopLock(options: DesktopLockOptions): DesktopLockHand
     expiresAt: at + leaseMs,
     ...(options.mode ? { mode: options.mode } : {}),
   });
+  /** A lock is reclaimable only when its holder is dead or its lease has expired. */
+  const isStale = (holder: DesktopLockRecord, at: number): boolean => !(aliveFn(holder.pid) && at < holder.expiresAt);
+  const retry = (attempt: number): boolean => {
+    if (attempt + 1 >= MAX_ATTEMPTS) return false;
+    sleepFn(RETRY_BASE_MS * (attempt + 1));
+    return true;
+  };
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     const at = nowFn();
     const record = makeRecord(at);
     try {
@@ -145,14 +181,20 @@ export function acquireDesktopLock(options: DesktopLockOptions): DesktopLockHand
         closeSync(fd);
       }
       let released = false;
+      let lost = false;
+      let reason = '';
+      const markLost = (why: string): void => { if (!lost) { lost = true; reason = why; } };
       const renew = (): boolean => {
         if (released) return false;
+        if (lost) return false;
         const current = readRecord(file);
-        if (!current || current.token !== token) return false;
+        if (!current) { markLost('锁文件已被删除或内容损坏，无法续租'); return false; }
+        if (current.token !== token) { markLost('锁已被另一个任务接管'); return false; }
         try {
           atomicWriteRecord(file, { ...current, expiresAt: nowFn() + leaseMs });
           return true;
-        } catch {
+        } catch (error) {
+          markLost('续租写入失败：' + (error instanceof Error ? error.message : String(error)));
           return false;
         }
       };
@@ -168,40 +210,67 @@ export function acquireDesktopLock(options: DesktopLockOptions): DesktopLockHand
         if (!current || current.token !== token) return;
         try { unlinkSync(file); } catch { /* already removed */ }
       };
-      return { file, token, pid, renew, release };
+      return { file, token, pid, renew, release, isHeld: () => !released && !lost, lostReason: () => reason };
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
     }
 
     const holder = readRecord(file);
-    if (holder) {
-      const alive = aliveFn(holder.pid);
-      const expired = at >= holder.expiresAt;
-      if (alive && !expired) throw new DesktopBusyError(holder, at);
-    } else if (attempt === 0) {
-      // 文件刚被另一进程创建但内容尚未落盘时给极短让步再判定
-      continue;
+    if (!holder) {
+      // Empty or half-written lock file: another process may be creating or renewing it. Back off and retry; never
+      // move it away, or a lock that just finished writing would be stolen.
+      if (retry(attempt)) continue;
+      throw busyError('桌面锁文件为空或正在写入（可能是另一个任务刚创建锁），请稍后重试。');
     }
+    const atCheck = nowFn();
+    if (!isStale(holder, atCheck)) throw new DesktopBusyError(holder, atCheck);
+
+    if (options.beforeReclaim) options.beforeReclaim();
+    // Re-read before reclaiming: only the same token, still stale, may be moved.
+    const again = readRecord(file);
+    if (!again) {
+      if (retry(attempt)) continue;
+      throw busyError('桌面锁文件为空或正在写入（可能是另一个任务刚创建锁），请稍后重试。');
+    }
+    if (again.token !== holder.token) {
+      // Someone replaced the stale lock while we were deciding: re-evaluate instead of moving their new lock.
+      if (retry(attempt)) continue;
+      throw new DesktopBusyError(again, nowFn());
+    }
+    const atAgain = nowFn();
+    if (!isStale(again, atAgain)) throw new DesktopBusyError(again, atAgain);
 
     const stale = `${file}.${randomBytes(4).toString('hex')}.stale`;
     try {
       renameSync(file, stale);
-      try { unlinkSync(stale); } catch { /* ignore */ }
     } catch {
-      // 另一进程抢先处理，进入下轮重读
+      // Another process handled it first; re-evaluate on the next attempt.
+      if (retry(attempt)) continue;
+      continue;
     }
+    const moved = readRecord(stale);
+    if (moved && moved.token !== holder.token) {
+      // A fresh lock slipped in between our last read and the rename: put it back and report contention.
+      try { renameSync(stale, file); } catch { /* ignore */ }
+      if (retry(attempt)) continue;
+      throw new DesktopBusyError(moved, nowFn());
+    }
+    try { unlinkSync(stale); } catch { /* ignore */ }
   }
 
   const last = readRecord(file);
   if (last) throw new DesktopBusyError(last, nowFn());
-  throw new Error('DESKTOP_BUSY: 获取桌面互斥锁失败，请重试。');
+  throw busyError('获取桌面互斥锁失败，请重试。');
 }
 
-/** 在跨进程桌面互斥锁保护下执行异步任务，自动续租并在结束时归还锁。 */
+/** 在跨进程桌面互斥锁保护下执行异步任务，自动续租并在结束时归还锁；失锁时中止并报错。 */
 export async function withDesktopLock<T>(options: DesktopLockOptions, fn: (handle: DesktopLockHandle) => Promise<T>): Promise<T> {
   const handle = acquireDesktopLock(options);
   try {
-    return await fn(handle);
+    if (!handle.isHeld()) throw lockLostError(handle);
+    const value = await fn(handle);
+    if (!handle.isHeld()) throw lockLostError(handle);
+    return value;
   } finally {
     handle.release();
   }

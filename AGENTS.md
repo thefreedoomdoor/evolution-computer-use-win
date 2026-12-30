@@ -21,7 +21,7 @@ Windows 上的**电脑操作**能力，一份代码两种用法：
 ## 红线
 
 1. **改逻辑改 `src/`，不要改 `lib/`**。`lib/` 是 `npm run build` 的产物，构建会先整目录删掉再编译。
-2. **后台模式不许抢焦点**：不调用 `SetForegroundWindow` / `SetFocus` / `AttachThreadInput` / `SendInput` 去“让输入生效”。要真实前台输入必须走前台模式并先征得用户同意，再走 L3 授权（提示音 + 非抢焦点通知，超时默认拒绝）。
+2. **后台模式不许抢焦点**：不调用 `SetForegroundWindow` / `SetFocus` / `AttachThreadInput` / `SendInput` 去“让输入生效”。要真实前台输入必须走前台模式并先征得用户同意，再走 L3 授权（提示音 + 非抢焦点通知，超时默认拒绝）。**唯一例外**：`desktop.ts` 的 `giveBack` 只在 `launch` / 从托盘唤起（`fromTray`）/ 打开文档（`openDocument`）等 ShellExecute 或程序自己抢了焦点之后，调用 helper 的 `refocus` 把用户原来的窗口还回去，且 `front == to` 时 helper 直接返回、不调用 `SetForegroundWindow`。后台 helper（不带 `-Pipe`/`-Key`）对 `rdrag`/`rclick`/`rtype`/`rkey`/`rscroll`/`rmove`/`rclose` 一律报错拒绝（`REAL_INPUT_FOREGROUND_ONLY`），真实鼠标键盘输入只在管理员前台 helper（带 `-Pipe`/`-Key`）或子会话 helper 里可用。
 3. **不伪造成功**：拿不到窗口、控件、坐标、截图就报明确错误，绝不返回伪造的 0,0 或“已输入”。
 4. **测试不许动用户的真实环境**：不投真实桌面输入、不清真实 `~/.evolution-computer-use` 的 arbiter marker、不删用户 profile；用临时目录/临时 `EVOCU_DATA_DIR` 隔离。
 5. **只推 `fork`**（`thefreedoomdoor/evolution-computer-use-win`）。不推 `origin`、不 force push、不 `npm publish`。

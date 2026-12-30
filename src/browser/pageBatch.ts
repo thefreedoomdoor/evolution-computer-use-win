@@ -3,7 +3,7 @@
 // Stops immediately on assertion failures, abort signals, or unconfirmed `outward: true` boundaries.
 
 import { errorText } from '../shared/faults.ts';
-import type { Condition, Target } from '../procedures/format.ts';
+import { isWebAddress, WEB_ONLY, type Condition, type Target } from '../procedures/format.ts';
 import type { Page } from './page.ts';
 
 export const PAGE_BATCH_MAX = 25;
@@ -75,6 +75,11 @@ export function parsePageBatch(raw: unknown): PageBatchStep[] {
     if (!ALLOWED_ACTIONS.has(action)) {
       throw new Error(`第 ${i + 1} 步不支持 action=${action || '(空)'}，可用：open/click/type/press/scroll/wait/expect/eval`);
     }
+    if (action === 'open') {
+      const url = item.url;
+      if (typeof url !== 'string' || !url.trim()) throw new Error(`第 ${i + 1} 步 open 缺少 url`);
+      if (!isWebAddress(url)) throw new Error(`第 ${i + 1} 步 open ${WEB_ONLY}`);
+    }
     out.push({ ...(item as Record<string, unknown>), action } as PageBatchStep);
   }
   return out;
@@ -143,6 +148,7 @@ export async function runPageBatch(
       switch (step.action) {
         case 'open': {
           if (!step.url) throw new Error('open 缺少 url');
+          if (!isWebAddress(step.url)) throw new Error(WEB_ONLY);
           await page.open(step.url);
           lines.push(`第 ${i + 1} 步 open：${step.url}`);
           break;

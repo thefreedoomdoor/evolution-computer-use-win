@@ -448,11 +448,11 @@ function Test-ProcessTarget {
     $procPath = Get-FullExecutablePath -PathText $pathText
     if ($procPath -eq '') { return $null }
     $procLeaf = Get-LeafName -PathText $procPath
-    $commandLine = Get-ProcessCommandLine -Process $Process
-    if (Test-ProtectedProcess -Process $Process -ProcessPath $procPath -CommandLine $commandLine) { return $null }
+    # Match candidate targets by full path (direct) or interpreter leaf BEFORE
+    # querying CommandLine: Get-CimInstance per process took ~30s/poll during logon.
+    $matched = @()
     foreach ($t in @($Targets)) {
         if ($null -eq $t) { continue }
-        $targetId = [string]$t.id
         $scriptText = ''
         try { $scriptText = [string]$t.scriptPath } catch { }
         $targetScript = Get-FullExecutablePath -PathText $scriptText
@@ -461,16 +461,30 @@ function Test-ProcessTarget {
             if ($targetLeaf -eq '') { continue }
             if (-not (Test-InterpreterExecutable -PathText $targetLeaf)) { continue }
             if (-not $procLeaf.Equals($targetLeaf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $matched += $t
+            continue
+        }
+        $targetPath = Get-FullExecutablePath -PathText ([string]$t.executablePath)
+        if ($targetPath -eq '') { continue }
+        if (Test-InterpreterExecutable -PathText $targetPath) { continue }
+        if (-not $procPath.Equals($targetPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $matched += $t
+    }
+    if ($matched.Count -eq 0) { return $null }
+    $commandLine = Get-ProcessCommandLine -Process $Process
+    if (Test-ProtectedProcess -Process $Process -ProcessPath $procPath -CommandLine $commandLine) { return $null }
+    foreach ($t in $matched) {
+        $targetId = [string]$t.id
+        $scriptText = ''
+        try { $scriptText = [string]$t.scriptPath } catch { }
+        $targetScript = Get-FullExecutablePath -PathText $scriptText
+        if ($targetScript -ne '') {
             $procScript = Get-InterpreterScriptArgument -CommandLine $commandLine -InterpreterLeaf $procLeaf
             $procScriptFull = Get-FullExecutablePath -PathText $procScript
             if ($procScriptFull -eq '') { continue }
             if (-not $procScriptFull.Equals($targetScript, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
             return $targetId
         }
-        $targetPath = Get-FullExecutablePath -PathText ([string]$t.executablePath)
-        if ($targetPath -eq '') { continue }
-        if (Test-InterpreterExecutable -PathText $targetPath) { continue }
-        if (-not $procPath.Equals($targetPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         if ($procLeaf -eq 'node.exe' -and [string]::IsNullOrWhiteSpace($commandLine)) { continue }
         return $targetId
     }
@@ -507,32 +521,80 @@ function Invoke-WatchAction {
     $skipped = @($resolvedResult.skipped)
     $killed = @()
     $seen = @{}
+    $failedSeen = @{}
     if ($resolvedTargets.Count -eq 0) {
         Write-JsonResult ([ordered]@{ ok = $true; action = 'watch'; sessionId = $SessionId; killed = @(); skipped = @($skipped) })
         return
     }
     $protectedPids = Get-ProtectedProcessIds
+    $failed = @()
+    $targetStems = @{}
+    foreach ($t in $resolvedTargets) {
+        $stem = Get-LeafName -PathText ([string]$t.executablePath)
+        if ($stem.EndsWith('.exe')) { $stem = $stem.Substring(0, $stem.Length - 4) }
+        if ($stem -ne '') { $targetStems[$stem] = $true }
+    }
     $deadline = (Get-Date).AddMilliseconds([Math]::Max(0, $WindowMs))
     while ($true) {
         try {
+            $sessionProcs = @()
+            $needsCimFallback = $false
             foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
                 try { if ([int]$p.SessionId -ne $SessionId) { continue } } catch { continue }
+                $sessionProcs += $p
+                if (-not $needsCimFallback) {
+                    $pPath = ''
+                    try { $pPath = [string]$p.Path } catch { }
+                    if ($pPath -eq '') {
+                        $pName = ''
+                        try { $pName = ([string]$p.ProcessName).Trim().ToLowerInvariant() } catch { }
+                        if ($pName -ne '' -and $targetStems.ContainsKey($pName)) { $needsCimFallback = $true }
+                    }
+                }
+            }
+            $cimByPid = $null
+            if ($needsCimFallback) {
+                $cimByPid = @{}
+                try {
+                    foreach ($row in @(Get-CimInstance -ClassName Win32_Process -Filter ('SessionId=' + [int]$SessionId) -ErrorAction Stop)) {
+                        $cimByPid[[int]$row.ProcessId] = $row
+                    }
+                } catch { $cimByPid = $null }
+            }
+            foreach ($p in $sessionProcs) {
                 $pidNow = [int]$p.Id
                 if ($seen.ContainsKey($pidNow)) { continue }
-                $targetId = Test-ProcessTarget $p $resolvedTargets $protectedPids
+                $candidate = $p
+                if ($null -ne $cimByPid -and $cimByPid.ContainsKey($pidNow)) {
+                    $pPath = ''
+                    try { $pPath = [string]$p.Path } catch { }
+                    if ($pPath -eq '') {
+                        $row = $cimByPid[$pidNow]
+                        $execPath = [string]$row.ExecutablePath
+                        if ($execPath -ne '') {
+                            $candidate = [pscustomobject]@{ Id = $pidNow; SessionId = $SessionId; Path = $execPath; ProcessName = [string]$p.ProcessName; CommandLine = [string]$row.CommandLine }
+                        }
+                    }
+                }
+                $targetId = Test-ProcessTarget $candidate $resolvedTargets $protectedPids
                 if ($null -eq $targetId) { continue }
                 $entry = [ordered]@{ pid = $pidNow; name = [string]$p.ProcessName; targetId = $targetId }
                 try {
                     Stop-Process -Id $pidNow -Force -ErrorAction Stop
                     $seen[$pidNow] = $true
                     $killed += $entry
-                } catch { }
+                } catch {
+                    if (-not $failedSeen.ContainsKey($pidNow)) {
+                        $failedSeen[$pidNow] = $true
+                        $failed += [ordered]@{ pid = $pidNow; name = [string]$p.ProcessName; targetId = $targetId; error = [string]$_.Exception.Message }
+                    }
+                }
             }
         } catch { }
         if ((Get-Date) -ge $deadline) { break }
         Start-Sleep -Milliseconds ([Math]::Max(50, $PollMs))
     }
-    Write-JsonResult ([ordered]@{ ok = $true; action = 'watch'; sessionId = $SessionId; killed = @($killed); skipped = @($skipped) })
+    Write-JsonResult ([ordered]@{ ok = $true; action = 'watch'; sessionId = $SessionId; killed = @($killed); failed = @($failed); skipped = @($skipped) })
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

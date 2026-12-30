@@ -45,6 +45,16 @@ test('open takes its listener away when the navigation fails', async () => {
   assert.equal(thrown.listeners.size, 1);
 });
 
+test('page.open refuses non-web urls before touching the page', async () => {
+  const { cdp, sent } = fakeCdp(() => ({}));
+  await assert.rejects(createPage(cdp).open('file:///C:/Windows/win.ini'), (error: unknown) => {
+    assert.equal((error as Error).message, '只能打开 http 或 https 地址');
+    return true;
+  });
+  await assert.rejects(createPage(cdp).open('chrome://settings'), /只能打开 http 或 https 地址/);
+  assert.deepEqual(sent, [], 'no CDP call was sent for a rejected address');
+});
+
 test('a wait that runs out says what went wrong last', async () => {
   const { cdp } = fakeCdp(() => { throw new Error('Execution context was destroyed'); });
   await assert.rejects(createPage(cdp).wait({ text: 'x' }, 300), /等了 0 秒没等到（最后一次出错：Execution context was destroyed）/);

@@ -798,6 +798,7 @@ namespace EvolutionCuHandoff
 {
     public static class PipeClientGuard
     {
+        public static string LastReason = "";
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -811,29 +812,32 @@ namespace EvolutionCuHandoff
 
         public static bool IsExpectedElevatedClient(IntPtr pipeHandle, int expectedProcessId)
         {
-            if (pipeHandle == IntPtr.Zero || pipeHandle == new IntPtr(-1)) { return false; }
+            LastReason = "";
+            if (pipeHandle == IntPtr.Zero || pipeHandle == new IntPtr(-1)) { LastReason = "invalid_handle"; return false; }
             try
             {
                 uint clientPid = 0;
-                if (!GetNamedPipeClientProcessId(pipeHandle, out clientPid)) { return false; }
-                if (clientPid == 0 || clientPid != (uint)expectedProcessId) { return false; }
+                if (!GetNamedPipeClientProcessId(pipeHandle, out clientPid)) { LastReason = "get_client_pid_err=" + Marshal.GetLastWin32Error(); return false; }
+                if (clientPid == 0 || clientPid != (uint)expectedProcessId) { LastReason = "client_pid_mismatch=" + clientPid + "_vs_" + expectedProcessId; return false; }
                 IntPtr process = OpenProcess(0x1000, false, (int)clientPid);
-                if (process == IntPtr.Zero) { return false; }
+                if (process == IntPtr.Zero) { LastReason = "open_process_err=" + Marshal.GetLastWin32Error(); return false; }
                 try
                 {
                     IntPtr token = IntPtr.Zero;
-                    if (!OpenProcessToken(process, 0x0008, out token)) { return false; }
+                    if (!OpenProcessToken(process, 0x0008, out token)) { LastReason = "open_token_err=" + Marshal.GetLastWin32Error(); return false; }
                     try
                     {
                         int size = 0;
                         GetTokenInformation(token, 20, IntPtr.Zero, 0, out size);
-                        if (size < 4) { return false; }
+                        if (size < 4) { LastReason = "token_info_size_err=" + Marshal.GetLastWin32Error(); return false; }
                         IntPtr buffer = Marshal.AllocHGlobal(size);
                         try
                         {
                             int written = 0;
-                            if (!GetTokenInformation(token, 20, buffer, size, out written)) { return false; }
-                            return Marshal.ReadInt32(buffer) != 0;
+                            if (!GetTokenInformation(token, 20, buffer, size, out written)) { LastReason = "token_info_err=" + Marshal.GetLastWin32Error(); return false; }
+                            bool elevated = Marshal.ReadInt32(buffer) != 0;
+                            if (!elevated) { LastReason = "client_not_elevated"; }
+                            return elevated;
                         }
                         finally { Marshal.FreeHGlobal(buffer); }
                     }
@@ -841,7 +845,30 @@ namespace EvolutionCuHandoff
                 }
                 finally { CloseHandle(process); }
             }
-            catch (Exception) { return false; }
+            catch (Exception ex) { LastReason = "exception=" + ex.GetType().Name; return false; }
+        }
+
+        // WaitForPipeDrain() blocks forever if the client never reads; bound it so a
+        // stuck worker cannot hold the launcher until the caller's 120s timeout.
+        public static bool WaitDrain(System.IO.Pipes.NamedPipeServerStream pipe, int timeoutMs)
+        {
+            if (pipe == null) { return false; }
+            try
+            {
+                int done = 0;
+                System.Threading.ManualResetEventSlim gate = new System.Threading.ManualResetEventSlim(false);
+                System.Threading.Thread thread = new System.Threading.Thread(delegate()
+                {
+                    try { pipe.WaitForPipeDrain(); } catch { }
+                    done = 1;
+                    gate.Set();
+                });
+                thread.IsBackground = true;
+                thread.Start();
+                bool settled = gate.Wait(timeoutMs > 0 ? timeoutMs : 5000);
+                return settled && done == 1;
+            }
+            catch { return false; }
         }
     }
 }
@@ -1432,15 +1459,19 @@ if ([string]::IsNullOrEmpty($baselineHash)) {
     exit 1
 }
 $handoffPipeName = $script:HandoffPipePrefix + [Guid]::NewGuid().ToString('N').Substring(0, 16)
-$handoffPipe = $null
-try { $handoffPipe = New-HandoffPipe -PipeName $handoffPipeName } catch { $handoffPipe = $null }
-if ($null -eq $handoffPipe) {
+# Do not reuse $handoffPipe: PowerShell variable names are case-insensitive, so
+# assigning to it would hit the [string]$HandoffPipe parameter constraint and stringify
+# the NamedPipeServerStream object.
+$handoffServer = $null
+try { $handoffServer = New-HandoffPipe -PipeName $handoffPipeName } catch { $handoffServer = $null }
+if ($null -eq $handoffServer) {
     $failed = New-SessionResult -Ok $false -Tier 'task' -Elevated $false -ProcessId 0 -ErrorCode 1 -Message 'The session launcher could not create the handoff pipe.' -Attempts $attempts -UacCancelled $false
     Write-SessionResultToStdout -Result $failed
     exit 1
 }
 $uacCancelled = $false
 $uacErrorCode = 0
+$handoffSendError = ''
 $worker = $null
 try {
     $workerArgs = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', (Get-QuotedArg $script:ScriptPath), '-ElevatedWorker', '-HandoffPipe', (Get-QuotedArg $handoffPipeName), '-ResultFile', (Get-QuotedArg $resultFile), '-WaitSeconds', [string]$WaitSeconds)
@@ -1460,9 +1491,9 @@ try {
     if ($null -ne $worker -and -not $uacCancelled) {
         $connectWaitMs = ([Math]::Max($WaitSeconds, 1) * 1000) + 60000
         $connected = $false
-        try { $connected = $handoffPipe.WaitForConnectionAsync().Wait($connectWaitMs) } catch { $connected = $false }
+        try { $connected = $handoffServer.WaitForConnectionAsync().Wait($connectWaitMs) } catch { $connected = $false; $handoffSendError = 'pipe_connect_error=' + [string]$_.Exception.Message }
         if ($connected) {
-            if (Test-HandoffPipeClient -Pipe $handoffPipe -ExpectedProcessId ([int]$worker.Id)) {
+            if (Test-HandoffPipeClient -Pipe $handoffServer -ExpectedProcessId ([int]$worker.Id)) {
                 $handoff = [ordered]@{
                     sessionId = [int]$SessionId
                     pipe = $Pipe
@@ -1477,11 +1508,25 @@ try {
                 }
                 $handoffBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject $handoff -Depth 6 -Compress))
                 try {
-                    $handoffPipe.Write($handoffBytes, 0, $handoffBytes.Length)
-                    $handoffPipe.Flush()
-                } catch { }
+                    $handoffServer.Write($handoffBytes, 0, $handoffBytes.Length)
+                    $handoffServer.Flush()
+                    # Flush() is a no-op on NamedPipeServerStream; wait for the client to
+                    # drain the buffer before Disconnect() tears the pipe down.
+                    if (-not [EvolutionCuHandoff.PipeClientGuard]::WaitDrain($handoffServer, 5000)) { throw 'handoff pipe drain timed out' }
+                } catch {
+                    $handoffSendError = 'pipe_write_error=' + [string]$_.Exception.Message
+                }
+            } else {
+                $guardReason = 'rejected'
+                if ('EvolutionCuHandoff.PipeClientGuard' -as [type]) {
+                    $rawReason = [string][EvolutionCuHandoff.PipeClientGuard]::LastReason
+                    if (-not [string]::IsNullOrEmpty($rawReason)) { $guardReason = $rawReason }
+                }
+                $handoffSendError = 'client_guard=' + $guardReason
             }
-            try { $handoffPipe.Disconnect() } catch { }
+            try { $handoffServer.Disconnect() } catch { }
+        } elseif ([string]::IsNullOrEmpty($handoffSendError)) {
+            $handoffSendError = 'pipe_connect_timeout'
         }
         $exitDeadline = (Get-Date).AddSeconds(([Math]::Max($WaitSeconds, 1) * 2) + 60)
         while ((Get-Date) -lt $exitDeadline) {
@@ -1492,7 +1537,7 @@ try {
         }
     }
 } finally {
-    if ($null -ne $handoffPipe) { try { $handoffPipe.Dispose() } catch { } }
+    if ($null -ne $handoffServer) { try { $handoffServer.Dispose() } catch { } }
 }
 
 if ($uacCancelled) {
@@ -1508,7 +1553,11 @@ if (Test-Path -LiteralPath $resultFile) {
 
 if ($null -ne $workerResult) {
     if ($null -ne $workerResult.attempts) { foreach ($a in @($workerResult.attempts)) { [void]$attempts.Add($a) } }
-    $final = New-SessionResult -Ok ([bool]$workerResult.ok) -Tier ([string]$workerResult.tier) -Elevated ([bool]$workerResult.elevated) -ProcessId ([int]$workerResult.pid) -ErrorCode ([int]$workerResult.errorCode) -Message ([string]$workerResult.message) -Attempts $attempts -UacCancelled ([bool]$workerResult.uacCancelled)
+    $workerMessage = [string]$workerResult.message
+    if ($workerMessage -eq 'The elevated session launch handoff could not be read.' -and -not [string]::IsNullOrEmpty($handoffSendError)) {
+        $workerMessage = $workerMessage + ' (' + $handoffSendError + ')'
+    }
+    $final = New-SessionResult -Ok ([bool]$workerResult.ok) -Tier ([string]$workerResult.tier) -Elevated ([bool]$workerResult.elevated) -ProcessId ([int]$workerResult.pid) -ErrorCode ([int]$workerResult.errorCode) -Message $workerMessage -Attempts $attempts -UacCancelled ([bool]$workerResult.uacCancelled)
     Write-SessionResultToStdout -Result $final
     if ($workerResult.ok) { exit 0 } else { exit 1 }
 }

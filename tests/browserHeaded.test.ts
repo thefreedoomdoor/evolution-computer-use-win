@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -28,18 +29,23 @@ function fakeTempDir(t: test.TestContext): string {
   return dir;
 }
 
-function installFakeHeaded(dataDir: string): string {
+function sha256(content: string | Buffer): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function installFakeHeaded(dataDir: string, options: { content?: string; version?: string; entry?: string; entrySha256?: string } = {}): string {
   const root = headedRuntimeRoot(dataDir, {});
   const exe = join(root, HEADED_ENTRY_REL);
   mkdirSync(join(root, `win64-${HEADED_VERSION}`, 'chrome-win64'), { recursive: true });
-  writeFileSync(exe, Buffer.from('fake-chrome-binary'));
+  const content = options.content ?? 'fake-chrome-binary';
+  writeFileSync(exe, Buffer.from(content));
   writeFileSync(join(root, 'manifest.json'), JSON.stringify({
     schema: 1,
     name: 'chrome-for-testing-headed',
-    version: HEADED_VERSION,
+    version: options.version ?? HEADED_VERSION,
     platform: 'win64',
-    entry: HEADED_ENTRY_REL,
-    entrySha256: 'a'.repeat(64),
+    entry: options.entry ?? HEADED_ENTRY_REL,
+    entrySha256: options.entrySha256 ?? sha256(content),
     archiveSha256: 'b'.repeat(64),
     sourceUrl: HEADED_SOURCE_URL,
   }), 'utf8');
@@ -75,6 +81,37 @@ test('headedRuntimeStatus handles missing, corrupt, and valid installs cleanly',
   assert.equal(ok.installed, true);
   assert.equal(ok.version, HEADED_VERSION);
   assert.equal(ok.binary, exe);
+});
+
+test('headedRuntimeStatus rejects a tampered binary and a mismatched manifest version or entry', t => {
+  const dir = fakeTempDir(t);
+  const exe = installFakeHeaded(dir, { content: 'original-binary' });
+  const expected = sha256('original-binary');
+  assert.equal(headedRuntimeStatus(dir, {}).installed, true);
+  // Same size, different bytes: the size:mtimeMs cache key must notice the new mtime and re-hash.
+  writeFileSync(exe, Buffer.from('tampered-binary'));
+  const future = new Date(Date.now() + 2000);
+  utimesSync(exe, future, future);
+  const tampered = headedRuntimeStatus(dir, {});
+  assert.equal(tampered.installed, false);
+  assert.equal(tampered.code, 'BROWSER_RUNTIME_HASH_MISMATCH');
+  assert.equal(tampered.binary, null);
+  assert.equal(tampered.detail, `图形界面浏览器 chrome.exe SHA-256 不匹配：期望 ${expected}，实际 ${sha256('tampered-binary')}，请重新安装`);
+
+  const versionDir = fakeTempDir(t);
+  installFakeHeaded(versionDir, { version: '1.0.0' });
+  const wrongVersion = headedRuntimeStatus(versionDir, {});
+  assert.equal(wrongVersion.installed, false);
+  assert.equal(wrongVersion.code, 'BROWSER_RUNTIME_MANIFEST_INVALID');
+  assert.equal(wrongVersion.detail, `图形界面浏览器版本不符：期望 ${HEADED_VERSION}，清单是 1.0.0，请重新安装`);
+
+  const entryDir = fakeTempDir(t);
+  const otherEntry = `win64-${HEADED_VERSION}/chrome-win64/other.exe`;
+  installFakeHeaded(entryDir, { entry: otherEntry });
+  const wrongEntry = headedRuntimeStatus(entryDir, {});
+  assert.equal(wrongEntry.installed, false);
+  assert.equal(wrongEntry.code, 'BROWSER_RUNTIME_MANIFEST_INVALID');
+  assert.equal(wrongEntry.detail, `图形界面浏览器入口不符：期望 ${HEADED_ENTRY_REL}，清单是 ${otherEntry}，请重新安装`);
 });
 
 test('browser headed preference defaults to false and respects env overrides', t => {
@@ -160,6 +197,41 @@ test('createBrowser uses headed Chromium when installed and enabled, and falls b
   await browser.run(async p => p.location());
   assert.deepEqual(launched[2], { binary: headlessBin, headless: true });
   assert.equal(readBrowserRuntimeModeFile(profileDir), false);
+  assert.equal(browser.status().headed, false);
+  browser.dispose();
+});
+
+test('a tampered headed binary is never spawned; the browser falls back to the bundled headless shell', async t => {
+  const dir = fakeTempDir(t);
+  const profileDir = join(dir, 'browser');
+  mkdirSync(profileDir, { recursive: true });
+  const launched: Array<{ binary: string; headless: boolean | undefined }> = [];
+  const headlessBin = join(dir, 'headless.exe');
+  const fakeCdp: Cdp = {
+    async send() { return { result: { value: { url: 'about:blank', title: '', controls: [], text: '' } } } as never; },
+    on() { return () => {}; }, close() {}, closed: false,
+  };
+  let runningNow = 0;
+  const browser = createBrowser({
+    dataDir: dir, profileDir, faults: new Faults(), running: async () => runningNow,
+    targets: async () => [{ id: 't1', type: 'page', url: 'about:blank', title: '', webSocketDebuggerUrl: 'ws://127.0.0.1/t1' }],
+    connect: async () => fakeCdp,
+    runtime: {
+      status: () => ({ state: 'ready', source: 'bundled', binary: headlessBin, version: HEADED_VERSION }),
+      verify: async () => ({
+        source: 'bundled', binary: headlessBin, version: HEADED_VERSION, root: dir, manifestPath: join(dir, 'm.json'),
+        manifest: { schema: 1, name: 'chromium-headless-shell', version: HEADED_VERSION, platform: 'win64', entry: 'headless.exe', entrySha256: 'a'.repeat(64), archiveSha256: 'b'.repeat(64), sourceUrl: 'https://example.com', license: 'LICENSE', sbom: 'SBOM.json' },
+      }),
+      launch: async (binary, _p, opts) => { launched.push({ binary, headless: opts?.headless }); runningNow = 9222; return 9222; },
+    },
+  });
+  writeBrowserHeadedPref(dir, true);
+  const exe = installFakeHeaded(dir, { content: 'original-binary' });
+  writeFileSync(exe, Buffer.from('tampered-binary'));
+  const future = new Date(Date.now() + 2000);
+  utimesSync(exe, future, future);
+  await browser.run(async p => p.location());
+  assert.deepEqual(launched, [{ binary: headlessBin, headless: true }], 'the tampered headed exe was not spawned');
   assert.equal(browser.status().headed, false);
   browser.dispose();
 });

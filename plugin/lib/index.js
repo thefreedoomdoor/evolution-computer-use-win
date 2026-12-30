@@ -103,6 +103,28 @@ export function apply(ctx, config) {
     console.error('[evolution-desktop-mode] 初始化设置文件失败：', error);
   }
 
+  // 安装/更新插件后：npm 包不带内置浏览器（>100MB），缺了就后台自动下载。
+  // 偏好/环境变量 EVOCU_BROWSER_AUTO_INSTALL=0 可关闭；不阻塞插件加载。
+  try {
+    const timer = setImmediate(() => {
+      try {
+        const pending = api.maybeAutoInstallBrowser();
+        if (pending && typeof pending.then === 'function') {
+          pending.then((result) => {
+            if (result && result.started === true && result.ok === false) {
+              console.error('[evolution-desktop-mode] 自动下载内置浏览器失败：' + String(result.message || ''));
+            }
+          }).catch((error) => console.error('[evolution-desktop-mode] 自动下载内置浏览器失败：', error));
+        }
+      } catch (error) {
+        console.error('[evolution-desktop-mode] 自动下载内置浏览器失败：', error);
+      }
+    });
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  } catch (error) {
+    console.error('[evolution-desktop-mode] 自动下载内置浏览器调度失败：', error);
+  }
+
   try {
     activity = installActivity(ctx, api.activityFile, {
       getSettings: () => api.currentOverlay(),

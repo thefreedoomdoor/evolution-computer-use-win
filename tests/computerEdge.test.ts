@@ -20,7 +20,7 @@ test('her browser runs on its own profile, with no origin allowed to the debuggi
   assert.ok(args.includes('--user-data-dir=D:/w/browser'));
   assert.ok(args.includes('--remote-debugging-port=0'));
   assert.ok(!args.some(arg => arg.startsWith('--remote-allow-origins')));
-  assert.ok(!args.some(arg => arg.startsWith('--headless')));
+  assert.ok(args.includes('--headless=new'), 'the system fallback follows the same headless-by-default policy');
   assert.ok(args.includes('--disable-extensions'), 'an extension synced in from the partner opens its own windows and edits her pages');
   assert.ok(args.includes('--disable-sync'), 'the partner\'s bookmarks, autofill and extensions stay out of her browser');
 });
@@ -50,18 +50,28 @@ test('a browser that cannot be started is reported, not waited for', async t => 
 
 // --- headless toggle (Go-1) ---
 
-test('the browser is visible by default and headless only when asked', () => {
+test('system fallback is headless like the bundled runtime; EVOCU_BROWSER_HEADLESS=0 asks for a window', () => {
   const saved = process.env.EVOCU_BROWSER_HEADLESS;
   delete process.env.EVOCU_BROWSER_HEADLESS;
   try {
-    assert.equal(launchArgs('D:/w').includes('--headless=new'), false, 'a visible window by default');
-    assert.equal(launchArgs('D:/w', { headless: true }).includes('--headless=new'), true, 'explicit headless adds --headless=new');
-    process.env.EVOCU_BROWSER_HEADLESS = '1';
-    assert.equal(launchArgs('D:/w').includes('--headless=new'), true, 'EVOCU_BROWSER_HEADLESS=1 turns it on');
-    assert.equal(launchArgs('D:/w', { headless: false }).includes('--headless=new'), false, 'an explicit false wins over the env');
+    assert.equal(launchArgs('D:/w').includes('--headless=new'), true, 'headless by default, same as readBrowserPolicy');
+    assert.equal(launchArgs('D:/w', { headless: false }).includes('--headless=new'), false, 'explicit false asks for a visible window');
+    process.env.EVOCU_BROWSER_HEADLESS = '0';
+    assert.equal(launchArgs('D:/w').includes('--headless=new'), false, 'EVOCU_BROWSER_HEADLESS=0 shows the window');
+    assert.equal(launchArgs('D:/w', { headless: true }).includes('--headless=new'), true, 'an explicit true wins over the env');
   } finally {
     if (saved === undefined) delete process.env.EVOCU_BROWSER_HEADLESS; else process.env.EVOCU_BROWSER_HEADLESS = saved;
   }
+});
+
+test('system fallback arguments carry the proxy and certificate switches', () => {
+  const args = launchArgs('D:/w', { headless: true, proxy: 'http://127.0.0.1:8080', ignoreCertificateErrors: true });
+  assert.ok(args.includes('--proxy-server=http://127.0.0.1:8080'));
+  assert.ok(args.includes('--proxy-bypass-list=127.0.0.1;localhost;::1'));
+  assert.ok(args.includes('--ignore-certificate-errors'));
+  const plain = launchArgs('D:/w', { headless: true, proxy: null, ignoreCertificateErrors: false });
+  assert.equal(plain.some(arg => arg.startsWith('--proxy-server=')), false);
+  assert.equal(plain.includes('--ignore-certificate-errors'), false);
 });
 
 test('headless keeps the isolated profile and the debugging port it needs', () => {

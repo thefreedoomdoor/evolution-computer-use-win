@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectCdp } from './cdp.ts';
+import { connectCdp, type Cdp } from './cdp.ts';
 
 /** Error codes are part of the page_* contract: a caller can branch on them without parsing prose. */
 export type BrowserRuntimeCode =
@@ -133,13 +133,13 @@ function binaryPath(root: string, entry: string): string {
 function statusHint(code: BrowserRuntimeCode): string {
   if (code === 'BROWSER_RUNTIME_UNSUPPORTED') return '当前内置 Chromium 只支持 Windows x64；ARM64 运行时尚未随包提供。';
   if (code === 'BROWSER_RUNTIME_MISSING' || code === 'BROWSER_RUNTIME_BINARY_MISSING' || code === 'BROWSER_RUNTIME_MANIFEST_INVALID') {
-    return '运行 node scripts/fetch-chromium.mjs --verify 检查内置运行时；缺失时在联网环境执行 node scripts/fetch-chromium.mjs 重新拉取固定版本。';
+    return '在 DSH 插件设置页的「专用浏览器」卡片点「下载并安装专用浏览器」（安装插件后通常会自动后台下载），或运行 node scripts/fetch-chromium.mjs 拉取固定版本。';
   }
-  if (code === 'BROWSER_RUNTIME_HASH_MISMATCH') return '内置浏览器文件被改动或损坏：删除 vendor/chromium 后重新执行 node scripts/fetch-chromium.mjs。';
+  if (code === 'BROWSER_RUNTIME_HASH_MISMATCH') return '内置浏览器文件被改动或损坏：在 DSH 插件设置页点「检查/修复专用浏览器」，或运行 node scripts/fetch-chromium.mjs --force 重新拉取。';
   return '查看运行时清单与日志；内置运行时不可用时 page_* 会明确失败，不会回退到用户日常浏览器。';
 }
 
-export function runtimeStatus(options: { root?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; arch?: string } = {}): RuntimeStatus {
+export function runtimeStatus(options: { root?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; arch?: string; force?: boolean } = {}): RuntimeStatus {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   if (platform !== 'win32' || arch !== 'x64') {
@@ -165,8 +165,12 @@ export function runtimeStatus(options: { root?: string; env?: NodeJS.ProcessEnv;
   if (!existsSync(binary)) {
     return { state: 'corrupt', source: 'bundled', binary, version: manifest.version, code: 'BROWSER_RUNTIME_BINARY_MISSING', detail: `内置 Chromium 入口不存在：${binary}`, hint: statusHint('BROWSER_RUNTIME_BINARY_MISSING') };
   }
+  // A cached mismatch only describes the file it hashed: size:mtimeMs is the cache key, so a repaired (or replaced)
+  // binary is re-judged instead of staying corrupt for the life of the process. `force` bypasses the negative cache.
+  let key: string | undefined;
+  try { const stat = statSync(binary); key = `${stat.size}:${stat.mtimeMs}`; } catch { /* unreadable: let verify report it */ }
   const check = verified.get(binary);
-  if (check && !check.ok) {
+  if (!options.force && check && !check.ok && key !== undefined && check.key === key) {
     return { state: 'corrupt', source: 'bundled', binary, version: manifest.version, code: 'BROWSER_RUNTIME_HASH_MISMATCH', detail: check.detail, hint: statusHint('BROWSER_RUNTIME_HASH_MISMATCH') };
   }
   return { state: 'ready', source: 'bundled', binary, version: manifest.version };
@@ -320,17 +324,18 @@ export function cleanupOrphanRuntime(profileDir: string): void {
   rmSync(portFile(profileDir), { force: true });
 }
 
-export async function configureBrowserPolicy(port: number, options: { timeoutMs?: number } = {}): Promise<void> {
+export async function configureBrowserPolicy(port: number, options: { timeoutMs?: number; fetchImpl?: typeof fetch; connect?: (url: string, options?: { timeoutMs?: number }) => Promise<Cdp> } = {}): Promise<void> {
+  const fetchImpl = options.fetchImpl ?? fetch;
   let version: { webSocketDebuggerUrl?: string };
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(options.timeoutMs ?? 10_000) });
+    const response = await fetchImpl(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(options.timeoutMs ?? 10_000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     version = await response.json() as { webSocketDebuggerUrl?: string };
   } catch (error) {
     throw new BrowserRuntimeError('BROWSER_POLICY_FAILED', `连不上内置浏览器策略端点：${error instanceof Error ? error.message : String(error)}`);
   }
   if (!version.webSocketDebuggerUrl) throw new BrowserRuntimeError('BROWSER_POLICY_FAILED', '内置浏览器没有返回 browser WebSocket 地址。');
-  const cdp = await connectCdp(version.webSocketDebuggerUrl, { timeoutMs: options.timeoutMs ?? 10_000 });
+  const cdp = await (options.connect ?? connectCdp)(version.webSocketDebuggerUrl, { timeoutMs: options.timeoutMs ?? 10_000 });
   try {
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: false });
   } catch (error) {

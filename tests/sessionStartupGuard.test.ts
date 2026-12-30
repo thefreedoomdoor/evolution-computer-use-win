@@ -12,6 +12,7 @@ import {
   STARTUP_GUARD_WINDOW_MS,
   beginSessionStartupGuard,
   enumerateAutostartEntries,
+  formatStartupGuardWatchLogs,
   isWhitelistedAutostartEntry,
   isStartupGuardFullPath,
   isStartupGuardInterpreterExecutable,
@@ -315,4 +316,31 @@ test('the startup guard script is read-only and never writes startup registry da
   assert.equal(existsSync(new URL('../src/desktop/sessionAutostart.ts', import.meta.url)), false);
   assert.ok(text.includes('$WindowMs = 180000'), 'session-startup-guard.ps1 默认看护窗口应为 180 秒');
   assert.equal(existsSync(new URL('../scripts/session-autostart.ps1', import.meta.url)), false);
+});
+
+test('formatStartupGuardWatchLogs: killed / failed / skipped lines keep the exact wording', () => {
+  const lines = formatStartupGuardWatchLogs(JSON.stringify({
+    ok: true,
+    killed: [{ name: 'QQ', pid: 7001 }],
+    failed: [{ name: 'WeChat', pid: 7002, error: 'Access is denied' }],
+    skipped: [{ id: 'hkcu-run:x', reason: 'no-full-path' }],
+  }));
+  assert.deepEqual(lines, [
+    '子会话启动项看护已清理：QQ(7001)',
+    '子会话启动项看护清理失败：WeChat(7002): Access is denied',
+    '子会话启动项看护已跳过：hkcu-run:x(no-full-path)',
+  ]);
+});
+
+test('formatStartupGuardWatchLogs: empty output logs nothing and non-JSON falls back to the raw text', () => {
+  assert.deepEqual(formatStartupGuardWatchLogs(''), []);
+  assert.deepEqual(formatStartupGuardWatchLogs('  \r\n'), []);
+  assert.deepEqual(formatStartupGuardWatchLogs('not json'), ['not json']);
+  assert.deepEqual(formatStartupGuardWatchLogs(JSON.stringify({ ok: true, killed: [], failed: [], skipped: [] })), []);
+});
+
+test('session-startup-guard.ps1: a failed kill is recorded once even when the poll retries', () => {
+  const text = readFileSync(STARTUP_GUARD_SCRIPT_PATH, 'utf8');
+  assert.equal(text.includes('$failedSeen = @{}'), true);
+  assert.equal(text.includes('if (-not $failedSeen.ContainsKey($pidNow)) {'), true);
 });

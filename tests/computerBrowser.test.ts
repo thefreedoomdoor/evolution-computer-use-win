@@ -32,7 +32,7 @@ test('adopts a running browser, keeps one main tab, and runs scratch work in a t
 test('starts the browser when none runs, and a missing browser is a fault, not a crash', async () => {
   const faults = new Faults();
   let launched = 0;
-  const started = createBrowser({ profileDir: 'P', faults, find: () => 'edge.exe', running: async () => 0, launch: async () => { launched++; return 9333; }, targets: async () => [], open: async () => tab('t'), close: async () => {}, connect: async () => fakeCdp([], 't') });
+  const started = createBrowser({ profileDir: 'P', faults, find: () => 'edge.exe', running: async () => 0, launch: async () => { launched++; return 9333; }, runtime: { configure: async () => {} }, targets: async () => [], open: async () => tab('t'), close: async () => {}, connect: async () => fakeCdp([], 't') });
   await started.run(async () => undefined);
   assert.equal(launched, 1);
   const none = createBrowser({ profileDir: 'P', faults, find: () => undefined, running: async () => 0 });
@@ -107,4 +107,41 @@ test('a scratch run whose signal is already aborted opens no tab', async () => {
   const controller = new AbortController(); controller.abort(new Error('late'));
   await assert.rejects(browser.scratch(async () => 'x', controller.signal), /late/);
   assert.deepEqual(log, []);
+});
+
+test('system browser fallback applies the browser policy and denies downloads', async t => {
+  const saved = { EVOCU_BROWSER_PROXY: process.env.EVOCU_BROWSER_PROXY, EVOCU_BROWSER_IGNORE_CERT_ERRORS: process.env.EVOCU_BROWSER_IGNORE_CERT_ERRORS, EVOCU_BROWSER_HEADLESS: process.env.EVOCU_BROWSER_HEADLESS };
+  process.env.EVOCU_BROWSER_PROXY = 'socks5://127.0.0.1:1080';
+  process.env.EVOCU_BROWSER_IGNORE_CERT_ERRORS = '1';
+  delete process.env.EVOCU_BROWSER_HEADLESS;
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const flags: Array<{ binary: string; options: unknown }> = [];
+  const configured: number[] = [];
+  const browser = createBrowser({
+    profileDir: 'P', faults: new Faults(), find: () => 'edge.exe', running: async () => 0,
+    launch: async (binary, _profileDir, options) => { flags.push({ binary, options }); return 9222; },
+    runtime: { configure: async (port: number) => { configured.push(port); } },
+    targets: async () => [tab('m')], connect: async () => fakeCdp([], 'm'),
+  });
+  await browser.run(page => page.bringToFront());
+  assert.deepEqual(flags, [{ binary: 'edge.exe', options: { headless: true, proxy: 'socks5://127.0.0.1:1080', ignoreCertificateErrors: true } }]);
+  assert.deepEqual(configured, [9222], 'download policy was applied to the system browser');
+  assert.equal(browser.status().source, 'system');
+});
+
+test('a system browser policy failure is reported with BROWSER_POLICY_FAILED', async () => {
+  const browser = createBrowser({
+    profileDir: 'P', faults: new Faults(), find: () => 'edge.exe', running: async () => 0,
+    launch: async () => 9222,
+    runtime: { configure: async () => { throw new Error('deny failed'); } },
+    targets: async () => [tab('m')], connect: async () => fakeCdp([], 'm'),
+  });
+  await assert.rejects(browser.run(page => page.bringToFront()), (error: unknown) => {
+    assert.equal((error as Error).message, '[BROWSER_POLICY_FAILED] 系统浏览器策略设置失败：deny failed');
+    return true;
+  });
 });

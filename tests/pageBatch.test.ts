@@ -36,6 +36,31 @@ test('parsePageBatch validates shape, length and allowed actions', () => {
   assert.throws(() => parsePageBatch(JSON.stringify(Array.from({ length: PAGE_BATCH_MAX + 1 }, () => ({ action: 'click', ref: 1 })))), /最多/);
 });
 
+test('page_batch open only accepts http(s) addresses and about:blank', () => {
+  assert.throws(() => parsePageBatch(JSON.stringify([{ action: 'open', url: 'file:///C:/Windows/win.ini' }])), (error: unknown) => {
+    assert.equal((error as Error).message, '第 1 步 open 只能打开 http 或 https 地址');
+    return true;
+  });
+  for (const url of ['chrome://settings', 'edge://settings', 'javascript:alert(1)', 'data:text/html,hi', 'C:\\Windows\\win.ini']) {
+    assert.throws(() => parsePageBatch(JSON.stringify([{ action: 'open', url }])), /只能打开 http 或 https 地址/);
+  }
+  assert.throws(() => parsePageBatch(JSON.stringify([{ action: 'open' }])), (error: unknown) => {
+    assert.equal((error as Error).message, '第 1 步 open 缺少 url');
+    return true;
+  });
+  assert.deepEqual(parsePageBatch(JSON.stringify([{ action: 'open', url: 'https://example.com/' }])), [{ action: 'open', url: 'https://example.com/' }]);
+  assert.deepEqual(parsePageBatch(JSON.stringify([{ action: 'open', url: 'http://example.com/' }])), [{ action: 'open', url: 'http://example.com/' }]);
+  assert.deepEqual(parsePageBatch(JSON.stringify([{ action: 'open', url: 'about:blank' }])), [{ action: 'open', url: 'about:blank' }]);
+});
+
+test('runPageBatch rejects a non-web open even when steps bypass parsePageBatch', async () => {
+  const log: string[] = [];
+  const outcome = await runPageBatch(fakePage(log), [{ action: 'open', url: 'file:///C:/secret.txt' }], { returnDelta: false });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.text, '第 1 步 open 失败：只能打开 http 或 https 地址\n（已完成 0/1 步，后面的没有做）');
+  assert.deepEqual(log, [], 'the page was never asked to navigate');
+});
+
 test('runPageBatch executes chunk with expect/optional and returns single delta', async () => {
   const log: string[] = [];
   const steps = parsePageBatch(JSON.stringify([

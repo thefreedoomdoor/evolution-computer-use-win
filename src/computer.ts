@@ -19,7 +19,7 @@ import type { DesktopMode } from './desktop/mode.ts';
 import { createInbox } from './inbox/inbox.ts';
 import { createAudit, type AuditSink } from './audit.ts';
 import { readAppearance, writePipEnabled } from './appearance.ts';
-import { matchAppPolicy, readAppPolicies, checkPolicyCeiling, type PolicyTarget } from './policies.ts';
+import { matchAppPolicy, readAppPolicies, policiesFault, checkPolicyCeiling, type PolicyTarget } from './policies.ts';
 import { loadIndex, resolveApp } from './apps/index.ts';
 import { runInit, hasInitReport, indexMissing, type InitOptions, type InitReport, type InitSessionEnvCheck } from './init.ts';
 import { probeSessionEnv, type SessionEnvReport } from './desktop/sessionEnv.ts';
@@ -49,12 +49,17 @@ type Inbox = { status(): { waiting: string[] }; stop(): void };
 
 type ReadableSessionLink = SessionLaunchLink & { onLine(handler: (line: string) => void): () => void };
 
-/** 接线用的命名管道：协议与 createSessionLaunchPipe 相同，只多给 SessionHelper 一个读应答的入口。 */
-function createReadableSessionPipe(): SessionLaunchPipe {
+/**
+ * 接线用的命名管道：协议与 createSessionLaunchPipe 相同，只多给 SessionHelper 一个读应答的入口。
+ * close() 只收拾握手前的连接；握手成功交出去的 link 由调用方持有（link.end() 关），
+ * 否则 deliverSessionHelper 的 finally 会把刚交到手里的连接一起销毁。
+ */
+export function createReadableSessionPipe(): SessionLaunchPipe {
   const pipeName = 'evolution-cu-session-' + randomBytes(16).toString('hex');
   const helloKey = randomBytes(24).toString('hex');
   const path = '\\\\.\\pipe\\' + pipeName;
   let settled = false;
+  let closed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let resolveHello: ((link: SessionLaunchLink) => void) | null = null;
   let rejectHello: ((error: Error) => void) | null = null;
@@ -74,6 +79,7 @@ function createReadableSessionPipe(): SessionLaunchPipe {
         if (hello !== helloKey) { socket.destroy(); return; }
         proven = true; settled = true;
         if (timer !== null) clearTimeout(timer);
+        sockets.delete(socket);
         server.close();
         const link: ReadableSessionLink = {
           write: (text: string) => { socket.write(text); },
@@ -110,7 +116,13 @@ function createReadableSessionPipe(): SessionLaunchPipe {
       return pending;
     },
     close() {
+      if (closed) return;
+      closed = true;
       if (timer !== null) clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        rejectHello?.(new Error('子会话命名管道已关闭。'));
+      }
       for (const s of sockets) { try { s.destroy(); } catch { /* ignore */ } }
       sockets.clear();
       try { server.close(); } catch { /* ignore */ }
@@ -992,7 +1004,7 @@ export function createComputerUse(options: ComputerUseOptions) {
   async function decideMode(input: Record<string, unknown>): Promise<Exclude<DesktopMode, 'off'>> {
     const global: Exclude<DesktopMode, 'off'> = sessionUse && !sessionUse.previewOnly ? 'session' : userForeground ? 'foreground' : 'background';
     if (!desktopUse) return global;
-    const policies = readAppPolicies();
+    const policies = stepPolicies();
     const action = typeof input.action === 'string' ? input.action : '';
     const named = typeof input.app === 'string' ? input.app.trim() : '';
     const surface = activeMode === 'foreground' ? desktopUse.foreground?.screen : desktopUse.desktop;
@@ -1016,6 +1028,14 @@ export function createComputerUse(options: ComputerUseOptions) {
     const decided = matchAppPolicy(policies, target)?.mode;
     return decided ?? (same ? activeMode : undefined) ?? global;
   }
+  /** Reads the per-app policies and reports a broken file through Faults (which only notifies when the text changes). */
+  function stepPolicies() {
+    const policies = readAppPolicies();
+    const fault = policiesFault();
+    if (fault) faults.set('app-policies', fault);
+    else faults.clear('app-policies');
+    return policies;
+  }
   /** Hands this step to the mode the policies chose; a foreground policy that cannot start its helper fails this step. */
   async function pick(input: Record<string, unknown>): Promise<{ live: Pick<Desktop, 'act'>; screen: boolean } | undefined> {
     if (!desktopUse && !sessionUse) return undefined;
@@ -1026,7 +1046,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     const who = named || about?.app;
     const same = activeMode !== undefined && who !== undefined && who === activeFor;
     const mode = await decideMode(input);
-    const policies = readAppPolicies();
+    const policies = stepPolicies();
     if (policies.length > 0) {
       let ceilingTarget: PolicyTarget | undefined = named ? { app: named } : about ? { app: about.app, exe: about.exe, title: about.title } : undefined;
       if (named && desktopUse && (!ceilingTarget || !ceilingTarget.exe)) {

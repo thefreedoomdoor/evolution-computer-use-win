@@ -2,6 +2,29 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.7.1 (2026-12-30)
+
+### Added
+- **Chromium on demand: npm package no longer ships the browser binary** (`package.json`, `plugin/lib/index.js`, `plugin/lib/routes.js`, `plugin/lib/client.js`, `scripts/fetch-chromium.mjs`):
+  - The npm tarball excludes `vendor/chromium/win64-*` and keeps only `manifest.json`, `LICENSE.headless_shell`, `NOTICE.md`, and `SBOM.json`, keeping the package far below the 100 MB plugin-marketplace limit. The offline Inno installer (`scripts/build-installer.ps1`) still bundles Chromium.
+  - On plugin apply (first start after install/update), if the bundled Chromium runtime is not installed and auto-download is enabled (default), `scripts/fetch-chromium.mjs` runs in the background. `EVOCU_BROWSER_AUTO_INSTALL=0` disables it; the preference is stored in `<dataDir>/browser-ui.json` (`autoInstall`, alongside `headed`).
+  - `GET /plugin-status` now returns `browserInstall: { state: 'idle'|'running'|'done'|'failed', kind: ''|'auto'|'manual'|'remove', startedAt, finishedAt, message, output }` plus `autoInstall: boolean`.
+  - Settings page 「状态检测 / 专用浏览器」 card: auto-download switch (`POST /browser/auto-install { enabled }`), uninstall button with second confirmation (`POST /browser/install { remove: true }`), live progress polling while running, and failure reason with retry; the existing install/verify button stays.
+  - `scripts/fetch-chromium.mjs --remove` deletes `vendor/chromium/win64-*` (including `win64-*.staging-*` leftovers) and default download cache archives (`artifacts/chromium-download/`), keeping manifest/license/notice/SBOM; locked files fail with an explicit error. `--verify` / `--force` / `--zip` are unchanged.
+  - After removal, `page_*` fails with the missing-runtime error (`BROWSER_RUNTIME_BINARY_MISSING`); reinstall via the settings button or `node scripts/fetch-chromium.mjs`. Auto-download does not loop on failure — retry manually or on the next start.
+
+### Fixed (review round)
+- **Child-session handoff & startup guard** (`scripts/child-session-launch.ps1`, `scripts/session-startup-guard.ps1`): named-pipe client validation now records a reason, `WaitForPipeDrain` is bounded by a timeout, and the handoff pipe variable no longer collides with the case-insensitive `$HandoffPipe` parameter; the startup guard matches targets by full path before querying `CommandLine` (avoids ~30s per-process CIM polling during logon) and records failed watch attempts.
+- **Background input red line & L3** (`src/desktop/win32.ps1`, `src/desktop/desktop.ts`, `src/desktop/l3.ts`): UIA patterns without a safe background path are refused before invoking (`UiaRefusedException`), any foreground change is treated as focus theft and fails, `prockill` rejects wildcard names, and real-input actions without the foreground helper return `REAL_INPUT_FOREGROUND_ONLY`; L3 restore reports only fields it actually restored, preserves clipboard formats, clears all grants when a shared grant quota is exhausted, and narrows secure-desktop title matching.
+- **Browser policy & whitelist** (`src/browser/browser.ts`, `src/browser/edge.ts`, `src/browser/headed.ts`, `src/browser/page.ts`, `src/browser/pageBatch.ts`, `src/policies.ts`): system Edge/Chrome fallback now obeys the same policy as the bundled runtime (headless default, proxy/cert flags, downloads denied) and fails `BROWSER_POLICY_FAILED` after killing the spawned process; page URL scheme whitelist enforced on `page_open`/batch; headed manifest/hash checks tightened; `maxMode` is preserved when saving policies and invalid values are dropped instead of silently discarded.
+- **Settings field preservation** (`plugin/lib/settings.js`, `plugin/lib/routes.js`): appearance normalization keeps the `pip` block so saving other settings no longer drops the PiP configuration.
+- **Installer & CI** (`scripts/build-installer.ps1`, `.github/workflows/ci.yml`, `tests/buildInstaller.test.ts`): the installer validates required artifacts (`lib/index.js`, `lib/cli.js`, `LICENSE`, Chromium license/manifest/entry + entry SHA-256) and exits 1 with 「拒绝打包：缺少必需产物：…」 (exit 2 when Inno Setup is absent); CI now treats the full test suite as a blocking gate instead of advisory.
+
+### Fixed (Win11 VM acceptance round)
+- **Fresh install of the bundled browser never completed** (`scripts/fetch-chromium.mjs`): extraction validated the entry at its final path while the archive was still staged in `win64-<version>.staging-<pid>` (always failed on a clean install), and the staged-entry check referenced an undefined `ENTRY_REL`; both fixed, with a static test plus a real fresh-install run in the VM.
+- **Auto-download could hang forever on a stalled connection** (`scripts/fetch-chromium.mjs`, `plugin/lib/routes.js`): the downloader now races the connect and each body read against a 30-second stall timeout with explicit `reader.cancel()`/`abort()`, retries up to 3 attempts, prefers IPv4, and exits explicitly after a failure (a pending fetch handle used to keep the child alive until the 10-minute install timeout). Progress and failures are appended to `artifacts/chromium-download/download.log`. The install timeout was raised from 10 to 30 minutes because slow NAT links can take longer than 10 minutes for the ~124 MB archive.
+- **Installer script printed Chinese as GBK when stdout was redirected** (`scripts/build-installer.ps1`): it now forces `[Console]::OutputEncoding = UTF8` (and keeps its UTF-8 BOM) so tests and logs read the same text on any console code page.
+
 ## 0.7.0 (2026-12-28)
 
 ### Added & Fixed (verified live on Win11 VM)

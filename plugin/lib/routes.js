@@ -5,9 +5,9 @@
  * exact 只按 pathname 匹配，所以 DELETE /fonts?file=... 也能命中 /fonts。
  * 所有写盘都走 settings.js 的原子写，任何错误都回 { ok:false, message }，不往外抛。
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,7 @@ import {
   normalizePolicies,
   parseAppearance,
   parsePolicies,
+  preservePolicyMaxMode,
   readJsonFile,
   sanitizeFontName,
   sniffFont,
@@ -554,6 +555,11 @@ export function createSettingsApi(options) {
       return;
     }
     if (method === 'GET') {
+      // GET 也会跑 PowerShell 读系统字体与上传字体的家族名：与 /apps 一样要求同源。
+      if (!sameOrigin(req)) {
+        writeJson(res, 403, { ok: false, message: 'forbidden' });
+        return;
+      }
       const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
       const force = url.searchParams.get('refresh') === '1';
       if (force || !installedCache.families.length || Date.now() - installedCache.at > INSTALLED_FONT_CACHE_MS) {
@@ -708,13 +714,15 @@ export function createSettingsApi(options) {
       writeJson(res, 400, { ok: false, message: checked.message });
       return;
     }
+    let value;
     try {
-      atomicWriteJson(policiesFile, checked.value);
+      value = preservePolicyMaxMode(checked.value, getPolicies());
+      atomicWriteJson(policiesFile, value);
     } catch (error) {
       writeJson(res, 500, { ok: false, message: '保存按应用策略失败：' + messageOf(error) });
       return;
     }
-    writeJson(res, 200, { ok: true, value: checked.value });
+    writeJson(res, 200, { ok: true, value });
   }
 
   /** 子会话环境模块：默认懒加载 build 产物；测试用 options.sessionEnv 注入，不跑真实探测/修复。 */
@@ -951,6 +959,7 @@ export function createSettingsApi(options) {
   async function foregroundSoundAudioRoute(req, res) {
     const method = (req.method || 'GET').toUpperCase();
     if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: 'forbidden' }); return; }
     const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
     const wanted = url.searchParams.get('preset');
     const settings = readForegroundSoundSettings(dataDir);
@@ -1004,22 +1013,77 @@ export function createSettingsApi(options) {
   let browserInstallBusy = false;
   let headedInstallBusy = false;
   let quickSelftestBusy = false;
+  let browserInstallState = { state: 'idle', kind: '', startedAt: null, finishedAt: null, message: '', output: '' };
+// The pinned archive is ~124 MB; slow NAT links can take tens of minutes, so allow 30 minutes
+// (the child also retries stalled reads and reports progress to artifacts/chromium-download/download.log).
+const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
+  const injectedRunBrowserScript = typeof opts.runBrowserScript === 'function' ? opts.runBrowserScript : null;
 
   function headedChromiumRoot() {
     const override = process.env.EVOCU_CHROMIUM_HEADED_ROOT && process.env.EVOCU_CHROMIUM_HEADED_ROOT.trim();
     return override ? override : join(dataDir, 'chromium-headed');
   }
-  function readHeadedPref() {
+  function bundledBrowserRoot() {
+    const override = process.env.EVOCU_CHROMIUM_ROOT && process.env.EVOCU_CHROMIUM_ROOT.trim();
+    return override ? override : join(REPO_ROOT, 'vendor', 'chromium');
+  }
+  /** 内置浏览器是否已有可执行文件（不算哈希，仅用于自动下载判断与状态展示）。 */
+  function bundledBrowserInstalled() {
+    const root = bundledBrowserRoot();
+    const manifestPath = join(root, 'manifest.json');
+    if (!existsSync(manifestPath)) return false;
     try {
-      const raw = JSON.parse(readFileSync(BROWSER_UI_PREF_FILE, 'utf8').replace(/^\uFEFF/, ''));
-      return Boolean(raw && typeof raw === 'object' && raw.headed === true);
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+      const entryRel = typeof manifest.entry === 'string' ? manifest.entry : '';
+      return entryRel.length > 0 && existsSync(join(root, entryRel));
     } catch { return false; }
   }
-  function writeHeadedPref(headed) {
+  function readBrowserPref() {
+    try {
+      const raw = JSON.parse(readFileSync(BROWSER_UI_PREF_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return { headed: raw.headed === true, autoInstall: raw.autoInstall !== false };
+      }
+    } catch { /* 缺文件或坏文件都回到默认 */ }
+    return { headed: false, autoInstall: true };
+  }
+  function writeBrowserPref(patch) {
+    const current = readBrowserPref();
+    const next = {
+      headed: patch && patch.headed !== undefined ? patch.headed === true : current.headed,
+      autoInstall: patch && patch.autoInstall !== undefined ? patch.autoInstall !== false : current.autoInstall,
+    };
     mkdirSync(dataDir, { recursive: true });
     const tmp = BROWSER_UI_PREF_FILE + '.' + process.pid + '.' + Date.now() + '.tmp';
-    writeFileSync(tmp, JSON.stringify({ headed: Boolean(headed) }, null, 2) + '\n', 'utf8');
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
     renameSync(tmp, BROWSER_UI_PREF_FILE);
+    return next;
+  }
+  function readHeadedPref() {
+    return readBrowserPref().headed;
+  }
+  function writeHeadedPref(headed) {
+    writeBrowserPref({ headed: Boolean(headed) });
+  }
+  function readAutoInstallPref() {
+    return readBrowserPref().autoInstall;
+  }
+  function browserInstallSnapshot() {
+    return {
+      state: browserInstallState.state,
+      kind: browserInstallState.kind,
+      startedAt: browserInstallState.startedAt,
+      finishedAt: browserInstallState.finishedAt,
+      message: browserInstallState.message,
+      output: browserInstallState.output,
+    };
+  }
+  /** 安装/卸载的诊断日志（只追加，一行一条 JSON）；写不进去不影响安装本身。 */
+  function logBrowserInstall(entry) {
+    try {
+      mkdirSync(dataDir, { recursive: true });
+      appendFileSync(join(dataDir, 'browser-install.log'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+    } catch { /* 日志失败不阻断 */ }
   }
   function readHeadedStatus(verifyHashes) {
     const root = headedChromiumRoot();
@@ -1150,9 +1214,7 @@ export function createSettingsApi(options) {
     }
     checks.push({ id: 'native', label: '原生加速 DLL', status: nativeOk ? 'ok' : 'warn', detail: nativeDetail });
 
-    const chromiumRoot = process.env.EVOCU_CHROMIUM_ROOT && process.env.EVOCU_CHROMIUM_ROOT.trim()
-      ? process.env.EVOCU_CHROMIUM_ROOT.trim()
-      : join(REPO_ROOT, 'vendor', 'chromium');
+    const chromiumRoot = bundledBrowserRoot();
     const browserManifestPath = join(chromiumRoot, 'manifest.json');
     const browser = { ready: false, version: null, binary: null, sizeMB: null, hashOk: null, manifestPath: browserManifestPath, detail: '' };
     if (!existsSync(browserManifestPath)) {
@@ -1165,7 +1227,7 @@ export function createSettingsApi(options) {
         const entryPath = entryRel ? join(chromiumRoot, entryRel) : '';
         browser.binary = entryPath || null;
         if (!entryPath || !existsSync(entryPath)) {
-          browser.detail = `元数据已就绪（${browser.version || '?'}），但未安装预编译浏览器文件，请点下方按钮下载安装`;
+          browser.detail = `元数据已就绪（${browser.version || '?'}），但未安装内置浏览器文件：安装插件后会自动后台下载，也可点下方按钮下载安装`;
         } else {
           const stat = statSync(entryPath);
           browser.sizeMB = Math.round((stat.size / (1024 * 1024)) * 10) / 10;
@@ -1216,6 +1278,8 @@ export function createSettingsApi(options) {
       checkedAt: new Date().toISOString(),
       verifyHashes: Boolean(verifyHashes),
       browser,
+      browserInstall: browserInstallSnapshot(),
+      autoInstall: readAutoInstallPref(),
       headedBrowser,
       headedEnabled,
       checks,
@@ -1317,6 +1381,89 @@ export function createSettingsApi(options) {
     writeJson(res, 200, { ok: true, value: collectPluginStatus(verify) });
   }
 
+  /** 跑 fetch-chromium.mjs（安装/校验/卸载共用）：实时收集输出尾 4000 字，把结果写进 browserInstallState。 */
+  function runBrowserScript(kind, args, messages) {
+    return new Promise((resolve) => {
+      let output = '';
+      let settled = false;
+      let timer = null;
+      const finish = (ok, overrideMessage) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        const message = overrideMessage || (ok ? messages.successMessage : messages.failMessage);
+        browserInstallState = { ...browserInstallState, state: ok ? 'done' : 'failed', finishedAt: Date.now(), message, output };
+        logBrowserInstall({ kind, state: ok ? 'done' : 'failed', message, output: output.slice(-2000) });
+        resolve({ ok, output, message });
+      };
+      if (!existsSync(FETCH_CHROMIUM_SCRIPT)) {
+        browserInstallState = { ...browserInstallState, state: 'failed', finishedAt: Date.now(), message: '找不到 scripts/fetch-chromium.mjs，无法安装或校验专用浏览器。', output: '' };
+        resolve({ ok: false, output: '', message: browserInstallState.message });
+        return;
+      }
+      let child = null;
+      try {
+        child = spawn(process.execPath, [FETCH_CHROMIUM_SCRIPT, ...args], { cwd: REPO_ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        const message = messages.failMessage + '：' + messageOf(error);
+        browserInstallState = { ...browserInstallState, state: 'failed', finishedAt: Date.now(), message, output: '' };
+        resolve({ ok: false, output: '', message });
+        return;
+      }
+      const append = (chunk) => {
+        output = (output + String(chunk)).slice(-4000);
+        browserInstallState.output = output;
+      };
+      child.stdout?.on('data', append);
+      child.stderr?.on('data', append);
+      timer = setTimeout(() => {
+        if (settled) return;
+        append('下载或校验超时，已终止进程');
+        try { child.kill(); } catch { /* ignore */ }
+        finish(false, messages.failMessage + '（超时）');
+      }, BROWSER_INSTALL_TIMEOUT_MS);
+      timer.unref?.();
+      child.on('error', (error) => finish(false, messages.failMessage + '：' + messageOf(error)));
+      child.on('close', (code) => finish(code === 0));
+    });
+  }
+  async function executeBrowserScript(kind, args, messages) {
+    if (!injectedRunBrowserScript) return await runBrowserScript(kind, args, messages);
+    const result = (await injectedRunBrowserScript(kind, args, messages)) || {};
+    const ok = result.ok === true;
+    const output = typeof result.output === 'string' ? result.output : '';
+    const message = ok ? messages.successMessage : messages.failMessage;
+    browserInstallState = { ...browserInstallState, state: ok ? 'done' : 'failed', finishedAt: Date.now(), message, output };
+    return { ok, output, message };
+  }
+  function startBrowserInstall(kind, args, messages) {
+    if (browserInstallBusy) return Promise.resolve({ ok: false, busy: true, output: '', message: '正在下载或校验专用浏览器，请稍候。' });
+    browserInstallBusy = true;
+    browserInstallState = { state: 'running', kind, startedAt: Date.now(), finishedAt: null, message: '', output: '' };
+    logBrowserInstall({ kind, state: 'running', args });
+    return Promise.resolve()
+      .then(() => executeBrowserScript(kind, args, messages))
+      .catch((error) => {
+        const message = messages.failMessage + '：' + messageOf(error);
+        browserInstallState = { ...browserInstallState, state: 'failed', finishedAt: Date.now(), message, output: browserInstallState.output };
+        logBrowserInstall({ kind, state: 'failed', message, output: browserInstallState.output.slice(-2000) });
+        return { ok: false, output: browserInstallState.output, message };
+      })
+      .finally(() => { browserInstallBusy = false; });
+  }
+  /** 插件加载后若内置浏览器还不可用，就在后台自动下载（可被偏好或 EVOCU_BROWSER_AUTO_INSTALL=0 关闭）。 */
+  function maybeAutoInstallBrowser() {
+    if (browserInstallBusy) return Promise.resolve({ started: false, reason: 'busy' });
+    if (String(process.env.EVOCU_BROWSER_AUTO_INSTALL || '').trim() === '0') return Promise.resolve({ started: false, reason: 'disabled-env' });
+    if (!readAutoInstallPref()) return Promise.resolve({ started: false, reason: 'disabled-pref' });
+    if (!existsSync(FETCH_CHROMIUM_SCRIPT)) return Promise.resolve({ started: false, reason: 'no-script' });
+    if (bundledBrowserInstalled()) return Promise.resolve({ started: false, reason: 'ready' });
+    return startBrowserInstall('auto', [], {
+      successMessage: '内置浏览器已自动下载完成。',
+      failMessage: '自动下载内置浏览器失败，可在下方「下载并安装专用浏览器」重试。',
+    }).then((result) => ({ started: true, ...result }));
+  }
+
   async function browserInstallRoute(req, res) {
     const method = (req.method || 'GET').toUpperCase();
     if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
@@ -1329,47 +1476,54 @@ export function createSettingsApi(options) {
     const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
     const verifyOnly = payload.verifyOnly === true;
     const force = payload.force === true;
+    const remove = payload.remove === true;
     if (!existsSync(FETCH_CHROMIUM_SCRIPT)) {
       writeJson(res, 500, { ok: false, message: '找不到 scripts/fetch-chromium.mjs，无法安装或校验专用浏览器。' });
       return;
     }
-    const args = [FETCH_CHROMIUM_SCRIPT];
-    if (verifyOnly) args.push('--verify');
-    else if (force) args.push('--force');
+    const args = remove ? ['--remove'] : verifyOnly ? ['--verify'] : force ? ['--force'] : [];
+    const kind = remove ? 'remove' : 'manual';
+    const messages = remove
+      ? { successMessage: '卸载内置浏览器完成。', failMessage: '卸载内置浏览器失败。' }
+      : verifyOnly
+        ? { successMessage: '专用浏览器校验通过。', failMessage: '专用浏览器校验失败。' }
+        : { successMessage: '专用浏览器已就绪。', failMessage: '专用浏览器安装失败。' };
+    const installedBefore = remove ? bundledBrowserInstalled() : true;
+    const outcome = await startBrowserInstall(kind, args, messages);
+    let message = outcome.message;
+    if (remove && outcome.ok && !installedBefore) {
+      message = '内置浏览器未安装，无需卸载。';
+      browserInstallState = { ...browserInstallState, message };
+    }
+    const status = collectPluginStatus(true);
+    if (outcome.ok) {
+      writeJson(res, 200, { ok: true, message, output: outcome.output, status });
+    } else {
+      writeJson(res, 500, { ok: false, code: 'install-failed', message: outcome.message, output: outcome.output, status });
+    }
+  }
 
-    browserInstallBusy = true;
+  async function browserAutoInstallRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (typeof payload.enabled !== 'boolean') {
+      writeJson(res, 400, { ok: false, message: 'autoInstall 必须是 true 或 false。' });
+      return;
+    }
     try {
-      const outcome = await new Promise((resolve) => {
-        execFile(
-          process.execPath,
-          args,
-          { cwd: REPO_ROOT, windowsHide: true, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 },
-          (error, stdout, stderr) => {
-            const output = [String(stdout || ''), String(stderr || '')].filter(Boolean).join('\n').trim().slice(-4000);
-            if (!error) resolve({ ok: true, code: 0, output });
-            else resolve({ ok: false, code: typeof error.code === 'number' ? error.code : 1, output: output || messageOf(error) });
-          },
-        );
-      });
-      const status = collectPluginStatus(true);
-      if (outcome.ok) {
-        writeJson(res, 200, {
-          ok: true,
-          message: verifyOnly ? '专用浏览器校验通过。' : '专用浏览器已就绪。',
-          output: outcome.output,
-          status,
-        });
-      } else {
-        writeJson(res, 500, {
-          ok: false,
-          code: 'install-failed',
-          message: verifyOnly ? '专用浏览器校验失败。' : '专用浏览器安装失败。',
-          output: outcome.output,
-          status,
-        });
+      const pref = writeBrowserPref({ autoInstall: payload.enabled });
+      let triggered = false;
+      if (pref.autoInstall) {
+        const pending = maybeAutoInstallBrowser();
+        triggered = browserInstallBusy;
+        if (pending && typeof pending.catch === 'function') pending.catch(() => { /* 状态已记录在 browserInstall */ });
       }
-    } finally {
-      browserInstallBusy = false;
+      writeJson(res, 200, { ok: true, autoInstall: pref.autoInstall, triggered, status: collectPluginStatus(false) });
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '保存自动下载偏好失败：' + messageOf(error) });
     }
   }
 
@@ -1494,6 +1648,7 @@ export function createSettingsApi(options) {
     currentOverlay,
     getAppearance: readAppearance,
     getPolicies,
+    maybeAutoInstallBrowser,
     setNotify(fn) {
       notify = typeof fn === 'function' ? fn : () => {};
     },
@@ -1514,6 +1669,7 @@ export function createSettingsApi(options) {
       { path: '/foreground-sound/upload', handler: guarded(foregroundSoundUploadRoute) },
       { path: '/plugin-status', handler: guarded(pluginStatusRoute) },
       { path: '/browser/install', handler: guarded(browserInstallRoute) },
+      { path: '/browser/auto-install', handler: guarded(browserAutoInstallRoute) },
       { path: '/browser/headed/install', handler: guarded(browserHeadedInstallRoute) },
       { path: '/browser/headed/mode', handler: guarded(browserHeadedModeRoute) },
       { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },

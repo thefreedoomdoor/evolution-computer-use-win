@@ -201,13 +201,13 @@ test('execute captures a snapshot, restores the state and records the audit trai
     playAlert: played,
     requestApproval: async () => ({ decision: 'allow', scope: 'once' }),
     captureState: async () => snapshot,
-    restoreState: async state => { restoredWith = state; return { focus: true, cursor: true }; },
+    restoreState: async state => { restoredWith = state; return { foreground: true, cursor: true }; },
   });
   const outcome = await auth.execute({ ...REQUEST, reason: '确认弹窗' }, async () => 'done');
   assert.equal(outcome.result, 'done');
   assert.equal(outcome.decision.allowed, true);
   assert.equal(outcome.decision.code, 'L3_AUTH_ALLOWED');
-  assert.deepEqual(outcome.restore, { ok: true, detail: '前台窗口、焦点、鼠标、剪贴板与 IME 已恢复' });
+  assert.deepEqual(outcome.restore, { ok: true, detail: '前台窗口、鼠标已恢复' }, 'only the items the helper really restored are claimed');
   assert.equal(restoredWith, snapshot);
 
   assert.deepEqual(entries.map(entry => entry.action), ['l3-request', 'l3-alert', 'l3-decision', 'l3-execute-start', 'l3-execute-end', 'l3-restore']);
@@ -223,21 +223,21 @@ test('execute captures a snapshot, restores the state and records the audit trai
   assert.equal(entries[3]!.result, '开始执行：click → notepad.exe · hwnd=42');
   assert.equal(entries[4]!.result, '执行完成（0ms）');
   assert.equal(entries[4]!.ok, true);
-  assert.equal(entries[5]!.result, '前台窗口、焦点、鼠标、剪贴板与 IME 已恢复');
+  assert.equal(entries[5]!.result, '前台窗口、鼠标已恢复');
   assert.equal(entries[5]!.ok, true);
 });
 
-test('execute reports a partial restore and a restore exception without losing the result', async () => {
+test('execute reports a partial restore, clipboard notes and a restore exception without losing the result', async () => {
   const { entries, sink } = fakeAudit();
   const partial = createL3Authorizer({
     audit: sink, now: () => 1000, playAlert: played,
     requestApproval: async () => ({ decision: 'allow', scope: 'once' }),
-    captureState: async () => ({ focus: 1 }),
-    restoreState: async () => ({ focus: false, cursor: true }),
+    captureState: async () => ({ focus: 1, clipboard: { present: false, text: null, format: 'other' } }),
+    restoreState: async () => ({ foreground: false, cursor: true, clipboard: false, notes: ['clipboard-non-text'] }),
   });
   const outcome = await partial.execute(REQUEST, async () => 7);
   assert.equal(outcome.result, 7);
-  assert.deepEqual(outcome.restore, { ok: false, detail: '部分现场未恢复：{"focus":false,"cursor":true}' });
+  assert.deepEqual(outcome.restore, { ok: false, detail: '部分现场未恢复：前台窗口、剪贴板（快照时剪贴板是非文本内容（图片、文件等），无法还原）；已恢复：鼠标' });
   assert.equal(entries.find(entry => entry.action === 'l3-restore')!.ok, false);
 
   const throwing = createL3Authorizer({
@@ -251,24 +251,26 @@ test('execute reports a partial restore and a restore exception without losing t
   assert.deepEqual(second.restore, { ok: false, detail: '恢复现场失败：恢复失败' });
 });
 
-test('a snapshot failure refuses the action with L3_SNAPSHOT_FAILED before asking the user', async () => {
+test('a snapshot failure after approval refuses the action with L3_SNAPSHOT_FAILED and never runs it', async () => {
   const { entries, sink } = fakeAudit();
-  let asked = 0;
+  let asked = 0, ran = false;
   const auth = createL3Authorizer({
     audit: sink, now: () => 1000, playAlert: played,
     captureState: async () => { throw new Error('没有前台窗口'); },
     requestApproval: async () => { asked++; return { decision: 'allow', scope: 'once' }; },
   });
-  await assert.rejects(auth.execute(REQUEST, async () => 'never'), (error: unknown) => {
+  await assert.rejects(auth.execute(REQUEST, async () => { ran = true; return 'never'; }), (error: unknown) => {
     assert.ok(error instanceof L3Error);
     assert.equal(error.code, 'L3_SNAPSHOT_FAILED');
+    assert.equal(error.decision?.allowed, true);
     assert.match(error.message, /^\[L3_SNAPSHOT_FAILED\] 无法保存当前前台现场，未执行前台输入：没有前台窗口$/);
     return true;
   });
-  assert.equal(asked, 0);
-  assert.deepEqual(entries.map(entry => entry.action), ['l3-snapshot']);
-  assert.equal(entries[0]!.ok, false);
-  assert.equal(entries[0]!.result, '无法保存前台现场，已拒绝执行：没有前台窗口');
+  assert.equal(asked, 1, 'the snapshot is taken after the user approved');
+  assert.equal(ran, false, 'a snapshot failure never runs the input');
+  assert.deepEqual(entries.map(entry => entry.action), ['l3-request', 'l3-alert', 'l3-decision', 'l3-snapshot']);
+  assert.equal(entries[3]!.ok, false);
+  assert.equal(entries[3]!.result, '无法保存前台现场，已拒绝执行：没有前台窗口');
 });
 
 test('an unavailable alert falls back to the visual notice and a throwing audit sink never breaks authorization', async () => {
@@ -298,4 +300,113 @@ test('createExplicitConfirmAuthorizer grants once and session scopes without a p
   assert.equal(auth.hasGrant({ target: TARGET, action: 'type' }), true);
   const ran = await auth.execute(REQUEST, async () => 'ran');
   assert.equal(ran.result, 'ran');
+});
+test('the snapshot is taken after approval and before the action, so the window the user switches to while waiting is restored', async () => {
+  const order: string[] = [];
+  let front = 42;
+  let captured: unknown;
+  const auth = createL3Authorizer({
+    now: () => 1000,
+    playAlert: async () => { order.push('alert'); return { played: true }; },
+    requestApproval: async () => {
+      order.push('approve-start');
+      front = 99; // the user switches windows while the prompt waits
+      order.push('approve-end');
+      return { decision: 'allow', scope: 'once' };
+    },
+    captureState: async () => { order.push('capture'); return { foreground: front }; },
+    restoreState: async state => { order.push('restore'); captured = state; return { foreground: true }; },
+  });
+  const out = await auth.execute({ ...REQUEST }, async () => { order.push('run'); return 'ok'; });
+  assert.deepEqual(order, ['alert', 'approve-start', 'approve-end', 'capture', 'run', 'restore']);
+  assert.deepEqual(captured, { foreground: 99 }, 'the snapshot must show the window the user switched to, not the one before the prompt');
+  assert.deepEqual(out.restore, { ok: true, detail: '前台窗口已恢复' });
+});
+
+test('count is the total number of executions including the first: count 1 does not grant a second run', async () => {
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => 1000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'session' }; } });
+  const first = await auth.request({ ...REQUEST, scope: 'session', count: 1 });
+  assert.equal(first.allowed, true);
+  assert.equal(first.decidedBy, 'user');
+  assert.equal(asked, 1);
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), false, 'the only allowed execution was the approved one');
+  const second = await auth.request({ ...REQUEST, scope: 'session', count: 1 });
+  assert.equal(second.decidedBy, 'user', 'count 1 is used up after the first execution, so a new prompt is needed');
+  assert.equal(asked, 2);
+});
+
+test('count 3 allows the approved run plus two reuses, then deletes the grant', async () => {
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => 1000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'session' }; } });
+  const req: L3Request = { ...REQUEST, scope: 'session', count: 3 };
+  const first = await auth.request(req);
+  assert.equal(first.decidedBy, 'user');
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), true);
+  const second = await auth.request(req);
+  assert.equal(second.decidedBy, 'session-grant');
+  const third = await auth.request(req);
+  assert.equal(third.decidedBy, 'session-grant');
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), false, 'grant is deleted once the count is used up');
+  const fourth = await auth.request(req);
+  assert.equal(fourth.decidedBy, 'user');
+  assert.equal(asked, 2);
+});
+
+test('a foreground-mode grant shares its count with the wildcard action grant', async () => {
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => 1000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'session' }; } });
+  const first = await auth.request({ target: TARGET, action: 'foreground-mode', scope: 'session', count: 2 });
+  assert.equal(first.decidedBy, 'user');
+  const click = await auth.request({ target: TARGET, action: 'click', scope: 'session' });
+  assert.equal(click.decidedBy, 'session-grant');
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), false, 'both keys are dropped when the shared quota runs out');
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'foreground-mode' }), false);
+  const again = await auth.request({ target: TARGET, action: 'click', scope: 'session' });
+  assert.equal(again.decidedBy, 'user');
+  assert.equal(asked, 2);
+});
+
+test('durationMs ends a session grant when it expires', async () => {
+  let t = 5_000;
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => t, sessionTtlMs: 60_000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'session' }; } });
+  const first = await auth.request({ target: TARGET, action: 'click', scope: 'session', durationMs: 500 });
+  assert.equal(first.decidedBy, 'user');
+  t = 5_499;
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), true);
+  t = 5_500;
+  assert.equal(auth.hasGrant({ target: TARGET, action: 'click' }), false, 'durationMs expires the grant');
+  const after = await auth.request({ target: TARGET, action: 'click', scope: 'session', durationMs: 500 });
+  assert.equal(after.decidedBy, 'user');
+  assert.equal(asked, 2);
+});
+
+test('a single-window grant never widens to the whole screen', async () => {
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => 1000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'session' }; } });
+  const windowGrant = await auth.request({ target: TARGET, action: 'click', scope: 'session' });
+  assert.equal(windowGrant.decidedBy, 'user');
+  assert.equal(auth.hasGrant({ target: { screen: true }, action: 'click' }), false);
+  const screenRequest = await auth.request({ target: { screen: true }, action: 'click', scope: 'session' });
+  assert.equal(screenRequest.decidedBy, 'user', 'a window grant does not authorize the whole screen');
+  assert.equal(asked, 2);
+  assert.equal(auth.hasGrant({ target: { screen: true }, action: 'click' }), true);
+  const windowAgain = await auth.request({ target: TARGET, action: 'click', scope: 'session' });
+  assert.equal(windowAgain.decidedBy, 'session-grant');
+});
+
+test('only a whole secure-desktop title is refused; an ordinary title containing 登录 is allowed', async () => {
+  let asked = 0;
+  const auth = createL3Authorizer({ now: () => 1000, playAlert: played, requestApproval: async () => { asked++; return { decision: 'allow', scope: 'once' }; } });
+  const normal = await auth.request({ target: { exe: 'notepad.exe', title: '请登录后继续 - 记事本' }, action: 'type', scope: 'once' });
+  assert.equal(normal.allowed, true);
+  assert.equal(normal.code, 'L3_AUTH_ALLOWED');
+  for (const title of ['登录', '安全桌面', '锁屏', 'Windows 安全中心', 'Windows Security', '用户账户控制', 'User Account Control', ' 登录 ', 'Windows 默认锁屏界面']) {
+    const denied = await auth.request({ target: { exe: 'notepad.exe', title }, action: 'type', scope: 'once' });
+    assert.equal(denied.allowed, false, title + ' must be refused');
+    assert.equal(denied.code, 'L3_SECURE_DESKTOP');
+    assert.equal(denied.message, '锁屏、安全桌面、UAC 弹窗或登录界面不允许前台输入。');
+  }
+  assert.equal(asked, 1, 'no prompt was raised for any secure title');
 });

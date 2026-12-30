@@ -159,6 +159,7 @@ public static class Desk {
   [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr h);
   [DllImport("user32.dll")] static extern bool CloseClipboard();
   [DllImport("user32.dll")] static extern bool EmptyClipboard();
+  [DllImport("user32.dll")] static extern int CountClipboardFormats();
   [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
   [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint format, IntPtr data);
   [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
@@ -561,6 +562,17 @@ public static class Desk {
       return true;
     } finally { CloseClipboard(); }
   }
+  /** True when the clipboard holds at least one format (text, picture, files...); false when it is empty. */
+  public static bool ClipHasData() {
+    // Failing to open the clipboard means "unknown": report data present so a restore never claims success by guessing.
+    if (!ClipOpen()) return true;
+    try { return CountClipboardFormats() > 0; } finally { CloseClipboard(); }
+  }
+  /** Empties the clipboard. Returns false when another program holds it. */
+  public static bool ClipClear() {
+    if (!ClipOpen()) return false;
+    try { return EmptyClipboard(); } finally { CloseClipboard(); }
+  }
   /** Pastes into the window's focused control: WM_PASTE is posted to the control, so the clipboard's contents land there. */
   public static void Paste(long hwnd) {
     uint thread;
@@ -599,7 +611,10 @@ public static class Desk {
     return !IsIconic(window);
   }
 
-  /** Gives the foreground back to `hwnd`; only the thread that has it may hand it over, so its input is joined first. */
+  /** Gives the foreground back to `hwnd`; only the thread that has it may hand it over, so its input is joined first.
+   *  This is the single documented exception to the background redline (AGENTS.md rule 2): desktop.ts giveBack calls
+   *  it only after launch/fromTray where ShellExecute or the program itself took the foreground, and it returns true
+   *  without calling SetForegroundWindow when `hwnd` is already in front. */
   public static bool Refocus(long hwnd) {
     var to = new IntPtr(hwnd);
     if (hwnd == 0 || !IsWindow(to)) return false;
@@ -946,6 +961,9 @@ public static class Desk {
     return UiaResolve(root, refPath);
   }
 
+  /** Thrown before any input when a UIA op has no background-safe path; surfaced verbatim, never wrapped as an execution failure. */
+  class UiaRefusedException : Exception { public UiaRefusedException(string message) : base(message) { } }
+
   static Dictionary<string, object> UiaAction(AutomationElement root, long hwnd, string op, string refPath, object value) {
     AutomationElement element = UiaResolveOrRelocate(hwnd, root, refPath);
     var now = element.Current;
@@ -981,10 +999,11 @@ public static class Desk {
           pressable = type == ControlType.Button || type == ControlType.CheckBox || type == ControlType.RadioButton;
         } catch (Exception) { }
         // A classic control with its own window: BM_CLICK is the background-safe press (it never raises the window),
-        // where InvokePattern can bring the program to the foreground. Anything else falls back to InvokePattern.
+        // where InvokePattern can bring the program to the foreground. Anything else is refused, never invoked.
         if (native != 0 && pressable) SendClickToControl(new IntPtr(native), 0x00F5, IntPtr.Zero, IntPtr.Zero);
         else if (native != 0 && TryAccessibleInvoke(new IntPtr(native))) { /* MSAA default action: no window raised */ }
-        else ((InvokePattern)pattern).Invoke();
+        // No safe substitute: InvokePattern may bring the program to the foreground, so refuse before touching it.
+        else throw new UiaRefusedException(label + "\u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684 invoke \u65B9\u5F0F\uFF08InvokePattern \u53EF\u80FD\u628A\u5B83\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 click / type \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
       }
       else if (op == "setValue") {
         var vp = (ValuePattern)pattern;
@@ -998,12 +1017,12 @@ public static class Desk {
         // WinForms TextBox ValuePattern.SetValue calls SetFocus internally and steals foreground focus.
         // Use WM_SETTEXT on windowed Edit/WinForms TextBox controls so background mode never raises the window.
         if (editNative != 0 && isEdit && !isReadOnly && TrySetTextBackground(new IntPtr(editNative), (string)value)) { /* background-safe WM_SETTEXT */ }
-        else vp.SetValue((string)value);
+        else throw new UiaRefusedException(label + "\u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684 setValue \u65B9\u5F0F\uFF08ValuePattern.SetValue \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 type / click \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
       }
       else if (op == "select") {
         // WinForms ComboBox/ListBox SelectionItemPattern.Select opens/focuses the control and steals foreground focus.
         if (TrySelectItemBackground(element, name)) { /* background-safe CB_SETCURSEL / LB_SETCURSEL */ }
-        else ((SelectionItemPattern)pattern).Select();
+        else throw new UiaRefusedException(label + "\u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684 select \u65B9\u5F0F\uFF08SelectionItemPattern.Select \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 click \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
       }
       else if (op == "toggle") {
         int toggleNative = 0; bool toggleNativeControl = false;
@@ -1016,24 +1035,23 @@ public static class Desk {
         // UIA MSAA proxy (MS.Internal.AutomationProxies.WindowsButton.Invoke) calling SetFocus + SendInput. On a
         // non-input desktop (WinSta0\exebox-*, foreground 0) SendInput fails and Toggle() throws InvalidOperationException
         // 0x80131509. BM_CLICK is a window message: it toggles on any desktop without raising the window or moving focus.
-        // Controls without their own window fall back to TogglePattern.
+        // Controls without their own window are refused: TogglePattern may raise the window and move focus.
         if (toggleNative != 0 && toggleNativeControl) SendClickToControl(new IntPtr(toggleNative), 0x00F5, IntPtr.Zero, IntPtr.Zero);
-        else ((TogglePattern)pattern).Toggle();
+        else throw new UiaRefusedException(label + "\u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684 toggle \u65B9\u5F0F\uFF08TogglePattern.Toggle \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 click \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
       }
-      else if (op == "expand") ((ExpandCollapsePattern)pattern).Expand();
-      else if (op == "collapse") ((ExpandCollapsePattern)pattern).Collapse();
-      else ((ScrollItemPattern)pattern).ScrollIntoView();
-    } catch (Exception failure) {
+      // Expand/collapse/scrollIntoView have no background-safe substitute: the UIA patterns may raise the window.
+      else if (op == "expand") throw new UiaRefusedException(label + "\u7684 expand \u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684\u66FF\u4EE3\u65B9\u5F0F\uFF08ExpandCollapsePattern.Expand \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 click / press \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
+      else if (op == "collapse") throw new UiaRefusedException(label + "\u7684 collapse \u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684\u66FF\u4EE3\u65B9\u5F0F\uFF08ExpandCollapsePattern.Collapse \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 click / press \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
+      else throw new UiaRefusedException(label + "\u7684 scrollIntoView \u6CA1\u6709\u540E\u53F0\u5B89\u5168\u7684\u66FF\u4EE3\u65B9\u5F0F\uFF08ScrollItemPattern.ScrollIntoView \u53EF\u80FD\u628A\u7A97\u53E3\u9876\u5230\u524D\u53F0\uFF09\uFF0C\u540E\u53F0\u6A21\u5F0F\u62D2\u7EDD\u6267\u884C\uFF1B\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\u5E76\u8FC7 L3 \u6388\u6743\uFF09\uFF0C\u6216\u6539\u7528 desktop \u7684 scroll \u7B49\u540E\u53F0\u52A8\u4F5C\u3002");
+    } catch (UiaRefusedException) { throw; }
+    catch (Exception failure) {
       throw new Exception(label + "\u6267\u884C " + op + " \u5931\u8D25\uFF1A" + failure.Message + "\uFF1B\u5148 desktop shot \u770B\u4E00\u773C\u5F53\u524D\u754C\u9762\uFF0C\u5FC5\u8981\u65F6\u91CD\u65B0 uia list");
     }
     long foregroundAfter = 0;
     try { foregroundAfter = GetForegroundWindow().ToInt64(); } catch (Exception) { }
-    bool focusStolen = foregroundAfter != 0 && foregroundAfter == hwnd && foregroundBefore != hwnd;
-    // Invoke and toggle have a background-safe path for windowed controls (BM_CLICK / MSAA above); guard only their
-    // pattern fallbacks. Other patterns (select/expand...) have no safe substitute -- they still run, but report.
-    if ((op == "invoke" || op == "toggle" || op == "setValue" || op == "select") && focusStolen) {
-      throw new Exception("uia " + op + " \u628A\u300C" + name + "\u300D\u9876\u5230\u4E86\u524D\u53F0\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u7ECF\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539 click/type\u3002");
-    }
+    // Any change of the foreground window around a UIA action (not only this hwnd) is a focus steal: report failure.
+    bool focusStolen = foregroundAfter != foregroundBefore;
+    if (focusStolen) throw new Exception("uia " + op + " \u6539\u53D8\u4E86\u524D\u53F0\u7A97\u53E3\uFF08" + foregroundBefore + " \u2192 " + foregroundAfter + "\uFF09\uFF0C\u62A2\u4E86\u7528\u6237\u7684\u7126\u70B9\u2014\u2014\u540E\u53F0\u6A21\u5F0F\u7EA2\u7EBF\u7981\u6B62\u8FD9\u6837\uFF1B\u8FD9\u4E00\u6B65\u53EF\u80FD\u5DF2\u53D1\u751F\u4F46\u4E0D\u53EF\u9760\uFF0C\u522B\u91CD\u590D\uFF0C\u6539\u7528\u524D\u53F0\u6A21\u5F0F\uFF08\u5148\u5F81\u5F97\u7528\u6237\u540C\u610F\uFF09\uFF0C\u6216\u6539\u7528\u5176\u4ED6\u540E\u53F0\u52A8\u4F5C\u3002");
     bool gone = false;
     string doneName = name, doneRole = role;
     List<string> donePatterns = null;
@@ -2268,10 +2286,18 @@ function KillProcess($a) {
   }
   $name = [string]$a.name
   if (-not $name) { throw 'pid or name required' }
+  # Get-Process -Name accepts wildcards (* ? []). A process kill is destructive: insist on an exact name so a
+  # pattern can never resolve past the critical-process list to a process the caller did not name.
+  $wildcard = [char[]]@('*', '?', '[', ']')
+  if ($name.IndexOfAny($wildcard) -ge 0) { throw 'WILDCARD_NAME_REFUSED: prockill name must be an exact process name, without *, ?, [ or ]' }
   $plain = $name -replace '\.exe$', ''
   if ($critical -contains $plain.ToLower()) { return @{ refused = $true; name = $plain } }
   $procs = @(Get-Process -Name $plain -ErrorAction SilentlyContinue)
   if ($procs.Count -eq 0) { return @{ killed = 0; name = $plain } }
+  # Check the real resolved ProcessName too: a refusal must never depend on how the caller spelled the request.
+  foreach ($proc in $procs) {
+    if ($critical -contains ([string]$proc.ProcessName).ToLower()) { return @{ refused = $true; name = [string]$proc.ProcessName } }
+  }
   $procs | Stop-Process -Force -ErrorAction Stop
   return @{ killed = $procs.Count; name = $plain }
 }
@@ -2365,7 +2391,18 @@ function Open-IsolatedSessionUrl([string]$Url) {
   } catch { return @{} }
 }
 
+function Assert-ForegroundInput([string]$op) {
+  # Real mouse/keyboard ops use SendInput and belong to the foreground/session helper only. The background helper has
+  # neither -Pipe nor -Key; refuse before any input so a background call can never move the user's mouse or keyboard.
+  $realOps = @('rdrag','rclick','rtype','rkey','rscroll','rmove','rclose')
+  if ($realOps -notcontains $op) { return }
+  if ([string]::IsNullOrEmpty($Pipe) -or [string]::IsNullOrEmpty($Key)) {
+    throw "REAL_INPUT_FOREGROUND_ONLY: $op sends real mouse/keyboard input and is only allowed in the foreground helper started with -Pipe and -Key; the background helper refuses it. Use desktop_mode foreground with user consent (L3 authorization), or a background action (uia, click, type, paste)."
+  }
+}
+
 function Run($op, $a) {
+  Assert-ForegroundInput $op
   switch ($op) {
     'windows' { return @{ windows = @([Desk]::Windows()); foreground = [Desk]::Foreground() } }
     'apps' { return @{ apps = @(Get-StartApps | ForEach-Object { @{ name = $_.Name; appId = $_.AppID } }) } }
@@ -2428,27 +2465,54 @@ function Run($op, $a) {
     'envstate' {
       $front = [Desk]::Foreground()
       $clip = $null
-      try { $clip = [Desk]::ClipGet() } catch { $clip = $null }
+      $clipHasData = $false
+      try { $clip = [Desk]::ClipGet(); $clipHasData = [Desk]::ClipHasData() } catch { $clip = $null; $clipHasData = $true }
+      $clipFormat = if ($null -ne $clip) { 'text' } elseif ($clipHasData) { 'other' } else { 'empty' }
       $ime = $null
       try { $ime = [Desk]::ImeState($front) } catch { $ime = $null }
       $devices = @()
       try { $devices = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Status }) } catch { }
       $audiodg = $false
       try { $audiodg = [bool](Get-Process audiodg -ErrorAction SilentlyContinue) } catch { }
-      return @{ foreground = $front; focus = [Desk]::Focus(); cursor = @([Desk]::Cursor()); clipboard = @{ present = ($null -ne $clip); text = $clip }; ime = $ime; display = @([Desk]::DisplaySize()); audio = @{ devices = $devices; audiodg = $audiodg } }
+      return @{ foreground = $front; focus = [Desk]::Focus(); cursor = @([Desk]::Cursor()); clipboard = @{ present = ($null -ne $clip); text = $clip; format = $clipFormat }; ime = $ime; display = @([Desk]::DisplaySize()); audio = @{ devices = $devices; audiodg = $audiodg } }
     }
     'restorestate' {
       $s = $a.state
       if (-not $s) { throw 'RESTORE_STATE_MISSING' }
-      $frontOk = $true
-      if ($s.foreground) { $frontOk = [Desk]::Refocus([long]$s.foreground) }
-      $cursorOk = $false
-      if ($s.cursor -and $s.cursor.Count -ge 2) { $cursorOk = [Desk]::CursorTo([int]$s.cursor[0], [int]$s.cursor[1]) }
-      $clipOk = $true
-      if ($s.clipboard -and $s.clipboard.present) { $clipOk = [Desk]::ClipSet([string]$s.clipboard.text) }
-      $imeOk = $true
-      if ($s.ime -and $s.ime.Count -ge 2) { $imeOk = [Desk]::SetImeState([long]$s.foreground, [int]$s.ime[0], [int]$s.ime[1]) }
-      return @{ foreground = $frontOk; cursor = $cursorOk; clipboard = $clipOk; ime = $imeOk }
+      # Only fields that were actually captured are reported; keyboard focus is not restored and not claimed.
+      $out = @{}
+      $notes = New-Object System.Collections.ArrayList
+      if ($s.foreground) { $out.foreground = [Desk]::Refocus([long]$s.foreground) }
+      if ($s.cursor -and $s.cursor.Count -ge 2) { $out.cursor = [Desk]::CursorTo([int]$s.cursor[0], [int]$s.cursor[1]) }
+      if ($s.clipboard) {
+        $clipOk = $true
+        $fmt = [string]$s.clipboard.format
+        if (-not $fmt) { $fmt = if ($s.clipboard.present) { 'text' } else { 'empty' } }
+        if ($fmt -eq 'other') {
+          $clipOk = $false
+          [void]$notes.Add('clipboard-non-text')
+        } elseif ($fmt -eq 'text') {
+          $want = [string]$s.clipboard.text
+          $current = $null
+          try { $current = [Desk]::ClipGet() } catch { $current = $null }
+          if (($null -eq $current) -or ($current -ne $want)) {
+            $clipOk = [Desk]::ClipSet($want)
+            if (-not $clipOk) { [void]$notes.Add('clipboard-write-failed') }
+          }
+        } else {
+          $current = $null
+          $hasData = $false
+          try { $current = [Desk]::ClipGet(); $hasData = [Desk]::ClipHasData() } catch { $current = $null; $hasData = $true }
+          if ($hasData -or ($null -ne $current)) {
+            $clipOk = [Desk]::ClipClear()
+            if (-not $clipOk) { [void]$notes.Add('clipboard-clear-failed') }
+          }
+        }
+        $out.clipboard = $clipOk
+      }
+      if ($s.ime -and $s.ime.Count -ge 2) { $out.ime = [Desk]::SetImeState([long]$s.foreground, [int]$s.ime[0], [int]$s.ime[1]) }
+      if ($notes.Count -gt 0) { $out.notes = @($notes) }
+      return $out
     }
     'type' { [Desk]::Type([long]$a.hwnd, [string]$a.text, [int]$a.delay); return @{} }
     # Clipboard: get reads the user's shared text, set replaces it, paste posts WM_PASTE to the window's focused control.

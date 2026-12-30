@@ -361,7 +361,7 @@ export function createDesktop(deps: {
     }
   }
   /** The user's window goes back in front; a sentence for the agent when that did not work. */
-  // 红线说明（见 docs/design/acceptance/security-review-2026-12-13.md）：后台启动/从托盘唤起一个程序时，ShellExecute 或程序自己会
+  // 红线说明（AGENTS.md 红线 2 的唯一例外）：后台启动 / 从托盘唤起（fromTray）/ 打开文档（openDocument）时，ShellExecute 或程序自己会
   // 把它带到前台，这里是把焦点「还回去」——唯一会动前台的路径，且只在确实被抢走后才调 refocus（helper 里 front==to 会直接返回，不调 SetForegroundWindow）。
   async function giveBack(foreground: number): Promise<string> {
     if (!foreground) return '原来在前面的是桌面，焦点留在新窗口上。';
@@ -684,8 +684,8 @@ export function createDesktop(deps: {
       const role = typeof done.role === 'string' && done.role ? done.role : '控件';
       const gone = done.gone === true ? '（操作后这个控件消失了）' : '';
       let text = `已对「${name}」（${role}）执行 ${op}。${gone}`;
-      // 没安全替代的 uia 动作（select/toggle 等）可能仍把窗口顶到前台：照做，但如实提醒（invoke 的那种会直接报红线错）。
-      if (done.focusStolen === true) text += '（注意：这个操作把窗口切到了前台，可能抢了用户焦点；后台模式建议把它设为前台策略。）';
+      // 兜底：helper 现在会在任何前台变化时直接报错；旧 helper 返回 focusStolen 时也按失败处理，绝不当成功。
+      if (done.focusStolen === true) throw new Error('uia 操作改变了前台窗口，可能抢了用户焦点；后台模式不允许，已按失败处理。这一步可能已部分生效，先 desktop shot 确认；改用前台模式（先征得用户同意）或后台 click/type。');
       // 能读字就不截图：动作做完顺手 getText 读回，把结果写进文字；读不到就算了，不吹。
       if (op === 'setValue' || op === 'select' || op === 'toggle' || op === 'invoke' || op === 'expand' || op === 'collapse') {
         try {
@@ -853,6 +853,7 @@ export function createDesktop(deps: {
       const pid = typeof input.pid === 'number' && Number.isFinite(input.pid) ? Math.trunc(input.pid) : undefined;
       const procName = typeof input.name === 'string' ? input.name.trim() : '';
       if (pid === undefined && !procName) throw new Error('prockill 要给 pid 或 name');
+      if (procName && /[*?\[\]]/.test(procName)) throw new Error('prockill 的 name 只能是精确的进程名，不能包含通配符 *、?、[ 或 ]');
       const data = await call('prockill', pid !== undefined ? { pid } : { name: procName });
       if (data.refused === true) throw new Error(`拒绝结束系统关键进程「${String(data.name ?? procName)}」`);
       const killed = Number(data.killed ?? 0);

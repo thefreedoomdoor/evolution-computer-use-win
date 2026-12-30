@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { DEFAULT_APPEARANCE } from '../src/appearance.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLIENT_PATH = join(ROOT, 'plugin', 'lib', 'client.js');
@@ -341,6 +342,11 @@ function createClientHarness(options: { audios?: FakeAudioRecord[]; timers?: Fak
     calls,
     setResponder(next: Responder) { respond = next; },
     mount(props: Json = {}): Json { return runtime.createRoot(SessionPanel, props); },
+    mountNamed(name: string, props: Json = {}): Json {
+      const component = (exports as Json)[name] as Component;
+      assert.equal(typeof component, 'function', name + ' 应是导出的组件');
+      return runtime.createRoot(component, props);
+    },
     view(root: Json): Json { return runtime.expand(root.tree); },
   };
 }
@@ -1289,4 +1295,325 @@ test('PluginStatusPanel handles headed Chromium install, toggle, and remove cont
   await root.settle();
   assert.ok(textOf(harness.view(root)).includes('切回无头模式'));
   assert.deepEqual(calls.find(c => c.url === API + '/browser/headed/mode')?.body, { headed: true });
+});
+
+test('PluginStatusPanel 卸载内置浏览器需要二次确认并发送 remove', async () => {
+  let ready = true;
+  const removeBodies: Json[] = [];
+  const makeStatus = () => ({
+    ok: true,
+    browser: { ready, version: '159.0.8154.112', detail: ready ? 'ok' : '未安装' },
+    browserInstall: { state: 'idle', kind: '', startedAt: null, finishedAt: null, message: '', output: '' },
+    autoInstall: true,
+    checks: [],
+    canInstallBrowser: true,
+    canInstallHeaded: true,
+  });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/install' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      if (body.remove) {
+        removeBodies.push(body);
+        ready = false;
+        return jsonResponse({ ok: true, message: '卸载内置浏览器完成。', output: '', status: makeStatus() });
+      }
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  clickButton(harness, root, '卸载内置浏览器');
+  await root.settle();
+  assert.equal(removeBodies.length, 0, '第一次点击只进入确认态，不发请求');
+  assert.equal(buttonByText(harness, root, '确认卸载内置浏览器？').props.disabled, false);
+  assert.ok(textOf(harness.view(root)).includes('会删除已下载的内置浏览器，重新安装需再次下载。'));
+  clickButton(harness, root, '确认卸载内置浏览器？');
+  await root.settle();
+  assert.equal(removeBodies.length, 1);
+  assert.deepEqual(removeBodies[0], { remove: true });
+  assert.ok(textOf(harness.view(root)).includes('卸载内置浏览器完成。'));
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el).includes('卸载内置浏览器')).length, 0);
+  assert.equal(harness.calls.filter((call) => call.url === API + '/plugin-status').length, 2, '卸载成功后会刷新一次状态');
+});
+
+test('PluginStatusPanel 自动下载内置浏览器开关发送 enabled 并更新文案', async () => {
+  const bodies: Json[] = [];
+  let autoInstall = true;
+  const makeStatus = () => ({
+    ok: true,
+    browser: { ready: true, version: '159.0.8154.112', detail: 'ok' },
+    browserInstall: { state: 'idle', kind: '', startedAt: null, finishedAt: null, message: '', output: '' },
+    autoInstall,
+    checks: [],
+    canInstallBrowser: true,
+  });
+  const harness = createClientHarness();
+  harness.setResponder((url, init) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    if (url === API + '/browser/auto-install' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      bodies.push(body);
+      autoInstall = Boolean(body.enabled);
+      return jsonResponse({ ok: true, autoInstall });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  const checkbox = () => {
+    const labels = findAll(harness.view(root), (el) => el.type === 'label' && textOf(el).includes('安装插件后自动下载内置浏览器'));
+    assert.equal(labels.length, 1);
+    return findAll(labels[0], (el) => el.type === 'input' && el.props.type === 'checkbox')[0];
+  };
+  assert.equal(checkbox().props.checked, true);
+  checkbox().props.onChange({ target: { checked: false } });
+  await root.settle();
+  assert.deepEqual(bodies[0], { enabled: false });
+  assert.ok(textOf(harness.view(root)).includes('已关闭自动下载内置浏览器。'));
+  assert.equal(checkbox().props.checked, false);
+  checkbox().props.onChange({ target: { checked: true } });
+  await root.settle();
+  assert.deepEqual(bodies[1], { enabled: true });
+  assert.ok(textOf(harness.view(root)).includes('已开启自动下载内置浏览器。'));
+  assert.equal(checkbox().props.checked, true);
+});
+
+test('PluginStatusPanel 内置浏览器下载中显示进度、禁用按钮并轮询到完成', async () => {
+  let done = false;
+  const timers: FakeTimer[] = [];
+  const makeStatus = () => ({
+    ok: true,
+    browser: { ready: true, version: '159.0.8154.112', detail: 'ok' },
+    browserInstall: done
+      ? { state: 'done', kind: 'auto', startedAt: 1, finishedAt: 2, message: '已自动下载并安装内置浏览器。', output: '' }
+      : { state: 'running', kind: 'auto', startedAt: 1, finishedAt: null, message: '', output: 'line 1\nDownloading chromium 42%\n' },
+    autoInstall: true,
+    checks: [],
+    canInstallBrowser: true,
+  });
+  const harness = createClientHarness({ timers });
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') return jsonResponse({ ok: true, value: makeStatus() });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  const runningText = textOf(harness.view(root));
+  assert.ok(runningText.includes('正在自动下载内置浏览器…'));
+  assert.ok(runningText.includes('Downloading chromium 42%'));
+  assert.equal(buttonByText(harness, root, '检查/修复专用浏览器').props.disabled, true);
+  assert.equal(buttonByText(harness, root, '卸载内置浏览器').props.disabled, true);
+  assert.equal(timers.length, 1, 'running 时每 2 秒轮询状态');
+  done = true;
+  timers[0].fn();
+  await root.settle();
+  const doneText = textOf(harness.view(root));
+  assert.ok(doneText.includes('已自动下载并安装内置浏览器。'));
+  assert.equal(timers[0].cleared, true, '不再 running 后清理轮询定时器');
+  assert.equal(buttonByText(harness, root, '检查/修复专用浏览器').props.disabled, false);
+  assert.equal(harness.calls.filter((call) => call.url === API + '/plugin-status').length, 2);
+});
+
+test('PluginStatusPanel 内置浏览器下载失败时展示消息与输出', async () => {
+  const harness = createClientHarness();
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') {
+      return jsonResponse({
+        ok: true,
+        value: {
+          ok: true,
+          browser: { ready: false, detail: '未安装' },
+          browserInstall: {
+            state: 'failed',
+            kind: 'auto',
+            startedAt: 1,
+            finishedAt: 2,
+            message: '自动下载内置浏览器失败。',
+            output: 'downloading...\nError: network timeout',
+          },
+          autoInstall: true,
+          checks: [],
+          canInstallBrowser: true,
+        },
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  const text = textOf(harness.view(root));
+  assert.deepEqual(textsByRole(harness, root, 'alert'), ['自动下载内置浏览器失败。']);
+  assert.ok(text.includes('Error: network timeout'));
+});
+
+test('PluginStatusPanel 非自动下载的进行中提示并在卸载时清理轮询', async () => {
+  const timers: FakeTimer[] = [];
+  const harness = createClientHarness({ timers });
+  harness.setResponder((url) => {
+    if (url === API + '/plugin-status') {
+      return jsonResponse({
+        ok: true,
+        value: {
+          ok: true,
+          browser: { ready: true, detail: 'ok' },
+          browserInstall: { state: 'running', kind: 'manual', startedAt: 1, finishedAt: null, message: '', output: 'checking hashes...' },
+          autoInstall: true,
+          checks: [],
+          canInstallBrowser: true,
+        },
+      });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.runtime.createRoot(harness.exports.PluginStatusPanel, {});
+  await root.settle();
+  assert.ok(textOf(harness.view(root)).includes('正在处理内置浏览器…'));
+  assert.equal(timers.length, 1);
+  root.unmount();
+  assert.equal(timers[0].cleared, true, '组件卸载时清理轮询定时器');
+});
+
+test('外观设置卸载时立即把 400ms 防抖中的改动发给服务端', async () => {
+  const harness = createClientHarness();
+  const base = structuredClone(DEFAULT_APPEARANCE);
+  harness.setResponder((url, init) => {
+    if (url === API + '/appearance' && init && init.method === 'POST') return jsonResponse({ ok: true, value: JSON.parse(String(init.body)) });
+    if (url === API + '/appearance') return jsonResponse({ ok: true, value: base });
+    if (url === API + '/fonts') return jsonResponse({ ok: true, value: { installed: [], uploaded: [] } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('AppearanceSettings', {});
+  await root.settle();
+  const editor = findComponent(root.tree, 'BannerEditor');
+  assert.ok(editor, '设置页应渲染 BannerEditor');
+  editor.props.onPatch({ height: 44 });
+  const posts = () => harness.calls.filter((call) => call.url === API + '/appearance' && call.init && call.init.method === 'POST');
+  assert.equal(posts().length, 0, '防抖期间还不应发 POST');
+  root.unmount();
+  await flushImmediate();
+  assert.equal(posts().length, 1, '卸载时应立即补发未保存的改动');
+  assert.equal(JSON.parse(String(posts()[0].init.body)).banner.height, 44);
+});
+
+test('外观保存成功后采用服务端返回的夹取值，后续编辑以它为基础', async () => {
+  const harness = createClientHarness();
+  const base = structuredClone(DEFAULT_APPEARANCE);
+  harness.setResponder((url, init) => {
+    if (url === API + '/appearance' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      body.banner.height = 28;
+      return jsonResponse({ ok: true, value: body });
+    }
+    if (url === API + '/appearance') return jsonResponse({ ok: true, value: base });
+    if (url === API + '/fonts') return jsonResponse({ ok: true, value: { installed: [], uploaded: [] } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('AppearanceSettings', {});
+  await root.settle();
+  let editor = findComponent(root.tree, 'BannerEditor');
+  assert.ok(editor);
+  editor.props.onPatch({ height: -5 });
+  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  await flushImmediate(8);
+  await root.settle();
+  editor = findComponent(root.tree, 'BannerEditor');
+  assert.ok(editor);
+  assert.equal(editor.props.banner.height, 28, 'UI 应显示服务端夹取后的 28');
+  editor.props.onPatch({ text: '新文案' });
+  root.unmount();
+  await flushImmediate();
+  const posts = harness.calls.filter((call) => call.url === API + '/appearance' && call.init && call.init.method === 'POST');
+  const last = JSON.parse(String(posts[posts.length - 1].init.body));
+  assert.equal(last.banner.height, 28, '后续保存基于夹取后的 draft');
+  assert.equal(last.banner.text, '新文案');
+});
+
+test('外观旧保存响应晚到时不覆盖更新的编辑', async () => {
+  const harness = createClientHarness();
+  const base = structuredClone(DEFAULT_APPEARANCE);
+  let releaseFirst: ((payload: Json) => void) | null = null;
+  let postCount = 0;
+  harness.setResponder((url, init) => {
+    if (url === API + '/appearance' && init && init.method === 'POST') {
+      postCount += 1;
+      const body = JSON.parse(String(init.body));
+      if (postCount === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = (value: Json) => resolve({ json: () => Promise.resolve({ ok: true, value }) });
+        });
+      }
+      return jsonResponse({ ok: true, value: body });
+    }
+    if (url === API + '/appearance') return jsonResponse({ ok: true, value: base });
+    if (url === API + '/fonts') return jsonResponse({ ok: true, value: { installed: [], uploaded: [] } });
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('AppearanceSettings', {});
+  await root.settle();
+  let editor = findComponent(root.tree, 'BannerEditor');
+  assert.ok(editor);
+  editor.props.onPatch({ height: 44 });
+  await new Promise<void>((resolve) => setTimeout(resolve, 450));
+  assert.equal(typeof releaseFirst, 'function', '第一个保存请求已发出');
+  editor.props.onPatch({ height: 50 });
+  await root.settle();
+  const stale = structuredClone(base);
+  stale.banner.height = 28;
+  releaseFirst!(stale);
+  await flushImmediate(8);
+  await root.settle();
+  editor = findComponent(root.tree, 'BannerEditor');
+  assert.ok(editor);
+  assert.equal(editor.props.banner.height, 50, '较新的编辑不能被旧响应覆盖');
+  root.unmount();
+  await flushImmediate();
+  const posts = harness.calls.filter((call) => call.url === API + '/appearance' && call.init && call.init.method === 'POST');
+  assert.equal(JSON.parse(String(posts[posts.length - 1].init.body)).banner.height, 50);
+});
+
+test('按应用面板改模式或感知时保留已有 maxMode', async () => {
+  const harness = createClientHarness();
+  const saved: Json[] = [];
+  harness.setResponder((url, init) => {
+    if (url.startsWith(API + '/apps')) {
+      return jsonResponse({
+        ok: true,
+        value: {
+          windows: [{ hwnd: 1, exe: 'Weixin.exe', title: '微信', minimized: false, width: 800, height: 600 }],
+          policies: { version: 1, apps: [{ match: 'exe:Weixin.exe', label: '微信', mode: 'background', maxMode: 'background', perception: 'uia' }] },
+        },
+      });
+    }
+    if (url === API + '/policies' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      saved.push(body);
+      return jsonResponse({ ok: true, value: body });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  });
+  const root = harness.mountNamed('PerAppPanel', {});
+  await root.settle();
+  const card = findAll(root.tree, (el) => el.type === 'button' && el.props && el.props.title === '微信');
+  assert.equal(card.length, 1, '窗口卡片应存在');
+  card[0].props.onClick();
+  await root.settle();
+  const modeButton = findAll(root.tree, (el) => el.type === 'button' && textOf(el) === '只能前台');
+  assert.equal(modeButton.length, 1, '模式按钮应存在');
+  modeButton[0].props.onClick();
+  await flushImmediate(8);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].apps[0].mode, 'foreground');
+  assert.equal(saved[0].apps[0].maxMode, 'background', '改模式时保留 maxMode');
+  assert.equal(saved[0].apps[0].perception, 'uia');
+  await root.settle();
+  const perceptionButton = findAll(root.tree, (el) => el.type === 'button' && textOf(el) === '截图');
+  assert.equal(perceptionButton.length, 1, '感知按钮应存在');
+  perceptionButton[0].props.onClick();
+  await flushImmediate(8);
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].apps[0].mode, 'foreground');
+  assert.equal(saved[1].apps[0].maxMode, 'background', '改感知时保留 maxMode');
+  assert.equal(saved[1].apps[0].perception, 'screen');
 });

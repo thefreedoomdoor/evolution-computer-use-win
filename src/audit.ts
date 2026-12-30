@@ -113,14 +113,14 @@ function concealText(text: string | undefined): string {
   return `‹已隐去 ${[...text].length} 字›`;
 }
 
-/** Tools whose successful result carries page/control/message content: the log keeps a marker instead of the text. */
-const CONTENT_TOOLS = new Set(['page_read', 'page_eval', 'inbox_read', 'procedure_run']);
+/** Tools whose result carries page/control/message content, success or failure: the log keeps a marker instead of the text. */
+const CONTENT_TOOLS = new Set(['page_read', 'page_delta', 'page_batch', 'page_eval', 'inbox_read', 'procedure_run']);
 
 /** A read of a page, the inbox, the clipboard, UIA text, or procedure values carries content; the audit keeps the fact, not it. */
 function concealResult(tool: string, action: string, result: string, ok: boolean): string {
   if (!result) return result;
   const isSensitiveAction = tool === 'desktop' && (action === 'clipboard' || (action === 'uia' && ok));
-  const isSensitiveTool = CONTENT_TOOLS.has(tool) && (tool !== 'procedure_run' || ok);
+  const isSensitiveTool = CONTENT_TOOLS.has(tool);
   if (isSensitiveTool || isSensitiveAction) {
     return `‹内容已隐去 ${[...result].length} 字，不入审计›`;
   }
@@ -686,9 +686,11 @@ export function createAudit(options: AuditOptions = {}): Audit {
         ].filter(Boolean);
         const tagText = tags.length ? `[${tags.join(' · ')}]` : '';
         const concealed = concealResult(entry.tool, entry.action, entry.result, entry.ok === true);
-        const result = tagText && !concealed.startsWith('‹内容已隐去')
-          ? `${tagText}${concealed ? ` ${concealed}` : ''}`
-          : concealed;
+        // procedure_run keeps its error-code / duration tags even when the payload is concealed: the step outcome
+        // stays debuggable without persisting page text.
+        const result = concealed.startsWith('‹内容已隐去')
+          ? (entry.tool === 'procedure_run' && tagText ? `${tagText} ${concealed}` : concealed)
+          : (tagText ? `${tagText}${concealed ? ` ${concealed}` : ''}` : concealed);
         const { session, turn } = identity();
         const record: AuditRecord = {
           at: localIso(at), session, turn, tool: entry.tool, action: entry.action, app: entry.app,

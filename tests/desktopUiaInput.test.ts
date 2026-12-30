@@ -308,3 +308,24 @@ test('getText and wait still need a ref', async () => {
   await assert.rejects(s.desktop.act({ action: 'uia', op: 'getText' }), /uia 操作要给 ref/);
   await assert.rejects(s.desktop.act({ action: 'uia', op: 'wait' }), /uia 操作要给 ref/);
 });
+test('a foreground change reported by the helper is a failure, never a warning', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: args => ({ uia: { op: String(args.op), ref: String(args.ref), name: '项目一', role: 'ListItem', patterns: ['SelectionItem'], gone: false, focusStolen: true } }),
+  }));
+  await assert.rejects(s.desktop.act({ action: 'uia', op: 'select', ref: '3' }), (error: unknown) => {
+    assert.equal((error as Error).message, 'uia 操作改变了前台窗口，可能抢了用户焦点；后台模式不允许，已按失败处理。这一步可能已部分生效，先 desktop shot 确认；改用前台模式（先征得用户同意）或后台 click/type。');
+    return true;
+  });
+});
+
+test('a helper refusal to run an unsafe uia op is surfaced as 没做成 without being retried', async () => {
+  const s = await opened(setup([TERMINAL, WECHAT], {
+    uia: () => { throw new Error('控件「项目一」的 expand 没有后台安全的替代方式（ExpandCollapsePattern.Expand 可能把窗口顶到前台），后台模式拒绝执行；改用前台模式（先征得用户同意并过 L3 授权），或改用 desktop 的 click / press 等后台动作。'); },
+  }));
+  const before = s.ops().filter(op => op === 'uia').length;
+  await assert.rejects(s.desktop.act({ action: 'uia', op: 'expand', ref: '5' }), (error: unknown) => {
+    assert.equal((error as Error).message, '没做成：控件「项目一」的 expand 没有后台安全的替代方式（ExpandCollapsePattern.Expand 可能把窗口顶到前台），后台模式拒绝执行；改用前台模式（先征得用户同意并过 L3 授权），或改用 desktop 的 click / press 等后台动作。');
+    return true;
+  });
+  assert.equal(s.ops().filter(op => op === 'uia').length, before + 1, 'the refusal is not retried and nothing else is sent');
+});

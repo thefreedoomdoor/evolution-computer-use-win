@@ -451,6 +451,32 @@ export function enumerateAutostartEntries(deps: StartupGuardDeps = {}): Autostar
   return scanAutostart(defaultRunStartupGuardScript({ action: 'enumerate' }, deps.timeoutMs) as unknown as AutostartRawSnapshot);
 }
 
+/** 把看护 watch 的 stdout 转成给用户看的日志行；不是 JSON 就如实给出原文。 */
+export function formatStartupGuardWatchLogs(stdout: string): string[] {
+  const trimmed = String(stdout ?? '').trim();
+  if (trimmed === '') return [];
+  try {
+    const result = JSON.parse(trimmed) as {
+      killed?: Array<{ name?: string; pid?: number }>;
+      failed?: Array<{ name?: string; pid?: number; error?: string }>;
+      skipped?: Array<{ id?: string; reason?: string }>;
+    };
+    const lines: string[] = [];
+    if (Array.isArray(result.killed) && result.killed.length > 0) {
+      lines.push('子会话启动项看护已清理：' + result.killed.map((item) => String(item.name ?? '') + '(' + String(item.pid ?? '') + ')').join('、'));
+    }
+    if (Array.isArray(result.failed) && result.failed.length > 0) {
+      lines.push('子会话启动项看护清理失败：' + result.failed.map((item) => String(item.name ?? '') + '(' + String(item.pid ?? '') + '): ' + String(item.error ?? '')).join('；'));
+    }
+    if (Array.isArray(result.skipped) && result.skipped.length > 0) {
+      lines.push('子会话启动项看护已跳过：' + result.skipped.map((item) => String(item.id ?? '') + '(' + String(item.reason ?? '') + ')').join('、'));
+    }
+    return lines;
+  } catch {
+    return [trimmed.slice(0, 2000)];
+  }
+}
+
 function defaultStartSessionStartupGuard(request: SessionStartupGuardStartRequest, onLog?: (line: string) => void): SessionStartupGuardHandle {
   const payload = Buffer.from(JSON.stringify({ targets: request.targets }), 'utf8').toString('base64');
   const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STARTUP_GUARD_SCRIPT_PATH, '-Action', 'watch', '-SessionId', String(request.sessionId), '-WindowMs', String(request.windowMs), '-PollMs', String(request.pollMs), '-PayloadBase64', payload];
@@ -463,18 +489,7 @@ function defaultStartSessionStartupGuard(request: SessionStartupGuardStartReques
     child.stderr?.on('data', (chunk: unknown) => { const text = String(chunk).trim(); if (text) onLog?.(text.slice(0, 4000)); });
     child.on('error', (error: Error) => { onLog?.('启动子会话启动项看护失败：' + error.message); });
     child.on('exit', () => {
-      const trimmed = out.trim();
-      if (trimmed === '') return;
-      try {
-        const result = JSON.parse(trimmed) as { killed?: Array<{ name?: string; pid?: number }>; skipped?: Array<{ id?: string; reason?: string }> };
-        if (Array.isArray(result.killed) && result.killed.length > 0) {
-          onLog?.('子会话启动项看护已清理：' + result.killed.map((item) => String(item.name ?? '') + '(' + String(item.pid ?? '') + ')').join('、'));
-        }
-        if (Array.isArray(result.skipped) && result.skipped.length > 0) {
-          const skipped = result.skipped.map((item) => String(item.id ?? '') + '(' + String(item.reason ?? '') + ')').join('、');
-          onLog?.('子会话启动项看护已跳过：' + skipped);
-        }
-      } catch { onLog?.(trimmed.slice(0, 2000)); }
+      for (const line of formatStartupGuardWatchLogs(out)) onLog?.(line);
     });
     child.unref?.();
   } catch (error) {

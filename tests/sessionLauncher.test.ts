@@ -31,6 +31,7 @@ import {
   type SessionLaunchResult,
   type SessionLaunchTier,
 } from '../src/desktop/sessionLauncher.ts';
+import { createReadableSessionPipe } from '../src/computer.ts';
 
 const SCRIPT_PATH = fileURLToPath(new URL('../scripts/child-session-launch.ps1', import.meta.url));
 const SCRIPT_SOURCE = readFileSync(SCRIPT_PATH, 'utf8');
@@ -175,6 +176,14 @@ test('child-session-launch.ps1: the hello key is handed over a SYSTEM/Administra
   assert.equal(SCRIPT_SOURCE.includes('PipeAccessRights]::FullControl'), true);
   assert.equal(SCRIPT_SOURCE.includes('NamedPipeServerStream'), true);
   assert.equal(SCRIPT_SOURCE.includes('NamedPipeClientStream'), true);
+  assert.equal(/\$handoffPipe\s*=/.test(SCRIPT_SOURCE), false);
+  const writeIdx = SCRIPT_SOURCE.indexOf('$handoffServer.Write($handoffBytes, 0, $handoffBytes.Length)');
+  const drainIdx = SCRIPT_SOURCE.indexOf('[EvolutionCuHandoff.PipeClientGuard]::WaitDrain($handoffServer, 5000)', writeIdx);
+  const disconnectIdx = SCRIPT_SOURCE.indexOf('$handoffServer.Disconnect()', writeIdx);
+  assert.equal(writeIdx > 0 && drainIdx > writeIdx && disconnectIdx > drainIdx, true);
+  assert.equal(SCRIPT_SOURCE.includes('public static bool WaitDrain(System.IO.Pipes.NamedPipeServerStream pipe, int timeoutMs)'), true);
+  assert.equal(SCRIPT_SOURCE.includes('handoff pipe drain timed out'), true);
+  assert.equal(SCRIPT_SOURCE.includes("client_guard="), true);
 });
 
 test('child-session-launch.ps1: the staging directory is verified by owner, protected DACL, reparse point and a pinned script hash', () => {
@@ -351,6 +360,59 @@ test('named pipe: waitForHello times out with the exact hello-timeout message', 
     return true;
   });
   pipe.close();
+});
+
+test('readable session pipe: close() before hello rejects waitForHello with the closed message', { skip: WINDOWS_ONLY }, async () => {
+  const pipe = createReadableSessionPipe();
+  const pending = pipe.waitForHello(5000);
+  pipe.close();
+  await assert.rejects(pending, (error: unknown) => {
+    assert.equal((error as Error).message, '子会话命名管道已关闭。');
+    return true;
+  });
+  pipe.close();
+});
+
+test('readable session pipe: close() after handshake keeps the handed-over link usable', { skip: WINDOWS_ONLY }, async () => {
+  const pipe = createReadableSessionPipe();
+  const pending = pipe.waitForHello(5000);
+  const socket = await connectPipe(pipe.path);
+  socket.write(JSON.stringify({ hello: pipe.helloKey }) + '\n');
+  const link = await pending;
+  pipe.close();
+  const received = new Promise<string>((resolve) => socket.once('data', (chunk) => resolve(String(chunk))));
+  link.write('{"id":7}\n');
+  assert.equal(await received, '{"id":7}\n');
+  link.end();
+});
+
+test('deliverSessionHelper: the success path closes the pipe but keeps the real readable link alive', { skip: WINDOWS_ONLY }, async () => {
+  const pipe = createReadableSessionPipe();
+  const opened: { socket: Socket | null } = { socket: null };
+  const result = await deliverSessionHelper(
+    { sessionId: 42, helperPath: 'C:\\x\\win32.ps1', stageDir: 'C:\\stage', timeoutMs: 5000, helloTimeoutMs: 5000 },
+    {
+      createPipe: () => pipe,
+      runLauncher: async () => {
+        opened.socket = await connectPipe(pipe.path);
+        opened.socket.write(JSON.stringify({ hello: pipe.helloKey }) + '\n');
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, tier: 'direct', elevated: false, pid: 321, errorCode: 0, message: 'launched', attempts: [] }) + '\n',
+          stderr: '',
+        };
+      },
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.ok(opened.socket);
+  assert.ok(result.link);
+  const socket = opened.socket;
+  const received = new Promise<string>((resolve) => socket.once('data', (chunk) => resolve(String(chunk))));
+  result.link.write('{"id":9}\n');
+  assert.equal(await received, '{"id":9}\n');
+  socket.destroy();
+  result.link.end();
 });
 
 // --- deliverSessionHelper: validation, success, rejection paths -------------

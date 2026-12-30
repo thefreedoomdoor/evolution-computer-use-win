@@ -2,12 +2,12 @@ import { dirname } from 'node:path';
 import { errorText, type Faults } from '../shared/faults.ts';
 import { createQueue } from '../shared/queue.ts';
 import { closeTarget, connectCdp, newTarget, pageTargets, windowIdsForTargets, type Cdp, type Target } from './cdp.ts';
-import { findBrowser, launchBrowser, runningPort } from './edge.ts';
+import { findBrowser, launchBrowser, runningPort, type SystemLaunchArgs } from './edge.ts';
 import { createPage, type Page } from './page.ts';
 import { clearBrowserRuntimeModeFile, effectiveHeadedMode, headedRuntimeStatus, readBrowserRuntimeModeFile, writeBrowserRuntimeModeFile } from './headed.ts';
 import {
-  BrowserRuntimeError, MAX_TABS, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, launchBundledBrowser, readBrowserPolicy, runtimeStatus, verifyBundledRuntime,
-  type BrowserRuntimeCode, type BundledRuntimeInfo, type RuntimeStatus,
+  BrowserRuntimeError, DEFAULT_TASK_TIMEOUT_MS, MAX_TABS, cleanupOrphanRuntime, cleanupRuntimeData, configureBrowserPolicy, launchBundledBrowser, readBrowserPolicy, runtimeStatus, verifyBundledRuntime,
+  type BrowserRuntimeCode, type BrowserRuntimePolicy, type BundledRuntimeInfo, type RuntimeStatus,
 } from './runtime.ts';
 
 export interface BrowserStatus {
@@ -29,7 +29,7 @@ export interface BrowserDeps {
   /** Data directory holding optional headed Chromium and `browser-ui.json`; defaults to `dirname(profileDir)`. */
   dataDir?: string;
   /** Test/embedding hooks: when supplied, the historical provider path is used. Production uses the bundled runtime. */
-  find?: () => string | undefined; running?: (profileDir: string) => Promise<number>; launch?: (binary: string, profileDir: string) => Promise<number>;
+  find?: () => string | undefined; running?: (profileDir: string) => Promise<number>; launch?: (binary: string, profileDir: string, options?: SystemLaunchArgs) => Promise<number>;
   targets?: (port: number) => Promise<Target[]>; open?: (port: number) => Promise<Target>; close?: (port: number, id: string) => Promise<void>; connect?: (url: string) => Promise<Cdp>;
   /** Which OS window each page target is in, via Browser.getWindowForTarget; best-effort, may return an empty map. */
   windowIds?: (port: number, ids: string[]) => Promise<Map<string, number>>;
@@ -50,10 +50,10 @@ export function createBrowser(deps: BrowserDeps) {
   const dataDir = deps.dataDir ?? dirname(deps.profileDir);
   const find = deps.find ?? (() => findBrowser());
   const running = deps.running ?? runningPort;
-  const fallbackLaunch = deps.launch ?? launchBrowser;
   const targets = deps.targets ?? pageTargets, open = deps.open ?? (port => newTarget(port)), close = deps.close ?? closeTarget, connect = deps.connect ?? (url => connectCdp(url));
   const windowIds = deps.windowIds ?? ((port, ids) => windowIdsForTargets(port, ids, deps.connect ?? (url => connectCdp(url))));
-  const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? readBrowserPolicy().taskTimeoutMs, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
+  // The policy is read lazily: a malformed proxy variable must fail the call that uses the browser, not host startup.
+  const queue = createQueue('浏览器', { limit: 8, timeoutMs: deps.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS, timeoutMessage: '浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定' });
   let main: { cdp: Cdp; page: Page; id: string } | undefined;
   let generation = 0;
   let runtimeInfo: BundledRuntimeInfo | undefined;
@@ -75,16 +75,32 @@ export function createBrowser(deps: BrowserDeps) {
   function fallbackAllowed(): boolean {
     return deps.allowSystemFallback ?? process.env['EVOCU_BROWSER_ALLOW_SYSTEM'] === '1';
   }
+  /** System browsers obey the same policy as the bundled runtime: headless/proxy/cert flags and no downloads. */
+  function systemLauncher(policy: BrowserRuntimePolicy): (binary: string, profileDir: string) => Promise<number> {
+    const configure = deps.runtime?.configure ?? configureBrowserPolicy;
+    if (deps.launch) {
+      return async (binary, profileDir) => {
+        const port = await deps.launch!(binary, profileDir, { headless: policy.headless, proxy: policy.proxy, ignoreCertificateErrors: policy.ignoreCertificateErrors });
+        try { await configure(port); }
+        catch (error) {
+          throw error instanceof BrowserRuntimeError ? error : new BrowserRuntimeError('BROWSER_POLICY_FAILED', `系统浏览器策略设置失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+        return port;
+      };
+    }
+    return (binary, profileDir) => launchBrowser(binary, profileDir, { policy, configure });
+  }
   async function provider(): Promise<{ binary: string; headed: boolean; launch: (binary: string, profileDir: string) => Promise<number> }> {
+    const policy = readBrowserPolicy();
     if (injected) {
       const binary = find();
       if (!binary) throw new Error('这台电脑上找不到 Edge 或 Chrome');
       source = 'system';
-      return { binary, headed: false, launch: fallbackLaunch };
+      return { binary, headed: false, launch: systemLauncher(policy) };
     }
     const launchWithMode = (headed: boolean) => deps.runtime?.launch
       ? (binary: string, profileDir: string) => deps.runtime!.launch!(binary, profileDir, { headless: !headed })
-      : (binary: string, profileDir: string) => launchBundledBrowser(binary, profileDir, { headless: !headed, configure: deps.runtime?.configure ?? configureBrowserPolicy });
+      : (binary: string, profileDir: string) => launchBundledBrowser(binary, profileDir, { headless: !headed, policy, configure: deps.runtime?.configure ?? configureBrowserPolicy });
     const want = desiredHeadedBinary();
     if (want.headed && want.binary) {
       source = 'bundled';
@@ -108,12 +124,13 @@ export function createBrowser(deps: BrowserDeps) {
     }
     if (fallbackAllowed()) {
       const binary = find();
-      if (binary) { source = 'system'; return { binary, headed: false, launch: fallbackLaunch }; }
+      if (binary) { source = 'system'; return { binary, headed: false, launch: systemLauncher(policy) }; }
     }
     const code = status.code ?? 'BROWSER_RUNTIME_MISSING';
     throw new BrowserRuntimeError(code, `${status.detail ?? '内置 Chromium 运行时不可用'}${status.hint ? `；修复：${status.hint}` : ''}`);
   }
   async function port(forceFresh = false): Promise<number> {
+    readBrowserPolicy();
     const want = desiredHeadedBinary();
     const adopted = forceFresh ? 0 : await running(deps.profileDir);
     if (adopted) {
@@ -175,6 +192,7 @@ export function createBrowser(deps: BrowserDeps) {
     return main.page;
   }
   async function mainPage(): Promise<Page> {
+    readBrowserPolicy();
     if (main && !main.cdp.closed) {
       if (!injected && activeHeaded !== undefined && desiredHeadedBinary().headed !== activeHeaded) {
         dropMain();
@@ -212,6 +230,7 @@ export function createBrowser(deps: BrowserDeps) {
     }, dropMain);
   }
   async function closePage(id?: string): Promise<{ closed: boolean; id: string | null }> {
+    readBrowserPolicy();
     if (queue.stopped) return { closed: false, id: id ?? null };
     return inQueue(async () => {
       const alive = await running(deps.profileDir).catch(() => 0);
@@ -296,6 +315,15 @@ export function createBrowser(deps: BrowserDeps) {
       source = null;
     },
     status(): BrowserStatus {
+      try { readBrowserPolicy(); }
+      catch (error) {
+        return {
+          state: 'missing', binary: null, source: 'bundled',
+          code: error instanceof BrowserRuntimeError ? error.code : 'BROWSER_POLICY_INVALID',
+          detail: errorText(error).replace(/^\[[A-Z_]+\]\s*/, ''),
+          hint: '检查浏览器代理环境变量（EVOCU_BROWSER_PROXY / HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）：只接受 http://、https://、socks4:// 或 socks5:// 地址。',
+        };
+      }
       if (injected) {
         const binary = find() ?? null;
         return { state: !binary ? 'missing' : main && !main.cdp.closed ? 'running' : 'stopped', binary, source: 'system', version: null };

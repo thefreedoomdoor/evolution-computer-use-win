@@ -21,9 +21,7 @@ jobs:
         run: npm run typecheck
       - name: build
         run: npm run build
-      # The full suite drives real windows/UIA on some cases; a headless CI runner may lack an
-      # interactive desktop, so failures here are reported but do not fail the hard gate above.
-      # Run `npm test` locally on Windows for the authoritative 390+/0/2 result.
-      - name: test (advisory)
-        continue-on-error: true
+      # Full suite is a blocking gate. The 2 live cases skip unless ECU_EDGE_TEST / ECU_DESKTOP_TEST
+      # are set; everything else runs on the Windows runner (baseline: 1,151 tests / 1,149 pass / 2 skipped).
+      - name: test
         run: npm test

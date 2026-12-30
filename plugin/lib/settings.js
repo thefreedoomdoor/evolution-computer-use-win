@@ -85,6 +85,7 @@ export const DEFAULT_APPEARANCE = {
     },
   },
   auditLog: { enabled: true, screenshots: true, retentionDays: 7, maxScreenshotsMB: 500, maxEntries: 5000, maxLogMB: 200 },
+  pip: { enabled: false, width: 280, height: 170, opacity: 92, position: 'bottom-right' },
 };
 
 const isObj = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -240,6 +241,18 @@ function auditLog(value) {
   };
 }
 
+/** 悬浮小窗（pip）与服务器 src/appearance.ts 的 pip() 一一对应。 */
+function pip(value) {
+  const raw = obj(value), base = DEFAULT_APPEARANCE.pip;
+  return {
+    enabled: flag(raw.enabled, base.enabled),
+    width: int(raw.width, base.width, 160, 640),
+    height: int(raw.height, base.height, 100, 420),
+    opacity: int(raw.opacity, base.opacity, 20, 100),
+    position: oneOf(raw.position, ['top-left', 'top-right', 'bottom-left', 'bottom-right'], base.position),
+  };
+}
+
 /** 缺键、错类型、越界一律回默认并夹到范围内；返回完整、可直接写盘的对象。 */
 export function parseAppearance(value) {
   const raw = obj(value);
@@ -249,6 +262,7 @@ export function parseAppearance(value) {
     audit: audit(raw.audit),
     thought: thought(raw.thought),
     auditLog: auditLog(raw.auditLog),
+    pip: pip(raw.pip),
   };
 }
 
@@ -356,6 +370,7 @@ export function parsePolicies(value) {
     const key = kind + ':' + target.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    const maxMode = POLICY_MODES.includes(item.maxMode) ? item.maxMode : undefined;
     const perception = POLICY_PERCEPTIONS.includes(item.perception) ? item.perception : undefined;
     result.push({
       match: kind + ':' + target,
@@ -364,6 +379,7 @@ export function parsePolicies(value) {
           ? item.label.trim().slice(0, 120)
           : target,
       mode: item.mode,
+      ...(maxMode ? { maxMode } : {}),
       ...(perception ? { perception } : {}),
     });
   }
@@ -373,6 +389,24 @@ export function parsePolicies(value) {
 /** 文件形状（version 固定 1）。 */
 export function normalizePolicies(value) {
   return { version: 1, apps: parsePolicies(value) };
+}
+
+/**
+ * 设置页保存整份策略时，客户端没带 maxMode 的同一 match 条目从旧文件补回上限，
+ * 避免旧版设置页/未编辑上限的条目把用户手写的 maxMode 清掉。
+ */
+export function preservePolicyMaxMode(incoming, existing) {
+  const kept = new Map();
+  for (const item of parsePolicies(existing)) {
+    if (item.maxMode) kept.set(item.match.toLowerCase(), item.maxMode);
+  }
+  return normalizePolicies({
+    apps: parsePolicies(incoming).map((item) => {
+      if (item.maxMode) return item;
+      const maxMode = kept.get(item.match.toLowerCase());
+      return maxMode ? { ...item, maxMode } : item;
+    }),
+  });
 }
 
 /**
@@ -394,6 +428,9 @@ export function validatePoliciesPayload(body) {
     if (slash <= 0 || !target) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 需要 exe:/app:/title: 前缀' };
     if (!POLICY_KINDS.includes(kind)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 match 前缀只能是 exe:/app:/title:' };
     if (!POLICY_MODES.includes(item.mode)) return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 mode 只能是 foreground、background 或 session' };
+    if (item.maxMode !== undefined && item.maxMode !== null && !POLICY_MODES.includes(item.maxMode)) {
+      return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 maxMode 只能是 foreground、background 或 session（或留空）' };
+    }
     if (item.perception !== undefined && item.perception !== null && !POLICY_PERCEPTIONS.includes(item.perception)) {
       return { ok: false, message: '第 ' + (index + 1) + ' 条策略的 perception 只能是 uia/screen/browser（或留空）' };
     }

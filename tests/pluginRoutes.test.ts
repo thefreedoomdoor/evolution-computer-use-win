@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 // 纯 JS 插件模块，无 .d.ts；运行时没问题，tsc 需要个提示。
@@ -167,4 +167,97 @@ test('a desktop mode saved from the settings page survives the next start even t
   assert.equal(startupDesktopMode(dataDir, 'background'), 'session', 'the next DSH start uses the saved mode, not its --desktop background default');
   const read = await call(route(api, '/read'), { method: 'GET' });
   assert.equal(read.json?.value?.desktopMode, 'session', 're-entering the settings page shows the saved mode');
+});
+
+test('GET /policies 读出并保留 maxMode，POST 缺省 maxMode 时按 match 从旧文件补回', async () => {
+  const dir = temp();
+  writeFileSync(join(dir, 'app-policies.json'), JSON.stringify({ apps: [
+    { match: 'exe:Weixin.exe', label: '微信', mode: 'foreground', maxMode: 'background' },
+    { match: 'exe:old.exe', label: '旧', mode: 'background', maxMode: 'foreground' },
+  ] }), 'utf8');
+  const api = createSettingsApi({ dataDir: dir });
+  const read = await call(route(api, '/policies'), { method: 'GET', headers: {} });
+  assert.equal(read.status, 200);
+  assert.equal(read.json?.value?.apps?.[0]?.maxMode, 'background');
+  assert.equal(read.json?.value?.apps?.[1]?.maxMode, 'foreground');
+  const saved = await call(route(api, '/policies'), {
+    method: 'POST', headers: {},
+    body: { version: 1, apps: [{ match: 'exe:weixin.exe', label: '微信', mode: 'session' }] },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json?.value?.apps?.length, 1);
+  assert.equal(saved.json?.value?.apps?.[0]?.mode, 'session');
+  assert.equal(saved.json?.value?.apps?.[0]?.maxMode, 'background');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'app-policies.json'), 'utf8')).apps[0].maxMode, 'background');
+  const after = await call(route(api, '/policies'), { method: 'GET', headers: {} });
+  assert.equal(after.json?.value?.apps?.[0]?.maxMode, 'background');
+});
+
+test('POST /policies 接受显式 maxMode，非法 maxMode 被 400 拒绝并给精确文案', async () => {
+  const dir = temp();
+  writeFileSync(join(dir, 'app-policies.json'), JSON.stringify({ apps: [
+    { match: 'exe:Weixin.exe', label: '微信', mode: 'foreground', maxMode: 'background' },
+  ] }), 'utf8');
+  const api = createSettingsApi({ dataDir: dir });
+  const ok = await call(route(api, '/policies'), {
+    method: 'POST', headers: {},
+    body: { version: 1, apps: [{ match: 'exe:Weixin.exe', label: '微信', mode: 'foreground', maxMode: 'foreground' }] },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json?.value?.apps?.[0]?.maxMode, 'foreground');
+  const bad = await call(route(api, '/policies'), {
+    method: 'POST', headers: {},
+    body: { version: 1, apps: [{ match: 'exe:Weixin.exe', label: '微信', mode: 'foreground', maxMode: 'root' }] },
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json?.message, '第 1 条策略的 maxMode 只能是 foreground、background 或 session（或留空）');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'app-policies.json'), 'utf8')).apps[0].maxMode, 'foreground', '被拒的请求不写盘');
+});
+
+test('GET /appearance 返回 pip 默认值，POST 局部补丁保留 pip 并夹取越界值', async () => {
+  const api = createSettingsApi({ dataDir: temp() });
+  const initial = await call(route(api, '/appearance'), { method: 'GET', headers: {} });
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.json?.value?.pip, { enabled: false, width: 280, height: 170, opacity: 92, position: 'bottom-right' });
+  const enable = await call(route(api, '/appearance'), {
+    method: 'POST', headers: {},
+    body: { pip: { enabled: true, width: 400, height: 200, opacity: 80, position: 'top-left' } },
+  });
+  assert.equal(enable.status, 200);
+  assert.deepEqual(enable.json?.value?.pip, { enabled: true, width: 400, height: 200, opacity: 80, position: 'top-left' });
+  const patchBanner = await call(route(api, '/appearance'), {
+    method: 'POST', headers: {},
+    body: { banner: { text: '处理中 {app}' } },
+  });
+  assert.equal(patchBanner.status, 200);
+  assert.deepEqual(patchBanner.json?.value?.pip, { enabled: true, width: 400, height: 200, opacity: 80, position: 'top-left' });
+  assert.equal(patchBanner.json?.value?.banner?.text, '处理中 {app}');
+  const clamped = await call(route(api, '/appearance'), {
+    method: 'POST', headers: {},
+    body: { pip: { enabled: true, width: 9999, height: 15, opacity: 5, position: 'center' } },
+  });
+  assert.equal(clamped.status, 200);
+  assert.deepEqual(clamped.json?.value?.pip, { enabled: true, width: 640, height: 100, opacity: 20, position: 'bottom-right' });
+  const reloaded = await call(route(api, '/appearance'), { method: 'GET', headers: {} });
+  assert.deepEqual(reloaded.json?.value?.pip, { enabled: true, width: 640, height: 100, opacity: 20, position: 'bottom-right' });
+});
+
+test('跨站 GET /apps、/fonts、/foreground-sound/audio 被拒绝（不起子进程、不读用户文件）', async () => {
+  const api = createSettingsApi({ dataDir: temp() });
+  for (const path of ['/apps', '/fonts', '/foreground-sound/audio']) {
+    const reply = await call(route(api, path), { method: 'GET', url: path, headers: { 'sec-fetch-site': 'cross-site' } });
+    assert.equal(reply.status, 403, path + ' cross-site GET is rejected');
+    assert.equal(reply.json?.message, 'forbidden');
+  }
+});
+
+test('Origin 与 Host 不一致的 GET /apps 与 /fonts 也被拒绝', async () => {
+  const api = createSettingsApi({ dataDir: temp() });
+  for (const path of ['/apps', '/fonts']) {
+    const reply = await call(route(api, path), {
+      method: 'GET', url: path, headers: { origin: 'http://evil.example', host: '127.0.0.1:1234' },
+    });
+    assert.equal(reply.status, 403, path + ' cross-origin GET is rejected');
+    assert.equal(reply.json?.message, 'forbidden');
+  }
 });

@@ -12,11 +12,13 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { setDefaultResultOrder } from 'node:dns';
+import { appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+
+// Prefer IPv4: on VMs/NAT networks a broken IPv6 route makes fetch hang until the whole timeout.
+try { setDefaultResultOrder('ipv4first'); } catch { /* older Node: keep default */ }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -31,18 +33,21 @@ const ARCHIVE_SHA256 = '7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98be
 const ENTRY_SHA256 = '3447dd83b710b350a045daa0590ad126d1923840b6907d3e19b4965982e20c41';
 const VERSION_DIR = join(VENDOR_ROOT, `win64-${VERSION}`);
 const ENTRY_PATH = join(VERSION_DIR, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
-const ENTRY_RELATIVE = relative(VENDOR_ROOT, ENTRY_PATH).split(sep).join('/');
+const ENTRY_REL = relative(VENDOR_ROOT, ENTRY_PATH).split(sep).join('/');
+const ENTRY_RELATIVE = ENTRY_REL;
 const MANIFEST_PATH = join(VENDOR_ROOT, 'manifest.json');
 const DEFAULT_ARCHIVE_PATH = join(REPO_ROOT, 'artifacts', 'chromium-download', ARCHIVE_NAME);
 const TRIM_NOTE = 'kept locales en-US.pak and zh-CN.pak only; removed hyphen-data and resources/accessibility';
 
 const HELP = [
-  'Usage: node scripts/fetch-chromium.mjs [--verify] [--force] [--zip <path>]',
+  'Usage: node scripts/fetch-chromium.mjs [--verify] [--force] [--zip <path>] [--remove]',
   '',
   '  (no flags)     use a local archive when present, otherwise download; verify SHA-256; extract; write manifest',
   '  --verify       verify vendor/chromium/manifest.json and the entry SHA-256 only',
   '  --force        re-download from the official URL and re-extract (alias --refetch; ignores any cached archive)',
   '  --zip <path>   use a specific local archive (SHA-256 is still checked)',
+  '  --remove       remove the installed runtime (vendor/chromium/win64-*) and the default download cache;',
+  '                 keeps manifest.json, LICENSE.headless_shell, NOTICE.md and SBOM.json',
   '',
   `Pinned: chromium-headless-shell ${VERSION} (${PLATFORM})`,
   `Source:  ${SOURCE_URL}`,
@@ -54,11 +59,12 @@ const HELP = [
 ].join('\n');
 
 function parseArgs(argv) {
-  const options = { verify: false, force: false, zip: undefined, help: false };
+  const options = { verify: false, force: false, zip: undefined, remove: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--verify') options.verify = true;
     else if (arg === '--force' || arg === '--refetch') options.force = true;
+    else if (arg === '--remove') options.remove = true;
     else if (arg === '--zip') {
       options.zip = argv[i + 1];
       if (!options.zip) throw new Error('--zip 需要一个路径');
@@ -108,20 +114,120 @@ function runPowerShell(script) {
   throw new Error(`需要 Windows PowerShell 的 .NET ZipFile 来解压（找不到 powershell.exe / pwsh）：${lastError ? lastError.message : ''}`);
 }
 
+const DOWNLOAD_STALL_MS = 30_000;
+const DOWNLOAD_ATTEMPTS = 3;
+let downloadLogFile = null;
+
+function dlog(message) {
+  try {
+    if (!downloadLogFile) return;
+    mkdirSync(dirname(downloadLogFile), { recursive: true });
+    appendFileSync(downloadLogFile, `[${new Date().toISOString()}] ${message}\n`);
+  } catch { /* best effort */ }
+}
+
+function timeoutAfter(ms, message) {
+  let timer = null;
+  const promise = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  promise.catch(() => {});
+  return { promise, cancel: () => { if (timer) clearTimeout(timer); } };
+}
+
+function writeChunk(stream, chunk) {
+  if (stream.write(chunk)) return Promise.resolve();
+  return new Promise((resolvePromise, reject) => {
+    const onDrain = () => { stream.off('error', onError); resolvePromise(); };
+    const onError = (error) => { stream.off('drain', onDrain); reject(error); };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
+  });
+}
+
+// Read the body with an explicit Promise.race timeout per read instead of relying on abort()
+// errors propagating through Readable.fromWeb(pipeline): on some VM/NAT networks the body
+// never yields a chunk and the abort error alone did not settle the pipeline.
+async function downloadOnce(partial) {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const connectWait = timeoutAfter(DOWNLOAD_STALL_MS, '连接 30 秒没有响应，已放弃本次尝试');
+  let response;
+  try {
+    const fetchPromise = fetch(SOURCE_URL, { signal: controller.signal });
+    fetchPromise.catch(() => {});
+    response = await Promise.race([fetchPromise, connectWait.promise]);
+  } finally {
+    connectWait.cancel();
+  }
+  dlog(`response ${response.status} after ${Date.now() - startedAt}ms`);
+  if (!response.ok || !response.body) throw new Error(`下载失败：HTTP ${response.status} ${response.statusText}`);
+  const reader = response.body.getReader();
+  const out = createWriteStream(partial);
+  let writeError = null;
+  out.on('error', (error) => { writeError = error; });
+  let bytes = 0;
+  let lastLogged = 0;
+  try {
+    for (;;) {
+      const readWait = timeoutAfter(DOWNLOAD_STALL_MS, '下载 30 秒没有新数据，已放弃本次尝试');
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      let result;
+      try {
+        result = await Promise.race([readPromise, readWait.promise]);
+      } finally {
+        readWait.cancel();
+      }
+      if (result.done) break;
+      const chunk = result.value;
+      if (chunk && chunk.length > 0) {
+        bytes += chunk.length;
+        await writeChunk(out, chunk);
+        if (writeError) throw writeError;
+        if (bytes - lastLogged >= 1024 * 1024) {
+          lastLogged = bytes;
+          dlog(`received ${bytes} bytes after ${Date.now() - startedAt}ms`);
+        }
+      }
+    }
+    await new Promise((resolvePromise, reject) => {
+      out.end((error) => (error ? reject(error) : resolvePromise()));
+    });
+    dlog(`attempt complete: ${bytes} bytes in ${Date.now() - startedAt}ms`);
+  } catch (error) {
+    try { out.destroy(); } catch { /* best effort */ }
+    try { await reader.cancel(); } catch { /* best effort */ }
+    try { controller.abort(); } catch { /* best effort */ }
+    dlog(`attempt failed after ${Date.now() - startedAt}ms at ${bytes} bytes: ${error && error.message ? error.message : error}`);
+    throw new Error(`${error && error.message ? error.message : error}（已接收 ${bytes} 字节）`);
+  }
+}
+
 async function downloadArchive(destination) {
   mkdirSync(dirname(destination), { recursive: true });
   const partial = `${destination}.partial-${process.pid}`;
+  downloadLogFile = join(dirname(destination), 'download.log');
+  dlog(`start ${SOURCE_URL} -> ${partial}`);
   console.log(`downloading ${SOURCE_URL}`);
-  try {
-    const response = await fetch(SOURCE_URL, { signal: AbortSignal.timeout(300_000) });
-    if (!response.ok || !response.body) throw new Error(`下载失败：HTTP ${response.status} ${response.statusText}`);
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(partial));
-    renameSync(partial, destination);
-  } catch (error) {
-    try { rmSync(partial, { force: true }); } catch { /* best effort */ }
-    throw error;
+  let lastError = null;
+  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+    dlog(`attempt ${attempt}/${DOWNLOAD_ATTEMPTS}`);
+    try {
+      await downloadOnce(partial);
+      renameSync(partial, destination);
+      dlog(`saved ${destination}`);
+      console.log(`saved ${destination}`);
+      return;
+    } catch (error) {
+      lastError = error;
+      dlog(`attempt ${attempt} error: ${lastError && lastError.message ? lastError.message : lastError}`);
+      try { rmSync(partial, { force: true }); } catch { /* best effort */ }
+      console.log(`download attempt ${attempt} failed: ${lastError && lastError.message ? lastError.message : lastError}`);
+      if (attempt < DOWNLOAD_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
   }
-  console.log(`saved ${destination}`);
+  throw lastError;
 }
 
 function findCachedArchive() {
@@ -130,6 +236,40 @@ function findCachedArchive() {
     if (candidate && candidate.trim() && existsSync(candidate)) return resolve(candidate);
   }
   return null;
+}
+
+function removeInstalled() {
+  const removed = [];
+  const failed = [];
+  const removeOne = (target) => {
+    try {
+      rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      removed.push(target);
+    } catch (error) {
+      failed.push({ target, message: error && error.message ? String(error.message) : String(error) });
+    }
+  };
+  let entries = [];
+  try {
+    entries = readdirSync(VENDOR_ROOT, { withFileTypes: true });
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') throw error;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.startsWith('win64-')) removeOne(join(VENDOR_ROOT, entry.name));
+  }
+  for (const candidate of [join(VENDOR_ROOT, ARCHIVE_NAME), DEFAULT_ARCHIVE_PATH]) {
+    if (existsSync(candidate)) removeOne(candidate);
+  }
+  if (failed.length > 0) {
+    throw new Error('内置浏览器文件可能正被运行中的 Chromium 占用，先关闭它再重试：' + failed.map((item) => item.target + '（' + item.message + '）').join('；'));
+  }
+  if (removed.length === 0) {
+    console.log(`nothing to remove: ${VERSION_DIR}`);
+    return;
+  }
+  for (const target of removed) console.log(`removed ${target}`);
+  console.log(`removed chromium-headless-shell ${VERSION} runtime and download cache`);
 }
 
 function extractArchive(archive, destination) {
@@ -145,7 +285,10 @@ function extractArchive(archive, destination) {
     `[System.IO.Compression.ZipFile]::ExtractToDirectory(${toWindowsQuote(archive)}, ${toWindowsQuote(destination)})`,
   ].join('; ');
   runPowerShell(script);
-  if (!existsSync(ENTRY_PATH)) throw new Error(`解压后没有找到入口：${ENTRY_PATH}`);
+  // The archive is extracted into a staging directory before it is renamed to VERSION_DIR,
+  // so a fresh install must look for the entry inside the destination, not at ENTRY_PATH.
+  const stagedEntry = join(destination, ENTRY_REL.slice(`win64-${VERSION}/`.length));
+  if (!existsSync(stagedEntry)) throw new Error(`解压后没有找到入口：${stagedEntry}`);
 }
 
 /** Keep the package small enough: en-US and zh-CN locales only, no hyphenation data, no accessibility resources. */
@@ -228,6 +371,11 @@ async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) { console.log(HELP); return; }
 
+  if (options.remove) {
+    removeInstalled();
+    return;
+  }
+
   if (options.verify) {
     const manifest = await verifyInstalled();
     console.log(`verify OK: ${manifest.name} ${manifest.version} (${manifest.platform})`);
@@ -289,7 +437,11 @@ async function main() {
   console.log(`manifest: ${MANIFEST_PATH}`);
 }
 
-main().catch((error) => {
-  console.error(`fetch-chromium: ${error.message}`);
-  process.exitCode = 1;
+main().then(() => {
+  // A timed-out fetch can leave an undici socket/handle pending; exit explicitly so a failed
+  // install never lingers as a stuck child process.
+  process.exit(0);
+}, (error) => {
+  console.error(`fetch-chromium: ${error && error.message ? error.message : error}`);
+  process.exit(1);
 });

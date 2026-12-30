@@ -7,6 +7,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { errorText } from './shared/faults.ts';
 
 export type PolicyMode = 'background' | 'session' | 'foreground';
 const POLICY_RANK: Record<PolicyMode, number> = { background: 1, session: 2, foreground: 3 };
@@ -93,19 +94,38 @@ export function parsePolicies(value: unknown): AppPolicy[] {
 }
 
 let cache: { path: string; stamp: number; value: AppPolicy[] } | undefined;
+let lastFault: { path: string; text: string } | undefined;
+
+/** Set when the policy file exists but cannot be read/parsed; cleared by the next successful read or when it disappears. */
+export function policiesFault(): string | undefined {
+  return lastFault?.text;
+}
 
 export function readAppPolicies(): AppPolicy[] {
   const file = policiesFile();
-  let stamp = 0;
+  let stamp: number | undefined;
   try { stamp = statSync(file).mtimeMs; } catch { /* absent: no overrides */ }
-  if (cache && cache.path === file && cache.stamp === stamp) return cache.value;
-  let value: AppPolicy[] = [];
-  if (stamp !== 0) {
-    try { value = parsePolicies(JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, ''))); }
-    catch { value = []; }
+  if (stamp === undefined) {
+    cache = { path: file, stamp: 0, value: [] };
+    lastFault = undefined;
+    return [];
   }
-  cache = { path: file, stamp, value };
-  return value;
+  if (cache && cache.path === file && cache.stamp === stamp) {
+    lastFault = undefined;
+    return cache.value;
+  }
+  try {
+    const value = parsePolicies(JSON.parse(readFileSync(file, 'utf8').replace(/^﻿/, '')));
+    cache = { path: file, stamp, value };
+    lastFault = undefined;
+    return value;
+  } catch (error) {
+    // A corrupt edit must not silently drop per-app rules (maxMode included): keep the last good value. The first
+    // read has none, so it stays conservatively empty. The failure is not cached, so the next read retries.
+    const good = cache && cache.path === file && cache.stamp !== 0 ? cache.value : undefined;
+    lastFault = { path: file, text: `应用策略文件读取失败，${good ? '沿用上一次生效的策略' : '暂按空策略处理'}（${file}）：${errorText(error)}` };
+    return good ?? [];
+  }
 }
 
 /** First matching policy for what the agent is about to touch. */
@@ -126,6 +146,7 @@ export function matchAppPolicy(policies: AppPolicy[], target: PolicyTarget): App
 
 export function forgetPolicies(): void {
   cache = undefined;
+  lastFault = undefined;
 }
 
 /** What the policies say to use for one target, reading the file as it stands now; nothing when no policy matches. */

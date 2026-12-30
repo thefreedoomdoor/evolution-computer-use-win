@@ -321,6 +321,21 @@ test('desktop primitives: displays, registry read, process kill, notify, waitfor
   await assert.rejects(s.desktop.act({ action: 'registry', hive: 'zzz', path: 'x' }), /hive/);
 });
 
+test('prockill refuses wildcard names before calling the helper and still kills exact names', async () => {
+  const s = setup(undefined, { prockill: (args: Args) => ({ killed: 1, name: String(args.name ?? '') }) });
+  for (const name of ['note*', 'note?', 'note[0]', ']note', '  note*  ']) {
+    await assert.rejects(s.desktop.act({ action: 'prockill', name }), (error: unknown) => {
+      assert.equal((error as Error).message, 'prockill 的 name 只能是精确的进程名，不能包含通配符 *、?、[ 或 ]');
+      return true;
+    });
+  }
+  assert.equal(s.ops().includes('prockill'), false, 'no wildcard request ever reaches the helper');
+  assert.equal((await s.desktop.act({ action: 'prockill', name: 'notepad' })).text, '已结束 1 个「notepad」进程。');
+  assert.deepEqual(s.calls.find(([op]) => op === 'prockill')![1], { name: 'notepad' });
+  assert.equal((await s.desktop.act({ action: 'prockill', name: 'notepad.exe' })).text, '已结束 1 个「notepad.exe」进程。', 'a literal .exe name is still a literal, not a pattern');
+  assert.deepEqual(s.calls.filter(([op]) => op === 'prockill').map(([, args]) => args), [{ name: 'notepad' }, { name: 'notepad.exe' }]);
+});
+
 test('a plain second look still carries its picture even when the pixels are the same', async () => {
   let bytes = 'a';
   const s = setup(undefined, {

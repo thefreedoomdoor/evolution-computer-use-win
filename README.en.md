@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 [![Windows](https://img.shields.io/badge/desktop-Windows%2010%2F11-0078D4)](package.json)
 [![MCP](https://img.shields.io/badge/protocol-stdio-6E4AFF)](https://modelcontextprotocol.io)
 
-Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest DeepSeek Harness (DSH)**. One install registers both the MCP server and the DSH settings UI. Runtime: **single Node host + managed bundled Chromium subprocess** (pinned `159.0.8154.112`, isolated profile, headless by default).
+Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest DeepSeek Harness (DSH)**. One install registers both the MCP server and the DSH settings UI. Runtime: **single Node host + managed bundled Chromium subprocess** (pinned `159.0.8154.112`, isolated profile, headless by default). The npm package no longer ships the Chromium binary (tarball well under 100 MB); it is downloaded in the background on first start after install/update (can be disabled), while the offline installer still bundles it.
 
 ## Highlights
 
@@ -16,7 +16,7 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 - **Prompt-cache friendly**: `--lazy-tools` (default on in DSH plugin) freezes `tools/list` after expansion; online repair & distillation extend `procedure_save` without adding MCP tools.
 - **Self-evolving procedures & mixed flows**: plain JSON procedures with `.v<n>.json` backups, BM25 `computer_use` recall, `saveAs` / `{{vars.*}}`, `where: "mixed"` browser+desktop workflows, structured failure repair packs, and `patch` / `fromTrace` save modes.
 - **Live visual audit (zero extra LLM)**: top capsule banner (including headless browser indicator), double-`Esc` / button emergency stop, thought & audit overlays, optional PiP thumbnail (`DwmRegisterThumbnail` with `IsIconic` frame fallback & fading click marker), and capture exclusion + full-screen hide fallback.
-- **Verified**: 1,060+ `node:test` tests (only 2 opt-in live tests skipped by default).
+ - **Verified**: 1,151 `node:test` tests (1,149 passing, 0 failing, 2 opt-in live tests skipped by default).
 
 ## Modes
 
@@ -31,13 +31,17 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 
 ```powershell
 # Recommended (latest DSH)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.0
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.1
 
-# Or offline Release tarball (includes prebuilt lib/, native DLLs, and Chromium)
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.0/evolution-computer-use-win-0.7.0.tgz"
+# Or Release tarball (prebuilt lib/ and native DLLs; Chromium downloads on first start)
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.1/evolution-computer-use-win-0.7.1.tgz"
 ```
 
-Fully restart DSH after install. For source installs without bundled Chromium, download it in the DSH settings page or run `npm run fetch:chromium`.
+Fully restart DSH after install. The npm package does not include the Chromium binary (about 230 MB unpacked): on plugin apply, if the runtime is missing and auto-download is enabled (default), it is fetched and installed in the background, after which `page_*` works.
+
+- **Disable auto-download**: turn off 「安装插件后自动下载内置浏览器」 in the DSH settings 「状态检测」 card, or set `EVOCU_BROWSER_AUTO_INSTALL=0` before starting DSH.
+- **Manual install / repair / uninstall**: use 「下载并安装 / 检查修复专用浏览器」 in settings, or 「卸载内置浏览器」 (second confirmation); from the package directory run `node scripts/fetch-chromium.mjs` (add `--remove` to uninstall).
+- **Offline installer**: the Inno installer built by `scripts/build-installer.ps1` still bundles Chromium and does not depend on the first-start download.
 
 ## Tool Surface (25 tools)
 
@@ -51,7 +55,7 @@ Fully restart DSH after install. For source installs without bundled Chromium, d
 - **Concurrency**: `pageQueue` serializes browser actions; cross-process `desktop.lock` (atomic create, PID-reuse token, heartbeat renewal, never held during L3 prompts) prevents interleaved input (`DESKTOP_BUSY`).
 - **Policy ceiling**: `app-policies.json` supports optional `maxMode` (`POLICY_CEILING_EXCEEDED`).
 - **Audit density**: `audit/` and `audit-live.tsv` include step latency (`ms`), error code, and policy tags while preserving the 23-field JSONL and 9-column TSV formats (typed text and page content remain redacted).
-- **Diagnostics**: `BROWSER_RUNTIME_*` errors include recovery hints (`node scripts/fetch-chromium.mjs --verify` or reinstall in settings); stripped Win11 child-session services are detected and repaired from the settings UI.
+- **Diagnostics**: `BROWSER_RUNTIME_*` errors include recovery hints (`node scripts/fetch-chromium.mjs --verify`, or reinstall/uninstall from settings). After uninstalling the built-in browser, `page_*` reports the missing runtime (`BROWSER_RUNTIME_BINARY_MISSING`); reinstall from settings or run `node scripts/fetch-chromium.mjs`. Stripped Win11 child-session services are detected and repaired from the settings UI.
 
 ## Development & Changelog
 

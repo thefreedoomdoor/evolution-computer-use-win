@@ -7,7 +7,7 @@
 [![Windows](https://img.shields.io/badge/desktop-Windows%2010%2F11-0078D4)](package.json)
 [![MCP](https://img.shields.io/badge/protocol-stdio-6E4AFF)](https://modelcontextprotocol.io)
 
-面向 **Windows 10/11 + 最新版 DeepSeek Harness（DSH）** 的重装多模 Computer Use 插件与 stdio MCP 服务。一次安装同时注册 MCP 工具与设置页；运行时为 **Node 唯一主进程 + 受管内置 Chromium 子进程**（固定版本 `159.0.8154.112`，独立 profile，默认无头）。
+面向 **Windows 10/11 + 最新版 DeepSeek Harness（DSH）** 的重装多模 Computer Use 插件与 stdio MCP 服务。一次安装同时注册 MCP 工具与设置页；运行时为 **Node 唯一主进程 + 受管内置 Chromium 子进程**（固定版本 `159.0.8154.112`，独立 profile，默认无头）。npm 包不含 Chromium 二进制（tarball 远小于 100MB），安装/更新后首次启动在后台自动下载（可关）；离线安装器仍自带 Chromium。
 
 ## 核心亮点
 
@@ -16,7 +16,7 @@
 - **Prompt Cache 友好**：`--lazy-tools`（DSH 插件默认开启）展开后冻结 `tools/list`；在线修补与蒸馏复用 `procedure_save`，不膨胀工具列表。
 - **自进化操作库与混合编排**：操作为可读 JSON 文件（保留 `.v<n>.json` 历史），支持 `computer_use` BM25 召回、`saveAs` / `{{vars.*}}`、`where: "mixed"` 浏览器+桌面混合流程，以及失败现场包 + 局部 `patch` / `fromTrace` 在线自愈。
 - **实时可视化与零 LLM 审计**：顶部操作胶囊（含无头浏览器提示）、双击 `Esc` / 按钮急停、思考与审计浮窗、可选画中画缩略窗（`DwmRegisterThumbnail` + `IsIconic` 最新帧回退与点击落点淡出）、全屏截屏原子隐藏防套娃；所有护栏走 0ms 确定性规则，不引入额外审计模型。
-- **自动化验证**：1,060+ `node:test` 测试用例（仅 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
+ - **自动化验证**：1,151 个 `node:test` 测试用例（1,149 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
 
 > **演示占位**：后续可在此补入实测动图（如 `![高速网页批处理](docs/demo-web-batch.gif)`、`![纯后台操作桌面软件](docs/demo-desktop-bg.gif)`）。
 
@@ -35,19 +35,24 @@
 
 ```powershell
 # GitHub 简短命令安装（锁定已发布版本）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.0
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.7.1
 
-# 或安装 Release 离线完整包（免 git、免构建、自带 Chromium）
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.0/evolution-computer-use-win-0.7.0.tgz"
+# 或安装 Release 包（免 git、免构建；npm 包不含 Chromium，首次启动自动下载）
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.7.1/evolution-computer-use-win-0.7.1.tgz"
 ```
 
-安装完成后**完整重启 DSH**。源码方式安装若未随包带 Chromium，可在设置页「状态检测」点击下载安装，或在包目录执行 `npm run fetch:chromium`。本地开发：`git clone` → `npm install` → `npm run build` → `dsh plugin --profile desktop add "link:$PWD"`。
+安装完成后**完整重启 DSH**。npm 包不含 Chromium 二进制（解压后运行时约 230MB）：插件加载时若内置 Chromium 未安装且自动下载为开（默认开），会在后台自动下载并安装；完成后即可使用 `page_*`。
+
+- **关闭自动下载**：设置页「状态检测」的「专用浏览器」卡片关掉「安装插件后自动下载内置浏览器」，或启动 DSH 前设置环境变量 `EVOCU_BROWSER_AUTO_INSTALL=0`。
+- **手动安装 / 修复 / 卸载**：设置页「状态检测」可点「下载并安装 / 检查修复专用浏览器」；卸载点「卸载内置浏览器」（需二次确认）。也可在包目录执行 `node scripts/fetch-chromium.mjs`（卸载加 `--remove`）。
+- **离线安装器**：`scripts/build-installer.ps1` 生成的 Inno 安装器仍自带 Chromium，不依赖首次下载。
+- **本地开发**：`git clone` → `npm install` → `npm run build` → `dsh plugin --profile desktop add "link:$PWD"`。
 
 > 未专门适配其他操作系统、其他 Agent 客户端或旧版 DSH。若此前装过独立的 `dsh-evolution-desktop-mode`，请先移除以免插件 id 冲突。
 
 ### 2. 日常使用
 
-- **状态检测与浏览器窗口**：设置页「状态检测」可校验/安装内置 Chromium、查看最近自测摘要、运行快速自检，并按需安装/热切换有头图形界面 Chromium（保留同一 `profileDir` 与登录态）。
+- **状态检测与浏览器窗口**：设置页「状态检测」可校验/安装/卸载内置 Chromium、开关安装后自动下载（下载中显示进度并轮询状态，失败显示原因并可重试）、查看最近自测摘要、运行快速自检，并按需安装/热切换有头图形界面 Chromium（保留同一 `profileDir` 与登录态）。
 - **紧急停止**：双击 `Esc` 或点击顶部横幅右侧 **「停下」**，会立即中止 `page_batch`、桌面 `batch` 与 `procedure_run` 剩余子步骤并写入 `desktop-stopped`。
 - **画中画缩略窗（PiP）**：入口位于顶部胶囊横幅左侧（与右侧「停下」物理隔离），默认收起，状态持久化到 `appearance.json`。鼠标穿透且纳入 `WDA_EXCLUDEFROMCAPTURE` 及整屏截图原子隐藏兜底。
 
@@ -71,6 +76,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 | `EVOCU_LAZY_TOOLS` | 插件默认 `1` | 懒加载工具清单，展开后冻结 `tools/list` |
 | `EVOCU_IMAGE_EDGE` | `1024` | 截图长边像素上限（256–2048） |
 | `EVOCU_BROWSER_ALLOW_SYSTEM` | `0` | 仅显式设为 `1` 时允许回退系统 Edge/Chrome |
+| `EVOCU_BROWSER_AUTO_INSTALL` | `1` | 设为 `0` 时禁用安装/更新插件后的后台自动下载内置 Chromium |
 | `EVOCU_BROWSER_PROXY` | 空 | 专用浏览器代理（`http`/`https`/`socks4`/`socks5`） |
 | `EVOCU_FORCE_HIDE_OVERLAYS` | `0` | 设为 `1` 时整屏截图强制原子隐藏浮层 |
 | `EVOLUTION_CU_NO_AUTO_INIT` | `0` | 跳过启动自动扫描与自测 |
@@ -86,7 +92,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 | `appearance.json` | 横幅、思考/审计浮窗及 `pip` 开关持久化 |
 | `app-policies.json` | 按应用策略（支持 `mode` 与 `maxMode` 上限） |
 | `desktop-mode.json`、`desktop-stopped` | 运行模式与急停标记（`session`/`foreground` 启动时安全回落 `background`） |
-| `browser-ui.json`、`foreground-sound.json` | 有头/无头偏好与前台授权提示音设置 |
+| `browser-ui.json`、`foreground-sound.json` | 有头/无头与自动下载（`autoInstall`）偏好、前台授权提示音设置 |
 | `owned-child-sessions.json`、`session-control.json`、`session-preview-control.json` | 子会话归属与回环控制桥描述 |
 | `desktop.lock`、`overlay.lock` | 跨进程桌面互斥锁与浮窗单实例锁 |
 | `audit/` | 23 字段 `audit-YYYY-MM-DD.jsonl`、9 列 `audit-live.tsv`、紧凑 `.trc(.gz)` 与 CAS 截图 |
@@ -101,7 +107,7 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 - **审计回溯**：`audit/` 与 `audit-live.tsv` 自动附加耗时 `ms`、错误码与策略标签（保持 23 字段 JSONL 与 9 列 TSV 格式兼容），不记录输入明文与页面正文。
 - **常见边界与恢复**：
   - `ELEVATED` / `REAL_INPUT_ONLY` / `MODIFIER_KEYS_UNSUPPORTED_IN_BACKGROUND`：按报错提示改用 `uia`、`paste`、`page_*`、子会话或经用户确认的 L3 前台模式。
-  - `BROWSER_RUNTIME_*`：检查杀软/代理拦截，或执行 `node scripts/fetch-chromium.mjs --verify` / 到设置页重装专用浏览器。
+  - `BROWSER_RUNTIME_*`：检查杀软/代理拦截，或执行 `node scripts/fetch-chromium.mjs --verify` / 到设置页重装专用浏览器；卸载后使用 `page_*` 会报缺少运行时（`BROWSER_RUNTIME_BINARY_MISSING`），点设置页「下载并安装专用浏览器」或运行 `node scripts/fetch-chromium.mjs` 即可恢复。
   - `L3_SECURE_DESKTOP`：锁屏或 UAC 安全桌面下直接拒绝，解锁或处理弹窗后重试。
   - **精简版 Win11 子会话**：若提示服务缺失或断连，到设置页「子会话环境」执行检查与一键修复（恢复 `SessionEnv` / `UmRdpService` / `LanmanServer` / `VaultSvc` 并校验 `LocalMachine\Remote Desktop` 证书库）。
 
@@ -120,8 +126,9 @@ git diff --check
 
 完整发布历史与实测基准见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **当前版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
-- **上一版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
+- **当前版本（`v0.7.1`）**：npm 包剔除 Chromium 二进制（仅保留 manifest/许可证/SBOM），安装/更新后首次启动后台自动下载（默认开，`EVOCU_BROWSER_AUTO_INSTALL=0` 可关）；设置页新增自动下载开关、卸载内置浏览器（二次确认）与下载进度/失败重试；`scripts/fetch-chromium.mjs --remove`；并包含本轮审查修复（子会话管道/启动守卫、后台输入红线与 L3、浏览器策略与白名单、设置页字段保留、安装器校验与 CI 阻塞测试门禁）。
+- **上一版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
+- **更早版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
 
 ## 许可与致谢
 

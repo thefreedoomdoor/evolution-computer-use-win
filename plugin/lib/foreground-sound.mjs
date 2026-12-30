@@ -312,7 +312,11 @@ function acquireCueSeqLock(dataDir) {
       closeSync(fd);
       return lock;
     } catch (error) {
-      if (!error || error.code !== 'EEXIST') throw error;
+      // Windows: O_EXCL create races with the previous holder's delete (or a scanner):
+      // the kernel reports EPERM/EACCES/EBUSY for a moment instead of EEXIST. Retry
+      // those like contention instead of failing the cue.
+      const code = error && error.code;
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw error;
     }
     try {
       if (Date.now() - statSync(lock).mtimeMs > CUE_SEQ_LOCK_STALE_MS) {

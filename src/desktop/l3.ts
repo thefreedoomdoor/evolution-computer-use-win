@@ -71,7 +71,7 @@ export interface L3ApprovalResult {
 export interface L3AlertResult { played: boolean; reason?: string; visualFallback?: boolean }
 
 export interface L3Environment {
-  foreground?: number; focus?: number; cursor?: number[]; clipboard?: { present: boolean; text: string | null };
+  foreground?: number; focus?: number; cursor?: number[]; clipboard?: { present: boolean; text: string | null; format?: 'text' | 'empty' | 'other' };
   ime?: number[] | null; display?: number[]; audio?: { devices: string[]; audiodg: boolean };
   [key: string]: unknown;
 }
@@ -97,7 +97,14 @@ export interface L3Deps {
 }
 
 const SECURE_EXE = /^(logonui|consent|winlogon|lockapp)\.exe$/i;
-const SECURE_TITLE = /(windows security|用户账户控制|user account control|lock screen|登录|安全桌面)/i;
+// Only a whole title that names the secure desktop/lock screen/UAC counts; a normal window whose title merely
+// contains such a word (for example "请登录后继续 - 记事本") must stay usable.
+const SECURE_TITLES = new Set([
+  '登录', '安全桌面', '锁屏', 'lock screen',
+  'windows security', 'windows 安全中心',
+  '用户账户控制', 'user account control',
+  'windows 默认锁屏界面', 'windows default lock screen',
+]);
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_SESSION_TTL_MS = 30 * 60_000;
 
@@ -119,7 +126,33 @@ function targetLabel(target: L3Target): string {
 }
 
 function isSecureTarget(target: L3Target): boolean {
-  return Boolean((target.exe && SECURE_EXE.test(target.exe)) || (target.title && SECURE_TITLE.test(target.title)));
+  if (target.exe && SECURE_EXE.test(target.exe)) return true;
+  return Boolean(target.title && SECURE_TITLES.has(target.title.trim().toLowerCase()));
+}
+
+const RESTORE_ITEMS: [string, string][] = [['foreground', '前台窗口'], ['cursor', '鼠标'], ['clipboard', '剪贴板'], ['ime', 'IME']];
+const RESTORE_NOTES: Record<string, string> = {
+  'clipboard-non-text': '快照时剪贴板是非文本内容（图片、文件等），无法还原',
+  'clipboard-write-failed': '剪贴板被别的程序占用，无法写回原文本',
+  'clipboard-clear-failed': '剪贴板被别的程序占用，无法清空',
+};
+/** Reports only the items the helper really restored, with failure notes; keyboard focus is not restored and never claimed. */
+function describeRestore(outcome: Record<string, unknown>): { ok: boolean; detail: string } {
+  const restored: string[] = [];
+  const failed: string[] = [];
+  for (const [key, label] of RESTORE_ITEMS) {
+    if (outcome[key] === false) failed.push(label);
+    else if (outcome[key] === true) restored.push(label);
+  }
+  for (const [key, value] of Object.entries(outcome)) {
+    if (key === 'notes' || RESTORE_ITEMS.some(([known]) => known === key)) continue;
+    if (value === false) failed.push(key);
+  }
+  const notes = Array.isArray(outcome.notes) ? outcome.notes.map(String).filter(Boolean).map(note => RESTORE_NOTES[note] ?? note) : [];
+  if (failed.length === 0) return { ok: true, detail: restored.length > 0 ? `${restored.join('、')}已恢复` : '没有需要恢复的现场' };
+  const notePart = notes.length > 0 ? `（${notes.join('；')}）` : '';
+  const restoredPart = restored.length > 0 ? `；已恢复：${restored.join('、')}` : '';
+  return { ok: false, detail: `部分现场未恢复：${failed.join('、')}${notePart}${restoredPart}` };
 }
 
 function defaultSoundPath(dataDir?: string): { file?: string; reason?: string } {
@@ -217,11 +250,16 @@ export function createL3Authorizer(deps: L3Deps = {}): L3Authorizer {
   const grants = new Map<string, { target: L3Target; action: string; expiresAt: number; requestId: string; quota?: { remaining: number } }>();
   let seq = 0;
   const grantKey = (target: L3Target, action: string) => `${targetKey(target)}::${action}`;
+  /** A quota object can be shared by the action grant and the foreground-mode '*' grant; drop every key that holds it. */
+  const dropQuota = (grant: { quota?: { remaining: number } }) => {
+    if (!grant.quota) return;
+    for (const [key, value] of grants) if (value.quota === grant.quota) grants.delete(key);
+  };
   const matchingGrant = (target: L3Target, action: string) => {
     const at = now();
     for (const [key, grant] of grants) {
       if (grant.expiresAt <= at) { grants.delete(key); continue; }
-      if (grant.quota && grant.quota.remaining <= 0) { grants.delete(key); continue; }
+      if (grant.quota && grant.quota.remaining <= 0) { dropQuota(grant); continue; }
       // A single-window grant must NEVER widen to a full-screen request when foreground lookup falls back to `{ screen: true }`.
       const targetMatches = grant.target.screen || (!target.screen && targetKey(grant.target) === targetKey(target));
       if (targetMatches && (grant.action === '*' || grant.action === action)) return grant;
@@ -256,7 +294,10 @@ export function createL3Authorizer(deps: L3Deps = {}): L3Authorizer {
     }
     const existing = matchingGrant(req.target, req.action);
     if (existing) {
-      if (existing.quota) existing.quota.remaining -= 1;
+      if (existing.quota) {
+        existing.quota.remaining -= 1;
+        if (existing.quota.remaining <= 0) dropQuota(existing);
+      }
       const decision: L3Decision = { allowed: true, code: 'L3_AUTH_ALLOWED', requestId, decidedBy: 'session-grant', at, message: `沿用会话级授权（${existing.requestId}）：${req.action} → ${targetLabel(req.target)}`, scope: 'session' };
       audit('l3-decision', req, requestId, true, decision.message);
       return decision;
@@ -284,12 +325,16 @@ export function createL3Authorizer(deps: L3Deps = {}): L3Authorizer {
       const chosenScope = result.scope === 'session' && scope === 'session' ? 'session' : 'once';
       if (chosenScope === 'session') {
         const expiresAt = Math.min(now() + sessionTtlMs, now() + (req.durationMs ?? sessionTtlMs));
+        // count is the total number of executions this grant allows, including the one being approved right now.
         const normalizedCount = req.count === undefined ? undefined : Math.max(1, Math.floor(req.count));
-        const quota = normalizedCount === undefined ? undefined : { remaining: normalizedCount };
-        const record = { target: req.target, action: req.action, expiresAt, requestId, ...(quota ? { quota } : {}) };
-        grants.set(grantKey(req.target, req.action), record);
-        // Entering foreground mode authorizes the L3 session for that target; per-action checks still audit every action and share one quota.
-        if (req.action === 'foreground-mode') grants.set(grantKey(req.target, '*'), { ...record, action: '*' });
+        const remaining = normalizedCount === undefined ? undefined : normalizedCount - 1;
+        if (remaining === undefined || remaining > 0) {
+          const quota = remaining === undefined ? undefined : { remaining };
+          const record = { target: req.target, action: req.action, expiresAt, requestId, ...(quota ? { quota } : {}) };
+          grants.set(grantKey(req.target, req.action), record);
+          // Entering foreground mode authorizes the L3 session for that target; per-action checks still audit every action and share one quota.
+          if (req.action === 'foreground-mode') grants.set(grantKey(req.target, '*'), { ...record, action: '*' });
+        }
       }
       const decision: L3Decision = { allowed: true, code: 'L3_AUTH_ALLOWED', requestId, decidedBy: 'user', at: decidedAt, message: `用户已授权（${chosenScope === 'session' ? '会话级' : '一次性'}）：${req.action} → ${targetLabel(req.target)}`, scope: chosenScope, soundPlayed: alert.played, visualFallback };
       audit('l3-decision', req, requestId, true, decision.message);
@@ -303,17 +348,17 @@ export function createL3Authorizer(deps: L3Deps = {}): L3Authorizer {
   }
 
   async function execute<T>(req: L3Request, run: () => Promise<T>): Promise<{ result: T; decision: L3Decision; restore?: { ok: boolean; detail: string } }> {
+    const decision = await request(req);
+    if (!decision.allowed) throw new L3Error(decision.code, decision.message, decision);
+    // Snapshot AFTER approval and BEFORE any real input: while the prompt waits, the user's foreground may change.
     let snapshot: L3Environment | undefined;
     if (deps.captureState) {
       try { snapshot = await deps.captureState(); }
       catch (error) {
-        const requestId = `l3-snapshot-${now()}`;
-        audit('l3-snapshot', req, requestId, false, `无法保存前台现场，已拒绝执行：${error instanceof Error ? error.message : String(error)}`);
-        throw new L3Error('L3_SNAPSHOT_FAILED', `无法保存当前前台现场，未执行前台输入：${error instanceof Error ? error.message : String(error)}`);
+        audit('l3-snapshot', req, decision.requestId, false, `无法保存前台现场，已拒绝执行：${error instanceof Error ? error.message : String(error)}`);
+        throw new L3Error('L3_SNAPSHOT_FAILED', `无法保存当前前台现场，未执行前台输入：${error instanceof Error ? error.message : String(error)}`, decision);
       }
     }
-    const decision = await request(req);
-    if (!decision.allowed) throw new L3Error(decision.code, decision.message, decision);
     const started = now();
     audit('l3-execute-start', req, decision.requestId, true, `开始执行：${req.action} → ${targetLabel(req.target)}`);
     let ok = false, failure = '';
@@ -329,8 +374,7 @@ export function createL3Authorizer(deps: L3Deps = {}): L3Authorizer {
     if (snapshot && deps.restoreState) {
       try {
         const outcome = await deps.restoreState(snapshot);
-        const okRestore = Object.values(outcome).every(value => value !== false);
-        restore = { ok: okRestore, detail: okRestore ? '前台窗口、焦点、鼠标、剪贴板与 IME 已恢复' : `部分现场未恢复：${JSON.stringify(outcome)}` };
+        restore = describeRestore(outcome);
       } catch (error) { restore = { ok: false, detail: `恢复现场失败：${error instanceof Error ? error.message : String(error)}` }; }
       audit('l3-restore', req, decision.requestId, restore.ok, restore.detail);
     }

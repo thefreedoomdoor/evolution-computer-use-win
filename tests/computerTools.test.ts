@@ -177,3 +177,31 @@ test('inbox_read is there only with the inbox, and empties it', async t => {
   assert.equal(await s.run(s.tools(), 'inbox_read'), '信箱里没有新的动静。');
   assert.match(await s.run(s.tools(), 'computer_use'), /inbox_read（信箱）/);
 });
+
+test('page_eval is never retried after a disconnect or timeout and warns the script may already have run', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'computer-tools-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const library = createProcedureLibrary(dir);
+  const retries: boolean[] = [];
+  let failure: Error = new Error('浏览器连接已断开');
+  const browser = { run: (_work: (p: Page, signal: AbortSignal) => Promise<unknown>, retry = false) => { retries.push(retry); return Promise.reject(failure); } };
+  const tools = computerTools({ browser: browser as never, library, routines: async () => undefined, health: () => [] });
+  const evalTool = tools.find(tool => tool.name === 'page_eval')!;
+  const context = { signal: new AbortController().signal };
+  const note = '；page_eval 不会自动重试：断线或超时前脚本可能已经在这个页面执行过，先 page_read 看当前状态再决定。';
+  await assert.rejects(evalTool.execute({ script: 'return 1' }, context), (error: unknown) => {
+    assert.equal((error as Error).message, `浏览器连接已断开${note}`);
+    return true;
+  });
+  failure = new Error('浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定');
+  await assert.rejects(evalTool.execute({ script: 'return 1' }, context), (error: unknown) => {
+    assert.equal((error as Error).message, `浏览器操作超时（两分钟）；如果这一步会向外发出，可能已经发出，先看页面再决定${note}`);
+    return true;
+  });
+  assert.deepEqual(retries, [false, false], 'page_eval never asks the browser to replay arbitrary JS');
+  failure = new Error('脚本报错：ReferenceError');
+  await assert.rejects(evalTool.execute({ script: 'return missingName' }, context), (error: unknown) => {
+    assert.equal((error as Error).message, '脚本报错：ReferenceError', 'ordinary script errors are passed through untouched');
+    return true;
+  });
+});
