@@ -137,7 +137,9 @@ test('a long recording returns at once and is looked at when it is over; what ca
   const started = await s.desktop.act({ action: 'record', seconds: 300, every: 5 });
   assert.match(started.text, /^开始录 播放器 的窗口：共 300 秒，每 5 秒一帧，\d\d:\d\d:\d\d 录完。这段时间可以照常操作.*不想录了就 desktop stop，录到的照样能看。录完会替你按一下空格让它暂停。$/);
   assert.equal(started.image, undefined);
-  assert.equal(s.shots.length, 1, 'the first frame proves the window can be pictured');
+  // start() takes frame 0 before returning; with secondMs=1 the next frame is due 5ms later, so a slow/loaded
+  // machine may already have taken a few more by the time this line runs. At least frame 0 must be in.
+  assert.ok(s.shots.length >= 1, 'the first frame proves the window can be pictured');
   assert.equal((await s.desktop.act({ action: 'review' })).text.replace(/\d+/, 'N'), '还在录，还剩 N 秒。录完再 desktop review；现在就想看，先 desktop stop 停下。');
   // 300 "seconds" take at least 300ms; under a loaded machine longer, so wait for it to be over rather than for a time.
   let seen = await s.desktop.act({ action: 'review' });
@@ -158,7 +160,9 @@ test('a long recording can be stopped part of the way: what was recorded is kept
   await new Promise(resolve => setTimeout(resolve, 70));
   const stopped = await s.desktop.act({ action: 'stop' });
   const taken = s.shots.length;
-  assert.ok(taken >= 2 && taken < 30, String(taken));
+  // Every "second" is 20ms here: ~4 frames after 70ms. Allow up to ~1s of scheduling stall before stop lands;
+  // a stop that did not work at all would record ~300 frames over seconds.
+  assert.ok(taken >= 2 && taken < 60, String(taken));
   assert.match(stopped.text, new RegExp(`^停下了。播放器 录了 ${taken - 1}s、${taken} 帧。`));
   assert.match(stopped.text, /画面停住了/);
   assert.equal(stopped.image?.data.toString(), 'sheet');

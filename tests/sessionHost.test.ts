@@ -1043,7 +1043,10 @@ test('createSessionHost: default diagnosis runs asynchronously and does not bloc
     const interval = setInterval(() => { ticks += 1; }, 25);
     try {
       fake.emit({ v: 1, event: 'disconnect', reasonCode: 516, message: 'lost' });
-      await waitFor(() => events.some((event) => event.type === 'disconnect'), 15_000);
+      // The default diagnosis spawns powershell.exe twice (DescribeRdpServiceState then TermService PID),
+      // each bounded by readScriptState's 20s execFile timeout. A loaded VM can take >15s for both spawns,
+      // so wait long enough for the full 2 x 20s worst case plus scheduling margin; the assertions stay strict.
+      await waitFor(() => events.some((event) => event.type === 'disconnect'), 60_000);
     } finally {
       clearInterval(interval);
     }
