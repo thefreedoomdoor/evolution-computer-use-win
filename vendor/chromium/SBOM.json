@@ -14,7 +14,7 @@
     {
       "SPDXID": "SPDXRef-ChromiumHeadlessShell",
       "name": "chrome-headless-shell",
-      "versionInfo": "159.0.8154.112",
+      "versionInfo": "0.9.0-beta1",
       "downloadLocation": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-headless-shell-win64.zip",
       "checksums": [
         {
