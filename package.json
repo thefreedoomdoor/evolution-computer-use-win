@@ -13,7 +13,7 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
-  "icon": "./plugin/icon.svg",
+  "icon": "./plugin/icon.png",
   "bin": {
     "evolution-computer-use-win": "lib/cli.js"
   },
@@ -24,10 +24,10 @@
     },
     "./client": "./plugin/lib/client.js",
     "./plugin": "./plugin/lib/index.js",
-    "./plugin/icon": "./plugin/icon.svg",
+    "./plugin/icon": "./plugin/icon.png",
     "./plugin/locale/*.json": "./plugin/locale/*.json",
     "./package.json": "./package.json",
-    "./icon": "./plugin/icon.svg",
+    "./icon": "./plugin/icon.png",
     "./locale/*.json": "./plugin/locale/*.json"
   },
   "files": [
