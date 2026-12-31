@@ -34,6 +34,12 @@ const INFO_LOW_MED_HIGH = {
   name: 'M1',
   reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'high' },
 };
+const INFO_OFF_HIGH = {
+  provider: 'test',
+  id: 'm1',
+  name: 'M1',
+  reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+};
 
 function makeLlm(map: Record<string, unknown>) {
   const calls: Array<[string, string]> = [];
@@ -293,16 +299,16 @@ for (const id of triggerIds) {
     } else if (id === 'last_step_failed') {
       await h.runTool(a.agent, 'page_click', {}, errorResult('BOOM_ERROR：坏了'));
     } else if (id === 'stagnant_screen') {
-      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, consecutiveNoChange: 2 });
+      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, consecutiveNoChange: 2, taintCount: 0 });
       await h.runTool(a.agent, 'page_click', {}, okResult());
     } else if (id === 'outward_action') {
-      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: true });
+      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: true, taintCount: 0 });
       await h.runTool(a.agent, 'page_click', {}, okResult());
     } else if (id === 'tainted_session') {
-      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, tainted: true });
+      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, tainted: true, taintCount: 1 });
       await h.runTool(a.agent, 'page_click', {}, okResult());
     } else if (id === 'handoff_resume') {
-      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, handoffResumed: true });
+      writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, handoffResumed: true, taintCount: 0 });
       await h.runTool(a.agent, 'page_click', {}, okResult());
     } else {
       await h.runTool(a.agent, 'desktop', { action: 'click', x: 10, y: 20 }, okResult());
@@ -342,7 +348,7 @@ test('pixel_guess 也可由 anchor-miss 文本或信号 anchorMiss 触发', asyn
   assert.equal(h2.host.status().lastDecision?.reason, 'trigger_pixel_guess');
 
   const h3 = setup();
-  writeSignal(h3.dataDir, { tool: 'desktop', at: h3.now(), ok: true, anchorMiss: true });
+  writeSignal(h3.dataDir, { tool: 'desktop', at: h3.now(), ok: true, anchorMiss: true, taintCount: 0 });
   const a3 = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'low' });
   await h3.runTool(a3.agent, 'desktop', { action: 'click', anchor: { automationId: 'ok' } }, okResult());
   assert.equal(h3.host.status().lastDecision?.reason, 'trigger_pixel_guess');
@@ -428,19 +434,19 @@ test('assistant/message.usage 记录 promptTokens 与当前车道键；闸门按
   });
   let dbg = h.host.debugSession('s1');
   assert.equal(dbg.currentPromptTokens, 3500);
-  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 3500 });
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 3500, elevated: 3500, baseline: 3500 });
 
   // 触发升档到 elevated（记住：信号会沿用到新信号到来）
-  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: true });
+  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: true, taintCount: 0 });
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
   // 写新信号清掉 outward 触发器
-  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: false, consecutiveNoChange: 0 });
+  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, outward: false, consecutiveNoChange: 0, taintCount: 0 });
   // elevated 车道的 usage
   h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 30000 } } });
   dbg = h.host.debugSession('s1');
   assert.equal(dbg.currentPromptTokens, 30000);
-  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 3500, elevated: 30000 });
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 3500, elevated: 30000, baseline: 3500 });
   // 冷却 1 步
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
@@ -460,27 +466,69 @@ test('assistant/message.usage 记录 promptTokens 与当前车道键；闸门按
   assert.equal(h.host.status().lastDecision?.reason, 'steady_downshift');
 });
 
-test('从未用过快档时闸门以当前 prompt 总量为准（基线 usage 记入 baseline 键）', async () => {
-  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+test('promptFloor：首次 usage 铺底 fast/elevated/baseline，首个降档只对观察后的增量计费', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1, maxOtherLaneDeltaTokens: 18000 } });
   const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
   const session = { id: 's1' };
-  // 首次工具调用前的 assistant usage：lane 为基线 → 记到 baseline 键
-  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 25000 } } });
+  // 首次观测 prompt=18000：作为起始基线，缺失的 fast/elevated 键补成 18000。
+  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 18000 } } });
   let dbg = h.host.debugSession('s1');
-  assert.equal(dbg.currentPromptTokens, 25000);
-  assert.deepEqual(dbg.laneLastPromptTokens, { baseline: 25000 });
-  // 25000 - 0 > 18000 → 不降档，保持宿主基线
-  await h.runTool(a.agent, 'page_click', {}, okResult());
-  assert.equal(a.selects.length, 0);
-  assert.equal(h.host.status().lastDecision?.reason, 'cache_gate_blocked');
-  assert.equal(h.host.status().lastDecision?.lane, 'follow-host');
-  // 当前 prompt 总量降到 15000 ≤ 18000 → 放行
-  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 15000 } } });
+  assert.equal(dbg.promptFloor, 18000);
+  assert.equal(dbg.currentPromptTokens, 18000);
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 18000, elevated: 18000, baseline: 18000 });
+  // 观察后只增长 500 ≤ 18000：首次降档放行（不再被 18000 静态前缀永久阻挡）。
+  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 18500 } } });
   dbg = h.host.debugSession('s1');
-  assert.deepEqual(dbg.laneLastPromptTokens, { baseline: 15000 });
+  assert.equal(dbg.promptFloor, 18000);
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 18000, elevated: 18000, baseline: 18500 });
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
   assert.equal(h.host.status().lastDecision?.reason, 'steady_downshift');
+  assert.equal(h.host.status().lastDecision?.lane, 'fast');
+
+  // 观察后增量 20000 > 18000：仍被闸门拦截并保持当前车道。
+  const h2 = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1, maxOtherLaneDeltaTokens: 18000 } });
+  const a2 = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  const session2 = { id: 's1' };
+  h2.emit('session/event', session2, { type: 'assistant/message', data: { usage: { inputTokens: 18000 } } });
+  h2.emit('session/event', session2, { type: 'assistant/message', data: { usage: { inputTokens: 38000 } } });
+  const dbg2 = h2.host.debugSession('s1');
+  assert.equal(dbg2.promptFloor, 18000);
+  assert.deepEqual(dbg2.laneLastPromptTokens, { fast: 18000, elevated: 18000, baseline: 38000 });
+  await h2.runTool(a2.agent, 'page_click', {}, okResult());
+  assert.equal(a2.selects.length, 0);
+  assert.equal(h2.host.status().lastDecision?.reason, 'cache_gate_blocked');
+  assert.equal(h2.host.status().lastDecision?.lane, 'follow-host');
+});
+
+test('promptFloor：快档用过之后按增量计费，回到更高档会更新 elevated 记录', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1, maxOtherLaneDeltaTokens: 18000 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  const session = { id: 's1' };
+  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 18000 } } });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  // 快档请求：fast 记录 50000。
+  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 50000 } } });
+  let dbg = h.host.debugSession('s1');
+  assert.equal(dbg.laneLastPromptTokens.fast, 50000);
+  // 失败触发升档 high。
+  await h.runTool(a.agent, 'page_click', {}, errorResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
+  // elevated 请求：elevated 记录更新到 52000，只比 fast 多 2000。
+  h.emit('session/event', session, { type: 'assistant/message', data: { usage: { inputTokens: 52000 } } });
+  dbg = h.host.debugSession('s1');
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 50000, elevated: 52000, baseline: 18000 });
+  // 冷却 1 步（保持 high，不重复写 select）。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
+  // 增量 2000 ≤ 18000 → 可回落 fast low。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high', 'low']);
+  assert.equal(h.host.status().lastDecision?.reason, 'steady_downshift');
+  dbg = h.host.debugSession('s1');
+  assert.equal(dbg.lane, 'fast');
+  assert.equal(dbg.laneLastPromptTokens.elevated, 52000);
 });
 
 // --- 5. 回合事件与用户改档 -------------------------------------------------
@@ -580,7 +628,7 @@ test('assistant/message 在单车道记入 fast 键（single 车道与快档共�
   const dbg = h.host.debugSession('s1');
   assert.equal(dbg.lane, 'single');
   assert.equal(dbg.currentPromptTokens, 1234);
-  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 1234 });
+  assert.deepEqual(dbg.laneLastPromptTokens, { fast: 1234, elevated: 1234, baseline: 1234 });
 });
 
 // --- 6. llm/models-updated -------------------------------------------------
@@ -886,7 +934,7 @@ test('信号过期或 tool 不匹配时沿用该会话上次信号并标 signals
   let t = 1_000_000;
   const h = setup({ now: () => t });
   const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'low' });
-  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, outward: true });
+  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, outward: true, taintCount: 0 });
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.equal(h.host.status().lastDecision?.reason, 'trigger_outward_action');
   assert.equal(h.host.debugSession('s1').signalsStale, false);
@@ -898,13 +946,13 @@ test('信号过期或 tool 不匹配时沿用该会话上次信号并标 signals
   assert.equal(h.host.debugSession('s1').signalsStale, true);
 
   // 新信号清掉 outward
-  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, outward: false, consecutiveNoChange: 0 });
+  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, outward: false, consecutiveNoChange: 0, taintCount: 0 });
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.equal(h.host.debugSession('s1').signalsStale, false);
   assert.notEqual(h.host.status().lastDecision?.reason, 'trigger_outward_action');
 
   // tool 不匹配：视为本次没有新信号，沿用上次并标 stale
-  writeSignal(h.dataDir, { tool: 'page_type', at: t, ok: true, outward: true });
+  writeSignal(h.dataDir, { tool: 'page_type', at: t, ok: true, outward: true, taintCount: 0 });
   await h.runTool(a.agent, 'page_click', {}, okResult());
   assert.equal(h.host.debugSession('s1').signalsStale, true);
   assert.notEqual(h.host.status().lastDecision?.reason, 'trigger_outward_action');
@@ -981,7 +1029,263 @@ test('机械步判定：page_open 同 origin 已访问过才计数；带锚点 d
   assert.equal(a3.selects.length, 0);
 });
 
-// --- 14. dispose ----------------------------------------------------------
++// --- 14. PTC 内层调用与外层完成判定 ---------------------------------------
+
+test('PTC：内层我方工具登记外层调用；外层 run_code 完成保留覆盖，不含我方工具的外层仍还原', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  const fn = h.handlers['tools/execute']![0]!;
+  let nextCalls = 0;
+  const outerCallId = 'call_ptc_outer_1';
+  const returned = await fn(
+    { name: 'run_code', callId: outerCallId, agent: a.agent, arguments: {} },
+    async () => {
+      nextCalls += 1;
+      const inner = await fn(
+        {
+          name: toolName('page_click'),
+          callId: outerCallId + ':ptc:1',
+          parent: { token: 'ptc-token', host: 'ptc-host' },
+          agent: a.agent,
+          arguments: {},
+        },
+        async () => { nextCalls += 1; return okResult(); },
+      );
+      assert.equal((inner as any).content[0].text, 'ok');
+      return okResult('run_code 输出');
+    },
+  );
+  assert.equal(nextCalls, 2);
+  assert.equal((returned as any).content[0].text, 'run_code 输出');
+  // 内层我方工具照常决策并应用 select；外层 run_code 完成时保留覆盖、不按非电脑工具还原。
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  let dbg = h.host.debugSession('s1');
+  assert.equal(dbg.lane, 'fast');
+  assert.equal(h.host.status().lastDecision?.reason, 'steady_downshift');
+
+  // 外层 run_code 只跑了内层非我方工具（bash）：不保留覆盖，按非电脑工具还原基线。
+  let outer2Next = 0;
+  const returned2 = await fn(
+    { name: 'run_code', callId: 'call_ptc_outer_2', agent: a.agent, arguments: {} },
+    async () => {
+      outer2Next += 1;
+      await fn(
+        { name: 'bash', callId: 'call_ptc_outer_2:ptc:1', parent: { token: 'ptc-token' }, agent: a.agent, arguments: {} },
+        async () => okResult('bash 输出'),
+      );
+      return okResult('没调用电脑工具');
+    },
+  );
+  assert.equal(outer2Next, 1);
+  assert.equal((returned2 as any).content[0].text, '没调用电脑工具');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
+  dbg = h.host.debugSession('s1');
+  assert.equal(dbg.lane, null);
+  assert.equal(dbg.steadyStreak, 0);
+  assert.equal(dbg.elevatedRemaining, 0);
+  assert.deepEqual(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')), { sessions: {} });
+});
+
+test('PTC：内层非我方工具（bash/read）不还原覆盖、不动状态', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  const fn = h.handlers['tools/execute']![0]!;
+  let nextCalls = 0;
+  const returned = await fn(
+    {
+      name: 'bash',
+      callId: 'call_ptc_outer_3:ptc:1',
+      parent: { token: 'ptc-token', host: 'ptc-host' },
+      agent: a.agent,
+      arguments: { command: 'dir' },
+    },
+    async () => { nextCalls += 1; return okResult('bash 输出'); },
+  );
+  assert.equal(nextCalls, 1);
+  assert.equal((returned as any).content[0].text, 'bash 输出');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  let dbg = h.host.debugSession('s1');
+  assert.equal(dbg.lane, 'fast');
+  assert.equal(dbg.steadyStreak, 0);
+  assert.equal(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')).sessions.s1.applied, 'low');
+  // 仅凭 callId 的 ':ptc:' 后缀（无 parent）同样识别为内层调用，不还原。
+  let nextCalls2 = 0;
+  await fn(
+    { name: 'read', callId: 'call_ptc_outer_4:ptc:2', agent: a.agent, arguments: { file_path: 'x' } },
+    async () => { nextCalls2 += 1; return okResult('read 输出'); },
+  );
+  assert.equal(nextCalls2, 1);
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  dbg = h.host.debugSession('s1');
+  assert.equal(dbg.lane, 'fast');
+  assert.equal(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')).sessions.s1.applied, 'low');
+});
+
+test('PTC：顶层调用 callId 命中已登记标记时保留决策并删除标记，随后同 callId 不再豁免', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  const fn = h.handlers['tools/execute']![0]!;
+  await fn(
+    { name: toolName('page_click'), callId: 'call_ptc_outer_5:ptc:1', parent: { token: 'ptc-token' }, agent: a.agent, arguments: {} },
+    async () => okResult(),
+  );
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  assert.equal(h.host.debugSession('s1').lane, 'fast');
+  const returned = await fn(
+    { name: 'run_code', callId: 'call_ptc_outer_5', agent: a.agent, arguments: {} },
+    async () => okResult('outer ok'),
+  );
+  assert.equal((returned as any).content[0].text, 'outer ok');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  assert.equal(h.host.debugSession('s1').lane, 'fast');
+  // 标记已删除：再次以同一 callId 顶层调用非电脑工具就按普通非电脑工具还原。
+  await fn(
+    { name: 'run_code', callId: 'call_ptc_outer_5', agent: a.agent, arguments: {} },
+    async () => okResult('again'),
+  );
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
+  assert.equal(h.host.debugSession('s1').lane, null);
+});
+
+// --- 15. select 语义去重（显式默认档与缺省默认档视为同一档） ---------------
+
+test('select 去重：基线无显式 effort（defaultEffort=high）时 elevated high 不写 select，fast off 与还原基线才写', async () => {
+  const h = setup({
+    config: { allowedEfforts: ['off', 'high'], fastEffort: 'off', elevatedEffort: 'high', downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 },
+    modelMap: { 'test/m1': INFO_OFF_HIGH },
+  });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1' });
+  // 第 1 步：失败触发升档 high；当前缺省 effort 的默认档就是 high → 不写 select、无恢复记录残留。
+  await h.runTool(a.agent, 'page_click', {}, errorResult());
+  assert.equal(a.selects.length, 0);
+  let status = h.host.status();
+  assert.equal(status.lastDecision?.lane, 'elevated');
+  assert.equal(status.lastDecision?.reason, 'trigger_last_step_failed');
+  assert.equal(status.lastDecision?.effort, 'high');
+  assert.equal(h.host.debugSession('s1').lastApplied, null);
+  assert.equal(existsSync(join(h.dataDir, 'thinking-effort-active.json')), false);
+  // 第 2 步：冷却 1 步仍 high，不重复写 select。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(a.selects.length, 0);
+  assert.equal(h.host.status().lastDecision?.reason, 'cooldown');
+  // 第 3 步：冷却结束 + 稳态 → 降档 fast off（与 high 不同）必须写 select。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects, [{ provider: 'test', model: 'm1', reasoningEffort: 'off' }]);
+  status = h.host.status();
+  assert.equal(status.lastDecision?.lane, 'fast');
+  assert.equal(status.lastDecision?.reason, 'steady_downshift');
+  assert.equal(status.lastDecision?.effort, 'off');
+  assert.equal(h.host.debugSession('s1').lastApplied?.reasoningEffort, 'off');
+  assert.equal(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')).sessions.s1.applied, 'off');
+  // 第 4 步：turn/end 还原基线：按基线原形（无 reasoningEffort 字段）写回。
+  h.emit('session/event', { id: 's1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.equal(a.selects.length, 2);
+  assert.deepEqual(a.selects[1], { provider: 'test', model: 'm1' });
+  assert.equal(a.selects[1]?.reasoningEffort, undefined);
+  assert.equal(h.host.debugSession('s1').lastApplied, null);
+  assert.deepEqual(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')), { sessions: {} });
+});
+
+test('select 去重：基线显式 high 时 elevated high 不写 select；off→high→基线按需写入', async () => {
+  const config = { allowedEfforts: ['off', 'high'], fastEffort: 'off', elevatedEffort: 'high', downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 };
+  // 当前已是基线 high：触发升档 high 不写 select。
+  const h0 = setup({ config, modelMap: { 'test/m1': INFO_OFF_HIGH } });
+  const a0 = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  await h0.runTool(a0.agent, 'page_click', {}, errorResult());
+  assert.equal(a0.selects.length, 0);
+  assert.equal(h0.host.status().lastDecision?.lane, 'elevated');
+  assert.equal(h0.host.status().lastDecision?.reason, 'trigger_last_step_failed');
+
+  const h = setup({ config, modelMap: { 'test/m1': INFO_OFF_HIGH } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  // 第 1 步：稳态降档到 off → 写 select(off)。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects, [{ provider: 'test', model: 'm1', reasoningEffort: 'off' }]);
+  // 第 2 步：失败触发升档 high（与基线同形）→ 写 select(high)。
+  await h.runTool(a.agent, 'page_click', {}, errorResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['off', 'high']);
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_last_step_failed');
+  // 第 3 步：turn/end 还原基线 high：当前已是显式 high（与基线同形）→ 不重复写。
+  h.emit('session/event', { id: 's1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['off', 'high']);
+  assert.equal(h.host.debugSession('s1').lane, null);
+});
+
+// --- 16. tainted_session 去粘性（taintCount 增量） -------------------------
+
+test('tainted_session 按 taintCount 去粘性：同 count 不重复触发，新污点再次触发，冷却后可降档 fast', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'low' });
+  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, tainted: true, taintCount: 1 });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.status().lastDecision?.lane, 'elevated');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high']);
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 1);
+  // 同一 taintCount、仍新鲜的信号：不再触发（进入冷却）。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'cooldown');
+  assert.equal(h.host.status().lastDecision?.lane, 'elevated');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high']);
+  // 冷却结束 + 稳态 → 降档 fast low（污点不再每步升档）。
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'steady_downshift');
+  assert.equal(h.host.status().lastDecision?.lane, 'fast');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high', 'low']);
+  // 新污点事件（taintCount 2）再次触发升档。
+  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, tainted: true, taintCount: 2 });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.status().lastDecision?.lane, 'elevated');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high', 'low', 'high']);
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 2);
+});
+
+test('旧版信号无 taintCount：tainted:true 仍每步触发（兼容粘性）', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 2 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'low' });
+  writeSignal(h.dataDir, { tool: 'page_click', at: h.now(), ok: true, tainted: true });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high']);
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.debugSession('s1').lane, 'elevated');
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['high']);
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 0);
+});
+
+test('信号不新鲜（过期或 tool 不匹配）时不触发 tainted_session，也不消耗新 taintCount', async () => {
+  let t = 1_000_000;
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 }, now: () => t });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'low' });
+  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, tainted: true, taintCount: 1 });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 1);
+  // 过期：沿用旧信号但标 stale → 不重复触发 tainted_session（走冷却）。
+  t += 6000;
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.debugSession('s1').signalsStale, true);
+  assert.equal(h.host.status().lastDecision?.reason, 'cooldown');
+  assert.notEqual(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  // tool 不匹配：带新 taintCount 的信号不被采用，不触发也不消耗计数。
+  writeSignal(h.dataDir, { tool: 'page_type', at: t, ok: true, tainted: true, taintCount: 2 });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.debugSession('s1').signalsStale, true);
+  assert.notEqual(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 1);
+  // 同样 taintCount=2 的匹配新信号到来 → 触发。
+  writeSignal(h.dataDir, { tool: 'page_click', at: t, ok: true, tainted: true, taintCount: 2 });
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.equal(h.host.status().lastDecision?.reason, 'trigger_tainted_session');
+  assert.equal(h.host.debugSession('s1').lastTaintCount, 2);
+});
+
+
+// --- 17. dispose ----------------------------------------------------------
 
 test('dispose：还原所有活动会话基线、清恢复文件并移除监听', async () => {
   const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
@@ -995,4 +1299,28 @@ test('dispose：还原所有活动会话基线、清恢复文件并移除监听'
   // 幂等
   h.host.dispose();
   assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low', 'high']);
+});
+
+// --- 18. DSH 事件派发期间 append 被拒绝时的延迟重试 --------------------------
+
+test('session/event 回调内 select 抛错（DSH append 重入校验）时，turn/end 还原延后重试成功', async () => {
+  const h = setup({ config: { ...ENABLED, downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1 } });
+  const a = makeAgent('s1', { provider: 'test', model: 'm1', reasoningEffort: 'high' });
+  const baseSelect = a.agent.model.select;
+  let inDispatch = false;
+  a.agent.model.select = (next: Record<string, unknown>) => {
+    if (inDispatch) throw new Error('session.append rejected during event dispatch');
+    baseSelect(next);
+  };
+  await h.runTool(a.agent, 'page_click', {}, okResult());
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort), ['low']);
+  assert.ok(readJsonFile(join(h.dataDir, 'thinking-effort-active.json'))?.sessions?.s1, '覆盖存在时应记录 active');
+  inDispatch = true;
+  h.emit('session/event', { id: 's1' }, { type: 'turn/end', data: { turn: 1 } });
+  inDispatch = false;
+  // 同步还原失败不抛错；事件派发结束后的重试应写入基线并清 active。
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(a.selects.map((s) => s.reasoningEffort ?? 'default'), ['low', 'high']);
+  assert.equal(a.current().reasoningEffort, 'high');
+  assert.deepEqual(readJsonFile(join(h.dataDir, 'thinking-effort-active.json')), { sessions: {} });
 });

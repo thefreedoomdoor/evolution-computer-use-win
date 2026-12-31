@@ -2161,7 +2161,7 @@ window.__ModuleLoader__.load({
       elevatedEffort: null,
       downshiftAfterSteadySteps: 2,
       upshiftCooldownSteps: 3,
-      maxOtherLaneDeltaTokens: 18000,
+      maxOtherLaneDeltaTokens: 60000,
       triggers: {
         l3_foreground: true,
         procedure_repair: true,
@@ -2853,10 +2853,10 @@ window.__ModuleLoader__.load({
           key: 'maxOtherLaneDeltaTokens',
           label: '对面车道未同步增量闸门',
           min: 5000,
-          max: 40000,
+          max: 200000,
           step: 1000,
           readout: (value) => String(value) + ' tokens',
-          hint: '对面车道落后超限则暂不切',
+          hint: '对面车道落后超限则暂不切（范围 5000–200000，默认 60000）',
         })
       );
 

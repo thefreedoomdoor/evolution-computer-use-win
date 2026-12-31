@@ -17,6 +17,8 @@ export interface ThinkingSignalSnapshot {
   outward: boolean;
   repair: boolean;
   tainted: boolean;
+  /** 去重后的污点事件数（taint.list().length，最多 50）；宿主据此区分新污点与陈污点。 */
+  taintCount: number;
   handoffResumed: boolean;
   anchorMiss: boolean;
 }
@@ -88,14 +90,17 @@ export interface BuildSignalInput {
   repair?: boolean;
   anchorMiss?: boolean;
   tainted?: boolean;
+  /** 当前会话污点事件数（taint.list().length）；缺省/非法/负数归 0。 */
+  taintCount?: number;
   handoffResumed?: boolean;
 }
 
-/** 构造信号快照（字段顺序与契约一致）；errorCode 只在失败时提取，repair/anchorMiss 可来自文本或显式覆盖。 */
+/** 构造信号快照（字段顺序与契约一致）；errorCode 只在失败时提取，repair/anchorMiss 可来自文本或显式覆盖，taintCount 非法/负数归 0。 */
 export function buildSignalSnapshot(input: BuildSignalInput): ThinkingSignalSnapshot {
   const text = input.text ?? '';
   const ok = input.ok === true;
   const count = Number.isFinite(input.consecutiveNoChange) && (input.consecutiveNoChange as number) > 0 ? Math.floor(input.consecutiveNoChange as number) : 0;
+  const taintCount = typeof input.taintCount === 'number' && Number.isFinite(input.taintCount) && input.taintCount > 0 ? Math.floor(input.taintCount) : 0;
   return {
     tool: input.tool,
     at: input.at,
@@ -105,6 +110,7 @@ export function buildSignalSnapshot(input: BuildSignalInput): ThinkingSignalSnap
     outward: input.outward === true,
     repair: input.repair === true || isRepairResult(input.tool, text),
     tainted: input.tainted === true,
+    taintCount,
     handoffResumed: input.handoffResumed === true,
     anchorMiss: input.anchorMiss === true || hasAnchorMiss(text),
   };

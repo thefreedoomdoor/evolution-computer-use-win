@@ -1325,7 +1325,7 @@ export function createComputerUse(options: ComputerUseOptions) {
           handoffResumedPending = false;
           writeSignals(buildSignalSnapshot({
             tool: name, at: new Date().toISOString(), ok, text,
-            consecutiveNoChange, tainted: taint.dirty(), handoffResumed: resumed,
+            consecutiveNoChange, tainted: taint.dirty(), taintCount: taint.list().length, handoffResumed: resumed,
             ...(overrides.outward === true ? { outward: true } : {}),
             ...(overrides.repair === true ? { repair: true } : {}),
             ...(overrides.anchorMiss === true ? { anchorMiss: true } : {}),

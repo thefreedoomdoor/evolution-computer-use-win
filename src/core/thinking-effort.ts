@@ -163,7 +163,7 @@ export const DEFAULT_THINKING_CONFIG: ThinkingConfig = {
   elevatedEffort: null,
   downshiftAfterSteadySteps: 2,
   upshiftCooldownSteps: 3,
-  maxOtherLaneDeltaTokens: 18000,
+  maxOtherLaneDeltaTokens: 60000,
   triggers: {
     l3_foreground: true,
     procedure_repair: true,
@@ -330,7 +330,7 @@ export function normalizeThinkingConfig(input: unknown): NormalizeResult {
   }
   let maxOtherLaneDeltaTokens = defaults.maxOtherLaneDeltaTokens;
   if (source.maxOtherLaneDeltaTokens !== undefined) {
-    const res = validateIntRange(source.maxOtherLaneDeltaTokens, 5000, 40000, 'maxOtherLaneDeltaTokens');
+    const res = validateIntRange(source.maxOtherLaneDeltaTokens, 5000, 200000, 'maxOtherLaneDeltaTokens');
     if (!res.ok) return res;
     maxOtherLaneDeltaTokens = res.value;
   }
@@ -405,7 +405,7 @@ export function parseThinkingConfig(raw: unknown, env: Record<string, string | u
     if (res.ok) config.upshiftCooldownSteps = res.value;
   }
   if (source.maxOtherLaneDeltaTokens !== undefined) {
-    const res = validateIntRange(source.maxOtherLaneDeltaTokens, 5000, 40000, 'maxOtherLaneDeltaTokens');
+    const res = validateIntRange(source.maxOtherLaneDeltaTokens, 5000, 200000, 'maxOtherLaneDeltaTokens');
     if (res.ok) config.maxOtherLaneDeltaTokens = res.value;
   }
 

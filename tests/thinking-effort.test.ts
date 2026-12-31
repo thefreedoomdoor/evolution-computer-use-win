@@ -139,7 +139,7 @@ test('DEFAULT_THINKING_CONFIG：v4 默认值（8 个触发器全 true）', () =>
     elevatedEffort: null,
     downshiftAfterSteadySteps: 2,
     upshiftCooldownSteps: 3,
-    maxOtherLaneDeltaTokens: 18000,
+    maxOtherLaneDeltaTokens: 60000,
     triggers: {
       l3_foreground: true, procedure_repair: true, last_step_failed: true, stagnant_screen: true, outward_action: true,
       tainted_session: true, handoff_resume: true, pixel_guess: true,
@@ -206,7 +206,7 @@ test('parseThinkingConfig：非法字段逐项回退默认，不抛错', () => {
   assert.equal(parsed.elevatedEffort, 'high');
   assert.equal(parsed.downshiftAfterSteadySteps, 2);
   assert.equal(parsed.upshiftCooldownSteps, 3);
-  assert.equal(parsed.maxOtherLaneDeltaTokens, 18000);
+  assert.equal(parsed.maxOtherLaneDeltaTokens, 60000);
   assert.equal(parsed.triggers.l3_foreground, false);
   assert.equal(parsed.triggers.last_step_failed, true);
   assert.equal(parsed.triggers.pixel_guess, true);
@@ -320,7 +320,7 @@ test('normalizeThinkingConfig：合法完整对象原样通过', () => {
     elevatedEffort: 'max',
     downshiftAfterSteadySteps: 5,
     upshiftCooldownSteps: 6,
-    maxOtherLaneDeltaTokens: 40000,
+    maxOtherLaneDeltaTokens: 200000,
     triggers: {
       l3_foreground: false, procedure_repair: true, last_step_failed: true, stagnant_screen: true, outward_action: true,
       tainted_session: true, handoff_resume: false, pixel_guess: true,
@@ -366,11 +366,12 @@ test('normalizeThinkingConfig：滞回 3 个整数参数的范围/整数校验',
   assert.equal(expectErr({ downshiftAfterSteadySteps: '2' }), 'downshiftAfterSteadySteps 必须是 1–5 的整数');
   assert.equal(expectErr({ upshiftCooldownSteps: 0 }), 'upshiftCooldownSteps 必须是 1–6 的整数');
   assert.equal(expectErr({ upshiftCooldownSteps: 7 }), 'upshiftCooldownSteps 必须是 1–6 的整数');
-  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 4999 }), 'maxOtherLaneDeltaTokens 必须是 5000–40000 的整数');
-  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 40001 }), 'maxOtherLaneDeltaTokens 必须是 5000–40000 的整数');
-  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 18000.5 }), 'maxOtherLaneDeltaTokens 必须是 5000–40000 的整数');
+  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 4999 }), 'maxOtherLaneDeltaTokens 必须是 5000–200000 的整数');
+  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 200001 }), 'maxOtherLaneDeltaTokens 必须是 5000–200000 的整数');
+  assert.equal(expectErr({ maxOtherLaneDeltaTokens: 18000.5 }), 'maxOtherLaneDeltaTokens 必须是 5000–200000 的整数');
   assert.equal(expectOk({ downshiftAfterSteadySteps: 1, upshiftCooldownSteps: 1, maxOtherLaneDeltaTokens: 5000 }).maxOtherLaneDeltaTokens, 5000);
-  assert.equal(expectOk({ downshiftAfterSteadySteps: 5, upshiftCooldownSteps: 6, maxOtherLaneDeltaTokens: 40000 }).upshiftCooldownSteps, 6);
+  assert.equal(expectOk({ downshiftAfterSteadySteps: 5, upshiftCooldownSteps: 6, maxOtherLaneDeltaTokens: 200000 }).upshiftCooldownSteps, 6);
+  assert.equal(expectOk({ maxOtherLaneDeltaTokens: 200000 }).maxOtherLaneDeltaTokens, 200000);
 });
 
 test('normalizeThinkingConfig：triggers 校验（对象/未知键/布尔值/缺省 true）', () => {
@@ -907,33 +908,33 @@ test('decideEffort：非机械步清零 streak（失败/非机械/非电脑工�
 // ---------- decideEffort：闸门 ----------
 
 test('decideEffort：闸门 > 阻塞（基线车道）并保持 streak、reason=cache_gate_blocked', () => {
-  const blocked = decideEffort(cx({ currentPromptTokens: 18001 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: {} }), cfg({ allowedEfforts: ['low', 'high'] }));
+  const blocked = decideEffort(cx({ currentPromptTokens: 60001 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: {} }), cfg({ allowedEfforts: ['low', 'high'] }));
   assert.equal(blocked.lane, 'follow-host');
   assert.equal(blocked.effort, null);
   assert.equal(blocked.reason, 'cache_gate_blocked');
   assert.deepEqual(blocked.nextState, ns({ lane: null, elevatedRemaining: 0, steadyStreak: 2, lastReason: 'cache_gate_blocked' }));
 });
 
-test('decideEffort：闸门 <= 放行（18000 恰好通过；有快档历史时比较增量）', () => {
+test('decideEffort：闸门 <= 放行（60000 恰好通过；有快档历史时比较增量）', () => {
   const config = cfg({ allowedEfforts: ['low', 'high'] });
-  const exact = decideEffort(cx({ currentPromptTokens: 18000 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: {} }), config);
+  const exact = decideEffort(cx({ currentPromptTokens: 60000 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: {} }), config);
   assert.equal(exact.lane, 'fast');
   assert.equal(exact.reason, 'steady_downshift');
 
-  const history = decideEffort(cx({ currentPromptTokens: 28000 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: { fast: 10000 } }), config);
+  const history = decideEffort(cx({ currentPromptTokens: 70000 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: { fast: 10000 } }), config);
   assert.equal(history.lane, 'fast');
   assert.equal(history.reason, 'steady_downshift');
 
-  const historyBlocked = decideEffort(cx({ currentPromptTokens: 28001 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: { fast: 10000 } }), config);
+  const historyBlocked = decideEffort(cx({ currentPromptTokens: 70001 }), st({ lane: null, steadyStreak: 1, laneLastPromptTokens: { fast: 10000 } }), config);
   assert.equal(historyBlocked.lane, 'follow-host');
   assert.equal(historyBlocked.reason, 'cache_gate_blocked');
 });
 
 test('decideEffort：从未用过快档时闸门按当前 prompt 总量比较（保留 elevated 车道）', () => {
   const config = cfg({ allowedEfforts: ['low', 'high'] });
-  const pass = decideEffort(cx({ currentPromptTokens: 18000 }), st({ lane: 'elevated', steadyStreak: 1, laneLastPromptTokens: { baseline: 17000 } }), config);
+  const pass = decideEffort(cx({ currentPromptTokens: 60000 }), st({ lane: 'elevated', steadyStreak: 1, laneLastPromptTokens: { baseline: 17000 } }), config);
   assert.equal(pass.reason, 'steady_downshift');
-  const block = decideEffort(cx({ currentPromptTokens: 18001 }), st({ lane: 'elevated', steadyStreak: 1, laneLastPromptTokens: { baseline: 17000 } }), config);
+  const block = decideEffort(cx({ currentPromptTokens: 60001 }), st({ lane: 'elevated', steadyStreak: 1, laneLastPromptTokens: { baseline: 17000 } }), config);
   assert.equal(block.lane, 'elevated');
   assert.equal(block.effort, 'high');
   assert.equal(block.reason, 'cache_gate_blocked');

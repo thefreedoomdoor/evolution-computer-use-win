@@ -88,16 +88,17 @@ test('buildSignalSnapshot carries the fixed contract fields in order', () => {
   });
   assert.deepEqual(failed, {
     tool: 'page_read', at: '2026-12-31T00:00:00.000Z', ok: false, errorCode: 'HANDOFF_ACTIVE',
-    consecutiveNoChange: 0, outward: false, repair: false, tainted: true, handoffResumed: false, anchorMiss: false,
+    consecutiveNoChange: 0, outward: false, repair: false, tainted: true, taintCount: 0, handoffResumed: false, anchorMiss: false,
   });
-  assert.deepEqual(Object.keys(failed), ['tool', 'at', 'ok', 'errorCode', 'consecutiveNoChange', 'outward', 'repair', 'tainted', 'handoffResumed', 'anchorMiss']);
+  assert.deepEqual(Object.keys(failed), ['tool', 'at', 'ok', 'errorCode', 'consecutiveNoChange', 'outward', 'repair', 'tainted', 'taintCount', 'handoffResumed', 'anchorMiss']);
+  assert.equal(typeof failed.taintCount, 'number');
   const ok = buildSignalSnapshot({
     tool: 'procedure_run', at: '2026-12-31T00:00:01.000Z', ok: true, text: '做完了。',
-    consecutiveNoChange: 2, outward: true, tainted: false, handoffResumed: true,
+    consecutiveNoChange: 2, outward: true, tainted: false, taintCount: 2, handoffResumed: true,
   });
   assert.deepEqual(ok, {
     tool: 'procedure_run', at: '2026-12-31T00:00:01.000Z', ok: true, errorCode: null,
-    consecutiveNoChange: 2, outward: true, repair: false, tainted: false, handoffResumed: true, anchorMiss: false,
+    consecutiveNoChange: 2, outward: true, repair: false, tainted: false, taintCount: 2, handoffResumed: true, anchorMiss: false,
   });
   const repaired = buildSignalSnapshot({
     tool: 'procedure_run', at: '2026-12-31T00:00:02.000Z', ok: true, text: 'web/检查 没跑通；\n【修复现场包】\n{}',
@@ -108,6 +109,38 @@ test('buildSignalSnapshot carries the fixed contract fields in order', () => {
   assert.equal(repaired.consecutiveNoChange, 0, '负计数归一为 0');
   const missed = buildSignalSnapshot({ tool: 'procedure_run', at: '2026-12-31T00:00:03.000Z', ok: true, text: '（anchor-miss：锚点 保存 没找到）' });
   assert.equal(missed.anchorMiss, true);
+});
+
+test('taintCount normalizes illegal input to 0 and follows deduplicated taint events', () => {
+  const base = { tool: 'page_read', at: '2026-12-31T00:00:00.000Z', ok: true } as const;
+  assert.equal(buildSignalSnapshot({ ...base, taintCount: -1 }).taintCount, 0, '负数归 0');
+  assert.equal(buildSignalSnapshot({ ...base, taintCount: Number.NaN }).taintCount, 0, 'NaN 归 0');
+  assert.equal(buildSignalSnapshot({ ...base, taintCount: Number.POSITIVE_INFINITY }).taintCount, 0, 'Infinity 归 0');
+  assert.equal(buildSignalSnapshot({ ...base, taintCount: '3' as unknown as number }).taintCount, 0, '非 number 归 0');
+  assert.equal(buildSignalSnapshot({ ...base, taintCount: 2.9 }).taintCount, 2, '小数向下取整');
+  // 初始 0；同 kind+source 重复 mark 不加；不同 origin 加 1；desktop kind 也加 1。
+  const taint = new TaintTracker();
+  const snap = () => buildSignalSnapshot({ ...base, tainted: taint.dirty(), taintCount: taint.list().length });
+  assert.equal(snap().taintCount, 0, '初始没有污点');
+  assert.equal(taint.mark('page', 'https://a.test'), true);
+  assert.equal(snap().taintCount, 1);
+  assert.equal(taint.mark('page', 'https://a.test'), false, '同 kind+source 重复 mark 不算新事件');
+  assert.equal(snap().taintCount, 1, '重复 mark 后仍是 1');
+  assert.equal(snap().taintCount, 1, '读快照（taint.list()）不改变污点状态');
+  taint.mark('page', 'https://b.test');
+  assert.equal(snap().taintCount, 2, '新 origin 变 2');
+  taint.mark('desktop', 'app wechat.exe「微信」');
+  assert.equal(snap().taintCount, 3, 'desktop kind 作为新来源再加 1');
+  const fresh = new TaintTracker();
+  fresh.mark('page', 'https://a.test');
+  fresh.mark('desktop', 'app wechat.exe「微信」');
+  const freshSnap = buildSignalSnapshot({ ...base, tainted: fresh.dirty(), taintCount: fresh.list().length });
+  assert.equal(freshSnap.taintCount, 2, 'page 与 desktop 两个来源为 2');
+  assert.equal(typeof freshSnap.taintCount, 'number');
+  // 去重后上限 50：list() 返回副本，长度就是 taintCount。
+  for (let i = 0; i < 60; i += 1) fresh.mark('page', `https://s${i}.test`);
+  assert.equal(fresh.list().length, 50, '最多保留 50 条事件');
+  assert.equal(buildSignalSnapshot({ ...base, tainted: fresh.dirty(), taintCount: fresh.list().length }).taintCount, 50);
 });
 
 test('mergeSignalOverrides only raises true flags and keeps earlier ones', () => {
@@ -274,7 +307,7 @@ test('enabled calls atomically write the snapshot and count consecutive no-chang
   effortOn(dataDir);
   await computer.call('page_click', { ref: 1 });
   const first = readSignal(dataDir);
-  assert.deepEqual(Object.keys(first), ['tool', 'at', 'ok', 'errorCode', 'consecutiveNoChange', 'outward', 'repair', 'tainted', 'handoffResumed', 'anchorMiss']);
+  assert.deepEqual(Object.keys(first), ['tool', 'at', 'ok', 'errorCode', 'consecutiveNoChange', 'outward', 'repair', 'tainted', 'taintCount', 'handoffResumed', 'anchorMiss']);
   assert.equal(first.tool, 'page_click');
   assert.equal(first.ok, true);
   assert.equal(first.errorCode, null);
@@ -282,6 +315,8 @@ test('enabled calls atomically write the snapshot and count consecutive no-chang
   assert.equal(first.outward, false);
   assert.equal(first.repair, false);
   assert.equal(first.tainted, false);
+  assert.equal(first.taintCount, 0, '初始没有污点事件');
+  assert.equal(typeof first.taintCount, 'number');
   assert.equal(first.handoffResumed, false);
   assert.equal(first.anchorMiss, false);
   assert.match(String(first.at), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
@@ -296,12 +331,42 @@ test('enabled calls atomically write the snapshot and count consecutive no-chang
   assert.equal(read.tool, 'page_read');
   assert.equal(read.consecutiveNoChange, 0, '非变更动作 → 清零');
   assert.equal(read.tainted, true, 'page_read 标脏后快照带上 tainted');
+  assert.equal(read.taintCount, 1, 'page_read 标脏一个 origin → taintCount=1');
   await computer.call('page_click', { ref: 1 });
   const again = readSignal(dataDir);
   assert.equal(again.consecutiveNoChange, 1, '清零后重新从 1 数');
   assert.equal(again.tainted, true, '污点保持');
+  assert.equal(again.taintCount, 1, '污点事件数保持');
   assert.equal(evaluateCalls(), 8, '4 次 page_click × 动作前后各 1 次指纹；page_read 不读指纹');
   assert.deepEqual(tmpLeftovers(dataDir), []);
+});
+
+test('snapshot taintCount tracks deduplicated taint marks across calls', async t => {
+  cleanEnv(t);
+  const { dataDir, computer } = setup(t);
+  effortOn(dataDir);
+  await computer.call('page_click', { ref: 1 });
+  assert.equal(readSignal(dataDir).taintCount, 0, '初始 0');
+  computer.taint.mark('page', 'https://a.test');
+  await computer.call('page_click', { ref: 1 });
+  const one = readSignal(dataDir);
+  assert.equal(one.tainted, true);
+  assert.equal(one.taintCount, 1);
+  assert.equal(typeof one.taintCount, 'number');
+  computer.taint.mark('page', 'https://a.test');
+  await computer.call('page_click', { ref: 1 });
+  assert.equal(readSignal(dataDir).taintCount, 1, '同 kind+source 重复 mark 仍为 1');
+  computer.taint.mark('page', 'https://b.test');
+  await computer.call('page_click', { ref: 1 });
+  assert.equal(readSignal(dataDir).taintCount, 2, '新 origin 变 2');
+  computer.taint.mark('desktop', 'app wechat.exe「微信」');
+  await computer.call('page_click', { ref: 1 });
+  assert.equal(readSignal(dataDir).taintCount, 3, '新 desktop 来源再加 1');
+  computer.taint.clear();
+  await computer.call('page_click', { ref: 1 });
+  const cleared = readSignal(dataDir);
+  assert.equal(cleared.tainted, false);
+  assert.equal(cleared.taintCount, 0, '清空污点后归 0');
 });
 
 test('a failed signal write is swallowed and never breaks the tool call', async t => {

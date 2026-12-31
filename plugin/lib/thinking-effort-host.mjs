@@ -13,7 +13,7 @@
  * 配置读写与 HTTP 路由在 plugin/lib/routes.js（routes POST 后调用 setConfig/refreshConfig），
  * 这里不做任何持久化配置写盘。
  */
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -28,6 +28,7 @@ const DESKTOP_MODES = new Set(['off', 'background', 'session', 'foreground']);
 const THINKING_MODE_VALUES = ['follow-host', 'adaptive', 'fast'];
 const EFFORT_ID_RE = /^[a-z][a-z0-9_-]{0,23}$/;
 const MAX_ALLOWED_EFFORTS = 16;
+const MAX_PTC_OUTER_MARKERS = 32;
 const SIGNAL_FRESH_MS = 5000;
 const SIGNAL_FUTURE_MS = 1000;
 const CONFIG_FILE = 'thinking-effort.json';
@@ -45,7 +46,7 @@ function defaultConfig() {
     elevatedEffort: null,
     downshiftAfterSteadySteps: 2,
     upshiftCooldownSteps: 3,
-    maxOtherLaneDeltaTokens: 18000,
+    maxOtherLaneDeltaTokens: 60000,
     triggers: {
       l3_foreground: true,
       procedure_repair: true,
@@ -73,7 +74,7 @@ function cloneConfig(config) {
     elevatedEffort: typeof base.elevatedEffort === 'string' ? base.elevatedEffort : null,
     downshiftAfterSteadySteps: Number.isInteger(base.downshiftAfterSteadySteps) ? base.downshiftAfterSteadySteps : 2,
     upshiftCooldownSteps: Number.isInteger(base.upshiftCooldownSteps) ? base.upshiftCooldownSteps : 3,
-    maxOtherLaneDeltaTokens: Number.isInteger(base.maxOtherLaneDeltaTokens) ? base.maxOtherLaneDeltaTokens : 18000,
+    maxOtherLaneDeltaTokens: Number.isInteger(base.maxOtherLaneDeltaTokens) ? base.maxOtherLaneDeltaTokens : 60000,
     triggers,
     allowSubagentOverride: base.allowSubagentOverride !== false,
   };
@@ -116,7 +117,7 @@ function fallbackConfigFrom(input) {
     elevatedEffort: pickRole(src.elevatedEffort, 1),
     downshiftAfterSteadySteps: int(src.downshiftAfterSteadySteps, 1, 5, base.downshiftAfterSteadySteps),
     upshiftCooldownSteps: int(src.upshiftCooldownSteps, 1, 6, base.upshiftCooldownSteps),
-    maxOtherLaneDeltaTokens: int(src.maxOtherLaneDeltaTokens, 5000, 40000, base.maxOtherLaneDeltaTokens),
+    maxOtherLaneDeltaTokens: int(src.maxOtherLaneDeltaTokens, 5000, 200000, base.maxOtherLaneDeltaTokens),
     triggers,
     allowSubagentOverride: bool(src.allowSubagentOverride, base.allowSubagentOverride),
   };
@@ -145,6 +146,21 @@ function sameSelection(left, right) {
   return String(left.provider || '') === String(right.provider || '')
     && String(left.model || '') === String(right.model || '')
     && (left.reasoningEffort || '') === (right.reasoningEffort || '');
+}
+
+/** 选择的“有效档位”：显式 reasoningEffort 优先，否则回退模型默认档（adapter 默认），都没有 = null。 */
+function effectiveEffortOf(selection, defaultEffort) {
+  if (!selection || typeof selection !== 'object') return null;
+  if (typeof selection.reasoningEffort === 'string' && selection.reasoningEffort) return selection.reasoningEffort;
+  return typeof defaultEffort === 'string' && defaultEffort ? defaultEffort : null;
+}
+
+/** 语义相同：provider/model 相同且有效档位相同（忽略“显式写默认档”与“缺省回退默认档”的写法差异）。 */
+function semanticallySameSelection(left, right, defaultEffort) {
+  if (!left || !right) return false;
+  if (String(left.provider || '') !== String(right.provider || '')) return false;
+  if (String(left.model || '') !== String(right.model || '')) return false;
+  return effectiveEffortOf(left, defaultEffort) === effectiveEffortOf(right, defaultEffort);
 }
 
 function finiteNumber(value) {
@@ -191,6 +207,22 @@ function parseArgs(rawArgs) {
 
 function isOursTool(name) {
   return typeof name === 'string' && TOOL_RE.test(name);
+}
+
+/**
+ * PTC（run_code）内层工具调用：DSH 给内层工具传 exec.parent = { token, host }，
+ * 且 exec.callId = '<outerCallId>:ptc:<n>'；顶层调用没有 parent，callId 也没有 ':ptc:' 后缀。
+ */
+function isInnerPtcCall(exec) {
+  if (!exec || typeof exec !== 'object') return false;
+  if (exec.parent !== undefined) return true;
+  return /:ptc:\d+$/.test(String(exec.callId || ''));
+}
+
+/** 内层 PTC 调用对应的外层调用 id（'<outer>:ptc:<n>' → '<outer>'）。 */
+function outerCallIdOf(exec) {
+  const callId = exec && exec.callId !== undefined && exec.callId !== null ? String(exec.callId) : '';
+  return callId.split(':ptc:')[0];
 }
 
 function shortToolName(name) {
@@ -309,6 +341,7 @@ export function installThinkingEffort(ctx, options) {
     signals: join(dataDir, SIGNALS_FILE),
     active: join(dataDir, ACTIVE_FILE),
     state: join(dataDir, STATE_FILE),
+    debug: join(dataDir, 'thinking-effort-debug.log'),
     desktopMode: join(dataDir, DESKTOP_MODE_FILE),
   };
 
@@ -337,6 +370,14 @@ export function installThinkingEffort(ctx, options) {
     if (at - lastWarnAt < 5000) return;
     lastWarnAt = at;
     try { console.error('[evolution-desktop-mode] ' + message, error === undefined ? '' : error); } catch { /* ignore */ }
+  }
+
+  /** 调试日志：仅当 EVOCU_THINKING_DEBUG=1 时写 <dataDir>/thinking-effort-debug.log（JSONL，默认零开销）。 */
+  function debugLog(payload) {
+    try {
+      if (env.EVOCU_THINKING_DEBUG !== '1') return;
+      appendFileSync(files.debug, JSON.stringify({ at: isoNow(), ...payload }) + '\n');
+    } catch { /* ignore */ }
   }
 
   function isoNow() {
@@ -492,9 +533,12 @@ export function installThinkingEffort(ctx, options) {
         lastApplied: null,
         currentSelection: null,
         selecting: null,
+        ptcOursOuter: new Set(),
         state: createEngineState(),
         currentPromptTokens: 0,
+        promptFloor: null,
         lastSignal: null,
+        lastTaintCount: 0,
         signalsStale: false,
         seenOrigins: new Set(),
         lastDecision: null,
@@ -528,6 +572,8 @@ export function installThinkingEffort(ctx, options) {
       laneLastPromptTokens: {},
     };
     session.lastApplied = null;
+    // 用户/其它插件改模型或档位后前缀已变：清空 prompt floor，等下一次 usage 重新铺底。
+    session.promptFloor = null;
     removeActive(session.id);
   }
 
@@ -539,20 +585,36 @@ export function installThinkingEffort(ctx, options) {
     } catch { return null; }
   }
 
-  /** 尝试把会话选择切到 target；select 异常吞掉并返回 false。 */
-  function selectForSession(session, target) {
+  /** 会话基线路由在 resolveModelInfo 缓存里的默认档（无缓存/失败 = undefined）。 */
+  function defaultEffortForSession(session) {
+    const baseline = session && session.baseline;
+    if (!baseline) return undefined;
+    const entry = modelCache.get(modelCacheKey(baseline.provider, baseline.model));
+    if (entry && !entry.failed && typeof entry.defaultEffort === 'string' && entry.defaultEffort) return entry.defaultEffort;
+    return undefined;
+  }
+
+  /**
+   * 把会话选择切到 target（语义去重）：
+   * - current 与 target 的 provider/model 相同且有效档位一致 → 不写 select，返回 'noop'（不改跟踪）；
+   * - 否则真的写入，只在写入时更新 lastApplied/currentSelection/selecting，返回 'written'；
+   * - select 不可用或抛错返回 'failed'（异常吞掉并回滚跟踪）。
+   */
+  function applySelectionToSession(session, target, options) {
     const agent = session && session.agent;
-    if (!agent || !agent.model || typeof agent.model.select !== 'function') return false;
+    if (!agent || !agent.model || typeof agent.model.select !== 'function') return 'failed';
     const normalizedTarget = cloneSelection(target);
-    if (!normalizedTarget) return false;
+    if (!normalizedTarget) return 'failed';
+    const opts = options && typeof options === 'object' ? options : {};
     const current = safeCurrent(agent);
-    const isBaseline = session.baseline && sameSelection(normalizedTarget, session.baseline);
-    if (current && sameSelection(current, normalizedTarget)) {
-      session.currentSelection = cloneSelection(current);
-      if (isBaseline) session.lastApplied = null;
-      else if (session.lastApplied && sameSelection(session.lastApplied, normalizedTarget)) session.lastApplied = cloneSelection(normalizedTarget);
-      else session.lastApplied = null;
-      return true;
+    const defaultEffort = opts.defaultEffort !== undefined ? opts.defaultEffort : defaultEffortForSession(session);
+    const isBaseline = typeof opts.isBaseline === 'boolean'
+      ? opts.isBaseline
+      : !!(session.baseline && sameSelection(normalizedTarget, session.baseline));
+    if (current && semanticallySameSelection(current, normalizedTarget, defaultEffort)) {
+      // 未写入：保持 current/expected 与 lastApplied 原样（零残留、避免抖动日志）。
+      debugLog({ ev: 'select_noop', sessionId: session.id, current, target: normalizedTarget, defaultEffort, isBaseline });
+      return 'noop';
     }
     const previous = { lastApplied: session.lastApplied, currentSelection: session.currentSelection };
     session.currentSelection = cloneSelection(normalizedTarget);
@@ -560,15 +622,40 @@ export function installThinkingEffort(ctx, options) {
     session.selecting = cloneSelection(normalizedTarget);
     try {
       agent.model.select(cloneSelection(normalizedTarget));
-      return true;
+      debugLog({ ev: 'select_written', sessionId: session.id, previous: current, target: normalizedTarget, defaultEffort, isBaseline });
+      return 'written';
     } catch (error) {
       logWarn('切换思考强度失败：', error);
+      debugLog({ ev: 'select_failed', sessionId: session.id, error: error instanceof Error ? error.message : String(error), target: normalizedTarget });
       session.lastApplied = previous.lastApplied;
       session.currentSelection = previous.currentSelection;
-      return false;
+      return 'failed';
     } finally {
       session.selecting = null;
     }
+  }
+
+  /**
+   * 延迟重试还原：session/event 回调内同步 append model/selection 会被 DSH 的 session.append 重入校验拒绝（select 抛错导致还原失败）。
+   * 因此同步还原失败时，延后到事件派发结束后（下一个宏任务）再试一次；同一会话合并为一次，dispose 后不再执行。
+   */
+  function retryRestore(session, reason) {
+    if (!session || session.pendingRestore) return;
+    session.pendingRestore = true;
+    const timer = setTimeout(() => {
+      session.pendingRestore = false;
+      if (disposed) return;
+      try {
+        const live = sessions.get(session.id) || session;
+        if (!live.baseline) { resetTransient(live); return; }
+        const outcome = applySelectionToSession(live, live.baseline, { isBaseline: true });
+        debugLog({ ev: 'restore_retry', sessionId: live.id, reason, outcome });
+        if (outcome === 'noop') live.lastApplied = null;
+        if (outcome !== 'failed') { resetTransient(live); removeActive(live.id); }
+      } catch (error) { logWarn('延迟还原思考强度失败：', error); }
+    }, 0);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    session.pendingRestoreTimer = timer;
   }
 
   /** 还原宿主基线：select(baseline)（若当前不是基线）+ 清 lane/streak/elevatedRemaining，保留 token 记录。 */
@@ -581,31 +668,24 @@ export function installThinkingEffort(ctx, options) {
     }
     let restored = true;
     const agent = session.agent;
+    debugLog({ ev: 'restore', sessionId: session.id, reason, baseline, hasAgent: !!agent, hasModelSelect: !!(agent && agent.model && typeof agent.model.select === 'function'), current: agent ? safeCurrent(agent) : null });
     if (agent && agent.model && typeof agent.model.select === 'function') {
-      const current = safeCurrent(agent);
-      if (!current || !sameSelection(current, baseline)) {
-        session.selecting = baseline;
-        const previous = { lastApplied: session.lastApplied, currentSelection: session.currentSelection };
+      // 还原宿主基线：有效档位已等于基线时不再写 select（基线无显式 effort 时保持无字段原形）。
+      const outcome = applySelectionToSession(session, baseline, { isBaseline: true });
+      debugLog({ ev: 'restore_outcome', sessionId: session.id, reason, outcome });
+      if (outcome === 'failed') {
+        restored = false;
+        // 事件派发期间重入 append 会被 DSH 拒绝：延后重试一次。
+        retryRestore(session, reason);
+      } else if (outcome === 'noop') {
         session.lastApplied = null;
-        session.currentSelection = cloneSelection(baseline);
-        try { agent.model.select(cloneSelection(baseline)); }
-        catch (error) {
-          logWarn('还原思考强度基线失败：', error);
-          session.lastApplied = previous.lastApplied;
-          session.currentSelection = previous.currentSelection;
-          restored = false;
-        } finally {
-          session.selecting = null;
-        }
-      } else {
-        session.lastApplied = null;
-        session.currentSelection = cloneSelection(baseline);
       }
     } else {
       session.lastApplied = null;
     }
     resetTransient(session);
     if (restored) removeActive(session.id);
+    debugLog({ ev: 'restore_done', sessionId: session.id, reason, restored });
   }
 
   function restoreAllActive(reason) {
@@ -696,18 +776,53 @@ export function installThinkingEffort(ctx, options) {
 
   // --- 事件处理 -------------------------------------------------------------
 
+  /** 登记“某个 PTC 外层调用里有我方工具”，外层 run_code 完成时据此保留本次决策而不按非电脑工具还原。 */
+  function markPtcOursOuter(exec) {
+    const sessionId = exec && exec.agent && exec.agent.session ? exec.agent.session.id : undefined;
+    if (!sessionId) return;
+    const outerId = outerCallIdOf(exec);
+    if (!outerId) return;
+    const session = getSession(sessionId);
+    const markers = session.ptcOursOuter instanceof Set ? session.ptcOursOuter : (session.ptcOursOuter = new Set());
+    if (markers.has(outerId)) return;
+    markers.add(outerId);
+    // 限制大小：超过上限丢弃最旧的标记（正常外层完成会删除，这里只兜底异常残留）。
+    while (markers.size > MAX_PTC_OUTER_MARKERS) {
+      const oldest = markers.values().next().value;
+      if (oldest === undefined) break;
+      markers.delete(oldest);
+    }
+  }
+
   async function onToolsExecute(exec, next) {
     const name = exec && typeof exec.name === 'string' ? exec.name : '';
     if (!isOursTool(name)) {
+      // PTC 内层非我方工具（bash/read 等）：直接放行，不还原、不动状态（不能撤销内层刚设置的覆盖）。
+      if (isInnerPtcCall(exec)) return next();
       try {
-        const sessionId = exec && exec.agent && exec.agent.session ? exec.agent.session.id : undefined;
-        const session = sessionId ? sessions.get(sessionId) : undefined;
-        if (session) restoreSessionToBaseline(session, 'non_computer_tool');
-      } catch (error) { logWarn('非电脑工具还原基线失败：', error); }
-      return next();
+        return await next();
+      } finally {
+        // 顶层非我方工具：等 next() 跑完再判断——外层 run_code 内可能包含我方工具，需等内层登记标记。
+        try {
+          const sessionId = exec && exec.agent && exec.agent.session ? exec.agent.session.id : undefined;
+          const session = sessionId ? sessions.get(sessionId) : undefined;
+          if (session) {
+            const callId = exec && exec.callId !== undefined && exec.callId !== null ? String(exec.callId) : '';
+            const markers = session.ptcOursOuter;
+            if (callId && markers && typeof markers.has === 'function' && markers.has(callId)) {
+              // 外层 run_code 含我方工具：保留决策，只删标记。
+              markers.delete(callId);
+            } else {
+              restoreSessionToBaseline(session, 'non_computer_tool');
+            }
+          }
+        } catch (error) { logWarn('非电脑工具还原基线失败：', error); }
+      }
     }
     const result = await next();
     try {
+      debugLog({ ev: 'tools', name, inner: isInnerPtcCall(exec), callId: exec && exec.callId });
+      if (isInnerPtcCall(exec)) markPtcOursOuter(exec);
       await decideAfterTool(exec, name, result);
     } catch (error) {
       logWarn('思考强度决策失败：', error);
@@ -745,8 +860,10 @@ export function installThinkingEffort(ctx, options) {
         session.lastApplied = null;
       }
     } else {
-      const sameAsOverride = session.lastApplied && sameSelection(current, session.lastApplied);
-      const sameAsBaseline = session.baseline && sameSelection(current, session.baseline);
+      // 用户手动改档检测：与“上次写入值 / 基线”按有效档位比较（显式默认档与缺省默认档视为同一档）。
+      const userChangeDefaultEffort = defaultEffortForSession(session);
+      const sameAsOverride = session.lastApplied && semanticallySameSelection(current, session.lastApplied, userChangeDefaultEffort);
+      const sameAsBaseline = session.baseline && semanticallySameSelection(current, session.baseline, userChangeDefaultEffort);
       if (!sameAsOverride && !sameAsBaseline) {
         // 用户 / 其它插件改了模型或档位：更新基线并清状态与 token 记录。
         session.baseline = cloneSelection(current);
@@ -790,13 +907,24 @@ export function installThinkingEffort(ctx, options) {
     const pixelGuess = pixelByArgs || anchorMissText || (signal && signal.anchorMiss === true);
     const handoffTrigger = handoffByHook || (signal && signal.handoffResumed === true);
     const outwardText = /outward\s*[:：=]\s*true/i.test(text) || text.includes('【外部提交】');
+    // 污点去粘性：优先按子进程 taintCount 增量判定（只对新污点事件升档）；旧信号无 taintCount 时回退 tainted 布尔（兼容粘性）。
+    // 信号过期/不匹配（stale）时一律不重复触发 tainted_session。
+    let taintedHit = false;
+    if (signal && !stale) {
+      if (typeof signal.taintCount === 'number') {
+        const lastTaintCount = finiteNumber(session.lastTaintCount) ? session.lastTaintCount : 0;
+        taintedHit = signal.taintCount > lastTaintCount;
+      } else {
+        taintedHit = signal.tainted === true;
+      }
+    }
     const hitMap = {
       l3_foreground: mode === 'foreground',
       procedure_repair: shortName === 'procedure_save' || text.includes('【修复现场包】') || !!(signal && signal.repair === true),
       last_step_failed: failed,
       stagnant_screen: !!(signal && finiteNumber(signal.consecutiveNoChange) && signal.consecutiveNoChange >= 2),
       outward_action: !!(signal && signal.outward === true) || outwardText,
-      tainted_session: !!(signal && signal.tainted === true),
+      tainted_session: taintedHit,
       handoff_resume: handoffTrigger,
       pixel_guess: pixelGuess,
     };
@@ -836,8 +964,9 @@ export function installThinkingEffort(ctx, options) {
 
     const isFollowHost = decision.lane === 'follow-host' || decision.effort === null || decision.effort === undefined;
     const target = isFollowHost ? baseline : { provider: baseline.provider, model: baseline.model, reasoningEffort: decision.effort };
-    const applied = selectForSession(session, target);
-    if (applied) {
+    // 语义去重：有效档位已一致时不写 select；跟随宿主时按基线原形（无显式 effort 时不带字段）还原。
+    const outcome = applySelectionToSession(session, target, { defaultEffort: modelEfforts.defaultEffort });
+    if (outcome !== 'failed') {
       if (!sameSelection(target, baseline)) recordActive(session);
       else removeActive(session.id);
     }
@@ -860,6 +989,11 @@ export function installThinkingEffort(ctx, options) {
       at,
       sessionId: session.id,
     });
+    // 本轮用该新鲜信号做完决策后，记录已消费的污点事件数（只增不减，避免旧信号重复升档）。
+    if (signal && !stale && typeof signal.taintCount === 'number' && finiteNumber(signal.taintCount)) {
+      const lastTaintCount = finiteNumber(session.lastTaintCount) ? session.lastTaintCount : 0;
+      session.lastTaintCount = Math.max(lastTaintCount, signal.taintCount);
+    }
   }
 
   async function onModelsUpdated() {
@@ -896,9 +1030,11 @@ export function installThinkingEffort(ctx, options) {
       if (!session || typeof session.id !== 'string' || !event || typeof event !== 'object') return;
       const sessionId = session.id;
       const type = event.type;
+      debugLog({ ev: 'session', sessionId, type });
       if (type === 'turn/end') {
         handoffPending = false;
         const state = sessions.get(sessionId);
+        debugLog({ ev: 'turn_end', sessionId, hasState: !!state, hasBaseline: !!(state && state.baseline), hasAgent: !!(state && state.agent), current: state && state.agent ? safeCurrent(state.agent) : null });
         if (!state) return;
         if (state.baseline) restoreSessionToBaseline(state, 'turn_end');
         else resetTransient(state);
@@ -952,6 +1088,17 @@ export function installThinkingEffort(ctx, options) {
         const st = state.state && typeof state.state === 'object' ? state.state : createEngineState();
         const currentLane = st.lane === 'fast' || st.lane === 'single' ? 'fast' : (st.lane === 'elevated' ? 'elevated' : 'baseline');
         const tokens = { ...(st.laneLastPromptTokens && typeof st.laneLastPromptTokens === 'object' ? st.laneLastPromptTokens : {}) };
+        // 会话首次观测到有限正数 promptTokens：当作起始基线（prompt floor），给缺失的
+        // fast/elevated/baseline 键铺底（已有值不覆盖）；之后仍把当前车道写为本次 promptTokens。
+        // 这样从未用过快档时 otherLaneDelta = 当前 prompt 总量 - promptFloor = 插件观察后的增量，
+        // 静态前缀（系统提示 + 工具定义）视作跨车道已同步，首个降档不再被总量永久阻挡；
+        // 决策引擎 decideEffort 只读 laneLastPromptTokens['fast']，无需改动。
+        if (state.promptFloor === null && finiteNumber(promptTokens) && promptTokens > 0) {
+          state.promptFloor = promptTokens;
+          for (const key of ['fast', 'elevated', 'baseline']) {
+            if (!(key in tokens)) tokens[key] = promptTokens;
+          }
+        }
         tokens[currentLane] = promptTokens;
         state.currentPromptTokens = promptTokens;
         state.state = { ...st, laneLastPromptTokens: tokens, currentPromptTokens: promptTokens };
@@ -1015,6 +1162,10 @@ export function installThinkingEffort(ctx, options) {
 
   function dispose() {
     if (disposed) return;
+    for (const session of sessions.values()) {
+      try { if (session.pendingRestoreTimer) clearTimeout(session.pendingRestoreTimer); } catch { /* ignore */ }
+      session.pendingRestore = false;
+    }
     try { restoreAllActive('dispose'); } catch (error) { logWarn('卸载还原失败：', error); }
     try {
       if (activeSessions.size > 0) {
@@ -1177,6 +1328,8 @@ export function installThinkingEffort(ctx, options) {
       steadyStreak: finiteNumber(st.steadyStreak) ? st.steadyStreak : 0,
       laneLastPromptTokens: { ...(st.laneLastPromptTokens && typeof st.laneLastPromptTokens === 'object' ? st.laneLastPromptTokens : {}) },
       currentPromptTokens: finiteNumber(session.currentPromptTokens) ? session.currentPromptTokens : 0,
+      promptFloor: finiteNumber(session.promptFloor) ? session.promptFloor : null,
+      lastTaintCount: finiteNumber(session.lastTaintCount) ? session.lastTaintCount : 0,
       signalsStale: st.signalsStale === true,
       lastDecision: session.lastDecision ? { ...session.lastDecision } : null,
       seenOrigins: session.seenOrigins ? Array.from(session.seenOrigins) : [],

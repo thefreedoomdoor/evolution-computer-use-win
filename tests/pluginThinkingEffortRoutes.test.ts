@@ -113,7 +113,7 @@ const DEFAULT_CONFIG = {
   elevatedEffort: null,
   downshiftAfterSteadySteps: 2,
   upshiftCooldownSteps: 3,
-  maxOtherLaneDeltaTokens: 18000,
+  maxOtherLaneDeltaTokens: 60000,
   triggers: ALL_TRIGGERS_ON,
   allowSubagentOverride: true,
 };
@@ -155,7 +155,7 @@ test('settings.js：损坏/非对象/缺 thinkingEffort 的文件一律返回 {}
 
 // ---------------- 2) GET /thinking-effort ----------------
 
-test('GET /thinking-effort：文件不存在 → 默认 allowedEfforts: []、8 触发器 true、2/3/18000，字段齐全且不写文件', async (t) => {
+test('GET /thinking-effort：文件不存在 → 默认 allowedEfforts: []、8 触发器 true、2/3/60000，字段齐全且不写文件', async (t) => {
   const { api, dataDir } = makeApi(t);
   const reply = await get(api, '/thinking-effort');
   assert.equal(reply.status, 200);
@@ -306,7 +306,7 @@ test('POST /thinking-effort：部分更新合并当前配置、triggers 逐键�
   assert.equal(value.elevatedEffort, 'high', '当前高档仍在池中 → 保留');
   assert.equal(value.downshiftAfterSteadySteps, 4, '未提交字段沿用当前文件值');
   assert.equal(value.upshiftCooldownSteps, 5);
-  assert.equal(value.maxOtherLaneDeltaTokens, 18000);
+  assert.equal(value.maxOtherLaneDeltaTokens, 60000);
   assert.equal(value.allowUnsupportedEfforts, false);
   assert.equal(value.autoSwitch, true);
   assert.equal(value.allowSubagentOverride, true);
@@ -353,8 +353,8 @@ test('POST /thinking-effort：非法档位 id / 数值范围 / 角色不在池 /
     { label: 'downshift 范围', thinkingEffort: { downshiftAfterSteadySteps: 6 }, message: 'downshiftAfterSteadySteps 必须是 1–5 的整数' },
     { label: 'downshift 错类型', thinkingEffort: { downshiftAfterSteadySteps: '2' }, message: 'downshiftAfterSteadySteps 必须是 1–5 的整数' },
     { label: 'upshift 范围', thinkingEffort: { upshiftCooldownSteps: 0 }, message: 'upshiftCooldownSteps 必须是 1–6 的整数' },
-    { label: 'maxOtherLane 范围', thinkingEffort: { maxOtherLaneDeltaTokens: 4999 }, message: 'maxOtherLaneDeltaTokens 必须是 5000–40000 的整数' },
-    { label: 'maxOtherLane 上界', thinkingEffort: { maxOtherLaneDeltaTokens: 40001 }, message: 'maxOtherLaneDeltaTokens 必须是 5000–40000 的整数' },
+    { label: 'maxOtherLane 范围', thinkingEffort: { maxOtherLaneDeltaTokens: 4999 }, message: 'maxOtherLaneDeltaTokens 必须是 5000–200000 的整数' },
+    { label: 'maxOtherLane 上界', thinkingEffort: { maxOtherLaneDeltaTokens: 200001 }, message: 'maxOtherLaneDeltaTokens 必须是 5000–200000 的整数' },
     { label: '未知触发器', thinkingEffort: { triggers: { nope: true } }, message: '未知触发器：nope' },
     { label: '触发器值错类型', thinkingEffort: { triggers: { last_step_failed: 'yes' } }, message: '触发器 last_step_failed 必须是布尔值' },
     { label: 'triggers 错类型', thinkingEffort: { triggers: 'all' }, message: 'triggers 必须是对象' },
@@ -499,7 +499,7 @@ test('引擎缺失：GET/POST /thinking-effort 返回 500 精确文案，/plugin
     autoSwitch: true,
     fastEffort: null,
     elevatedEffort: null,
-    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 18000 },
+    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 60000 },
     triggers: ALL_TRIGGERS_ON,
     lane: 'follow-host',
     hostSupported: false,
@@ -530,7 +530,7 @@ test('GET /plugin-status：只新增 thinkingEffort 字段且放在末尾，其�
     autoSwitch: true,
     fastEffort: null,
     elevatedEffort: null,
-    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 18000 },
+    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 60000 },
     triggers: ALL_TRIGGERS_ON,
     lane: 'follow-host',
     hostSupported: false,
@@ -591,7 +591,7 @@ test('GET /plugin-status.thinkingEffort：宿主 status() 优先，抛错时回�
     autoSwitch: true,
     fastEffort: 'low',
     elevatedEffort: 'high',
-    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 18000 },
+    hysteresis: { downshiftAfterSteadySteps: 2, upshiftCooldownSteps: 3, maxOtherLaneDeltaTokens: 60000 },
     triggers: ALL_TRIGGERS_ON,
     lane: 'dual',
     hostSupported: true,

@@ -88,7 +88,7 @@ const THINKING_DEFAULT_CONFIG = {
   elevatedEffort: null,
   downshiftAfterSteadySteps: 2,
   upshiftCooldownSteps: 3,
-  maxOtherLaneDeltaTokens: 18000,
+  maxOtherLaneDeltaTokens: 60000,
   triggers: {
     l3_foreground: true,
     procedure_repair: true,

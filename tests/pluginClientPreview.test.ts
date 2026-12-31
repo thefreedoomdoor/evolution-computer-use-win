@@ -470,7 +470,7 @@ function thinkingConfig(overrides: Json = {}): Json {
     elevatedEffort: null,
     downshiftAfterSteadySteps: 2,
     upshiftCooldownSteps: 3,
-    maxOtherLaneDeltaTokens: 18000,
+    maxOtherLaneDeltaTokens: 60000,
     triggers: {
       l3_foreground: true,
       procedure_repair: true,
@@ -2588,14 +2588,16 @@ test('思考强度：3 个滞回滑块范围/步进/值显示与 oninput 预览�
   assert.equal(cooldown.props.value, 3);
   const gate = sliderByLabel(harness, root, '对面车道未同步增量闸门');
   assert.equal(gate.props.min, 5000);
-  assert.equal(gate.props.max, 40000);
+  assert.equal(gate.props.max, 200000);
   assert.equal(gate.props.step, 1000);
-  assert.equal(gate.props.value, 18000);
+  assert.equal(gate.props.value, 60000);
   let text = textOf(harness.view(root));
   assert.ok(text.includes('2 步'));
   assert.ok(text.includes('3 步'));
-  assert.ok(text.includes('18000 tokens'));
+  assert.ok(text.includes('60000 tokens'));
   assert.ok(text.includes('对面车道落后超限则暂不切'));
+  assert.ok(text.includes('5000–200000'));
+  assert.ok(text.includes('默认 60000'));
 
   sliderByLabel(harness, root, '连续机械步数达到 N 步才降档').props.onInput({ target: { value: '4' } });
   await flushImmediate();
@@ -2706,7 +2708,7 @@ test('思考强度：每次操作立即 POST /thinking-effort，请求体含完�
   assert.equal(sent.autoSwitch, true);
   assert.equal(sent.downshiftAfterSteadySteps, 2);
   assert.equal(sent.upshiftCooldownSteps, 3);
-  assert.equal(sent.maxOtherLaneDeltaTokens, 18000);
+  assert.equal(sent.maxOtherLaneDeltaTokens, 60000);
   assert.equal(sent.allowSubagentOverride, true);
   assert.deepEqual(Object.keys(sent.triggers).sort(), THINKING_TRIGGER_IDS.slice().sort());
   for (const id of THINKING_TRIGGER_IDS) assert.equal(sent.triggers[id], true);
