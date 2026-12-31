@@ -6,7 +6,7 @@
  * 服务器读到的规范值。
  */
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /** 三窗外观的完整默认值（与服务器 src/appearance.ts 的 DEFAULT_APPEARANCE 一致）。 */
 export const DEFAULT_APPEARANCE = {
@@ -546,4 +546,35 @@ export function atomicWriteJson(file, value) {
     }
     throw error;
   }
+}
+
+// ---------------------------------------------------------------------------
+// thinking-effort.json（思考强度：独立文件，保存时不触碰其它设置文件）
+// ---------------------------------------------------------------------------
+
+/** 思考强度配置文件名（位于 dataDir 下）。 */
+export const THINKING_EFFORT_FILE = 'thinking-effort.json';
+
+export function thinkingEffortPath(dataDir) {
+  return join(dataDir, THINKING_EFFORT_FILE);
+}
+
+/**
+ * 读 thinking-effort.json，只返回 { thinkingEffort?: object }。
+ * 文件缺失、损坏、不是对象或没有 thinkingEffort 对象一律返回 {}，不抛错（调用方走默认值）。
+ */
+export function readThinkingEffortFile(dataDir) {
+  const raw = readJsonFile(thinkingEffortPath(dataDir));
+  if (!isObj(raw) || !isObj(raw.thinkingEffort)) return {};
+  return { thinkingEffort: raw.thinkingEffort };
+}
+
+/**
+ * 原子写 thinking-effort.json，内容固定为 { thinkingEffort: config }。
+ * 只写自己的文件，不碰 appearance.json / app-policies.json / browser-ui.json。失败会抛错。
+ */
+export function writeThinkingEffortFile(dataDir, config) {
+  const value = { thinkingEffort: obj(config) };
+  atomicWriteJson(thinkingEffortPath(dataDir), value);
+  return value;
 }

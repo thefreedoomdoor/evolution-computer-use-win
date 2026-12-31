@@ -3,7 +3,7 @@
 // 以及按策略保留的截图。契约见 docs/design/appearance.md：三个窗口读的同一批文件就在这里。
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { gunzipSync } from 'node:zlib';
 import { auditDir, readAppearance, sharedDataDir } from './appearance.ts';
@@ -90,6 +90,10 @@ const CLEAN_MS = 60_000;
 const DAY_MS = 86_400_000;
 const LIVE_FILE = 'audit-live.tsv';
 const SHOT_DIR = 'shots';
+/** 宿主插件写的最近一次思考强度决策：<dataDir>/thinking-effort-state.json（审计目录是 <dataDir>/audit，所以取上一级）。 */
+const EFFORT_STATE_FILE = 'thinking-effort-state.json';
+/** audit-live.tsv 每行的列数：前 9 列给审计窗，后 3 列是思考强度（mode / applied / reason）。 */
+const LIVE_COLUMNS = 12;
 
 const DAY_NAME = /^audit-(\d{4})-(\d{2})-(\d{2})\.jsonl$/;
 const SHOT_NAME = /^(\d{4})(\d{2})(\d{2})-\d{6}-\d{3}-\d+\.png$/;
@@ -99,7 +103,13 @@ const TRACE_NAME = /^trace-(\d{4}-\d{2}-\d{2})\.(\d+)\.trc(?:\.gz)?$/;
 type Activity = { sessionId?: string; turn?: number | string; progress?: { reasoning?: string } };
 
 /** audit-live.tsv 的一行。 */
-interface LiveRow { at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string; hwnd: string; mode: string }
+interface LiveRow {
+  at: string; ok: boolean; action: string; app: string; detail: string; reason: string; shot: string; hwnd: string; mode: string;
+  effortMode: string; effortApplied: string; effortReason: string;
+}
+
+/** 思考强度状态文件里审计要的三列；缺失、损坏或不是对象都当没有（三列空字符串）。 */
+const NO_EFFORT = { mode: '', applied: '', reason: '' };
 
 const two = (value: number) => String(value).padStart(2, '0');
 const three = (value: number) => String(value).padStart(3, '0');
@@ -233,6 +243,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
   const log = options.log ?? (() => {});
   const activityFile = options.activityFile?.trim() || process.env.EVOCU_ACTIVITY_FILE?.trim() || join(sharedDataDir(), 'activity.json');
   const livePath = join(root, LIVE_FILE);
+  const effortStateFile = join(dirname(root), EFFORT_STATE_FILE);
   let live: LiveRow[] = [];
   let lastClean = 0;
   let closed = false;
@@ -257,6 +268,21 @@ export function createAudit(options: AuditOptions = {}): Audit {
     } catch { /* 还没有，或者正写到一半 */ }
     activity = { at: now, value };
     return value;
+  }
+
+  /** 最近一次思考强度决策：每次记一步读一次（宿主每次决策都会原子改写它）；读不到就三列空，不报错。 */
+  function effortState(): { mode: string; applied: string; reason: string } {
+    try {
+      const raw = readFileSync(effortStateFile, 'utf8').replace(/^\uFEFF/, '');
+      if (!raw.trim()) return NO_EFFORT;
+      const parsed = JSON.parse(raw) as { mode?: unknown; applied?: unknown; reason?: unknown } | null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return NO_EFFORT;
+      return {
+        mode: typeof parsed.mode === 'string' ? parsed.mode : '',
+        applied: typeof parsed.applied === 'string' ? parsed.applied : '',
+        reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+      };
+    } catch { return NO_EFFORT; }
   }
 
   /** agent 没说原因时，用 activity.json 里最后一段思考。 */
@@ -434,7 +460,7 @@ export function createAudit(options: AuditOptions = {}): Audit {
   /** 先写 .tmp 再 rename：审计窗永远读不到半行。 */
   function flush(): void {
     const tmp = `${livePath}.${process.pid}.tmp`;
-    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot, row.hwnd, row.mode].map(cell).join('\t')).join('\n');
+    const body = live.map(row => [row.at, row.ok ? '1' : '0', row.action, row.app, row.detail, row.reason, row.shot, row.hwnd, row.mode, row.effortMode, row.effortApplied, row.effortReason].map(cell).join('\t')).join('\n');
     try {
       writeFileSync(tmp, body ? `${body}\n` : '', 'utf8');
       renameSync(tmp, livePath);
@@ -449,9 +475,10 @@ export function createAudit(options: AuditOptions = {}): Audit {
     try {
       live = readFileSync(livePath, 'utf8').split(/\r?\n/).filter(line => line.trim()).map(line => {
         const cells = line.split('\t');
-        while (cells.length < 9) cells.push('');
-        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = '', hwnd = '', mode = ''] = cells;
-        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot, hwnd, mode };
+        // 旧版本只写 7 列或 9 列：读进来补齐到 12 列，后面的新列空着。
+        while (cells.length < LIVE_COLUMNS) cells.push('');
+        const [at = '', ok = '', action = '', app = '', detail = '', reason = '', shot = '', hwnd = '', mode = '', effortMode = '', effortApplied = '', effortReason = ''] = cells;
+        return { at, ok: ok.trim() === '1', action, app, detail, reason, shot, hwnd, mode, effortMode, effortApplied, effortReason };
       }).slice(-LIVE_ROWS);
     } catch { live = []; }
   }
@@ -709,7 +736,8 @@ export function createAudit(options: AuditOptions = {}): Audit {
         catch (error) { log(`审计没写进去：${errorText(error)}`); }
         const baseDetail = detailOf(entry);
         const detail = tags.length ? `${baseDetail} · ${tags.join(' · ')}` : baseDetail;
-        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail, reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '' });
+        const effort = effortState();
+        live.push({ at: clock(at), ok: entry.ok === true, action: entry.action, app: entry.app, detail, reason: reason ?? '', shot, hwnd: typeof entry.hwnd === 'number' && entry.hwnd > 0 ? String(entry.hwnd) : '', mode: typeof entry.mode === 'string' ? entry.mode : '', effortMode: effort.mode, effortApplied: effort.applied, effortReason: effort.reason });
         if (live.length > LIVE_ROWS) live = live.slice(-LIVE_ROWS);
         flush();
         if (Date.now() - lastClean >= CLEAN_MS) { lastClean = Date.now(); clean(); }

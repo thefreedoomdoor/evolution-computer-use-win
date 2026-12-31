@@ -4,6 +4,7 @@ import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
 import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopAnchor, type DesktopHandoffSpec, type DesktopProcedure, type DesktopStep, type ExtractSpec, type HandoffSpec, type HandoffVerify, type MixedProcedure, type MixedStep, type Procedure, type Step, type Target } from './format.ts';
 import { handoffId, type HandoffHook } from './handoff.ts';
+import type { SignalOverrides } from './signals.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
 export interface Driver {
@@ -59,8 +60,8 @@ export interface Hands {
   /** 当前绑定窗口的状态（窗口不存在/没有绑定窗口时返回 undefined）。 */
   winState?(): Promise<WindowState | undefined>;
 }
-/** 运行时的可选钩子：人工盲接管（handoff）。 */
-export interface RunHooks { handoff?: HandoffHook }
+/** 运行时的可选钩子：人工盲接管（handoff）与思考强度信号（outward/handoffResumed 交给 computer.call 写快照）。 */
+export interface RunHooks { handoff?: HandoffHook; onSignal?: (signal: SignalOverrides) => void }
 /** Multi-surface runtime handed to mixed browser+desktop procedures. */
 export interface MixedRuntime { page?: Driver; desktop?: Hands; session?: Hands; screen?: Hands }
 export type RunDriver = Driver | Hands | MixedRuntime;
@@ -169,6 +170,7 @@ async function waitHandoff(
   if (signal?.aborted) throw signal.reason ?? new Error('aborted');
   if (outcome === 'halted') return { ok: false, halted: true, error: '检测到急停（desktop-stopped），已立即中止剩余步骤' };
   if (outcome === 'cancel' || outcome === 'timeout') return { ok: false, error: handoffFailure(outcome, timeoutSeconds) };
+  hooks?.onSignal?.({ handoffResumed: true });
   if (verify) {
     const why = await verify();
     if (why) return { ok: false, error: `HANDOFF_VERIFY_FAILED：${why}` };
@@ -338,7 +340,7 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Run
     try {
       const res = await executePageStep(step, ctx, driver, vars, values, signal);
       if (res.rows !== undefined) rows = res.rows;
-      if (outward) outwardDone = true;
+      if (outward) { outwardDone = true; hooks?.onSignal?.({ outward: true }); }
     } catch (error) {
       if (signal?.aborted) throw error;
       const page = await driver.brief().catch(() => '（读不到当前页面）');
@@ -466,9 +468,9 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
         if (resolved.miss) notes.push(resolved.miss);
         const result = await hands.act(resolved.input);
         if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
-        if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; guardBase = undefined; guardReady = false; }
+      if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; guardBase = undefined; guardReady = false; }
       }
-      if (outward) outwardDone = true;
+      if (outward) { outwardDone = true; hooks?.onSignal?.({ outward: true }); }
     } catch (error) {
       if (signal?.aborted) throw error;
       const early = isOpenTooSoon(procedure.steps, index) ? '（回放时步与步之间不停，可能是窗口还没出来；在这一步前面加 wait）' : '';
@@ -530,7 +532,7 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
       try {
         const res = await executePageStep(step, ctx, pageDriver, vars, values, signal);
         if (res.rows !== undefined) rows = res.rows;
-        if (outward) outwardDone = true;
+        if (outward) { outwardDone = true; hooks?.onSignal?.({ outward: true }); }
       } catch (error) {
         if (signal?.aborted) throw error;
         const page = await pageDriver.brief().catch(() => '（读不到当前页面）');
@@ -568,7 +570,7 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
           if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
           if ('open' in step) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); if (step.surface === 'desktop') { desktopGuardBase = undefined; desktopGuardReady = false; } }
         }
-        if (outward) outwardDone = true;
+        if (outward) { outwardDone = true; hooks?.onSignal?.({ outward: true }); }
       } catch (error) {
         if (signal?.aborted) throw error;
         return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };

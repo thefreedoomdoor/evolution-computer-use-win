@@ -43,9 +43,12 @@ import {
   parsePolicies,
   preservePolicyMaxMode,
   readJsonFile,
+  readThinkingEffortFile,
   sanitizeFontName,
   sniffFont,
+  thinkingEffortPath,
   validatePoliciesPayload,
+  writeThinkingEffortFile,
 } from './settings.js';
 
 const MODES = ['off', 'background', 'session', 'foreground'];
@@ -57,6 +60,61 @@ const WINDOW_LIMIT = 60;
 const SMALL_BODY = 64 * 1024;
 const FONT_BODY = 12 * 1024 * 1024;
 const INSTALLED_FONT_CACHE_MS = 5 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// 思考强度（v0.9）：配置只落 <dataDir>/thinking-effort.json，纯函数引擎在
+// lib/core/thinking-effort.js（构建产物）里；缺失时路由 500，状态接口回退安全默认值。
+// ---------------------------------------------------------------------------
+
+const THINKING_ENGINE_MISSING_MESSAGE = '缺少 lib/core/thinking-effort.js，请先运行 npm run build。';
+const THINKING_MODE_VALUES = ['follow-host', 'adaptive', 'fast'];
+const THINKING_EFFORT_ID_RE = /^[a-z][a-z0-9_-]{0,23}$/;
+const THINKING_TRIGGER_KEYS = [
+  'l3_foreground',
+  'procedure_repair',
+  'last_step_failed',
+  'stagnant_screen',
+  'outward_action',
+  'tainted_session',
+  'handoff_resume',
+  'pixel_guess',
+];
+/** 引擎缺失时 /plugin-status.thinkingEffort 的安全默认值（与计划 §3.1 默认配置一致）。 */
+const THINKING_DEFAULT_CONFIG = {
+  allowedEfforts: [],
+  allowUnsupportedEfforts: false,
+  autoSwitch: true,
+  fastEffort: null,
+  elevatedEffort: null,
+  downshiftAfterSteadySteps: 2,
+  upshiftCooldownSteps: 3,
+  maxOtherLaneDeltaTokens: 18000,
+  triggers: {
+    l3_foreground: true,
+    procedure_repair: true,
+    last_step_failed: true,
+    stagnant_screen: true,
+    outward_action: true,
+    tainted_session: true,
+    handoff_resume: true,
+    pixel_guess: true,
+  },
+  allowSubagentOverride: true,
+};
+
+/** 环境变量里是否有有效的思考强度覆盖（EVOCU_THINKING_MODE / EVOCU_THINKING_ALLOWED）。 */
+function hasThinkingEnvOverride(env) {
+  const source = env && typeof env === 'object' ? env : {};
+  const mode = typeof source.EVOCU_THINKING_MODE === 'string' ? source.EVOCU_THINKING_MODE.trim().toLowerCase() : '';
+  if (THINKING_MODE_VALUES.includes(mode)) return true;
+  const allowed = typeof source.EVOCU_THINKING_ALLOWED === 'string' ? source.EVOCU_THINKING_ALLOWED.trim() : '';
+  if (!allowed) return false;
+  const ids = allowed.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
+  return ids.length > 0 && ids.every((id) => THINKING_EFFORT_ID_RE.test(id));
+}
+
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const cloneThinkingDefaults = () => JSON.parse(JSON.stringify(THINKING_DEFAULT_CONFIG));
 
 /** 数据目录：默认 ~/.evolution-computer-use；EVOCU_DATA_DIR 留给测试注入临时目录。 */
 export function defaultDataDir() {
@@ -225,8 +283,11 @@ export function createSettingsApi(options) {
   const fontsDir = join(dataDir, 'fonts');
   const activityFile = join(dataDir, 'activity.json');
   const foregroundSoundFile = foregroundSoundSettingsPath(dataDir);
+  const thinkingEffortFile = thinkingEffortPath(dataDir);
 
   let notify = typeof opts.onOverlayChanged === 'function' ? opts.onOverlayChanged : () => {};
+  let thinkingEngineImport = null;
+  let cachedThinkingEngine = null;
 
   function readAppearance() {
     return parseAppearance(readJsonFile(appearanceFile));
@@ -283,6 +344,253 @@ export function createSettingsApi(options) {
 
   function writeMode(mode) {
     atomicWriteJson(modeFile, { desktopMode: mode });
+  }
+
+  // --- 思考强度（v0.9）：读文件 + 纯函数引擎 + 宿主状态；只读写 thinking-effort.json ---
+
+  /** 引擎加载：注入的 options.thinkingEffort.engine 优先（显式 null = 测试里模拟缺失）；否则懒加载构建产物并缓存成功结果。 */
+  async function loadThinkingEngine() {
+    const injected = opts.thinkingEffort;
+    if (injected && injected.engine !== undefined) return injected.engine || null;
+    if (cachedThinkingEngine) return cachedThinkingEngine;
+    if (!thinkingEngineImport) {
+      thinkingEngineImport = import(new URL('../../lib/core/thinking-effort.js', import.meta.url).href)
+        .then((mod) => {
+          cachedThinkingEngine = mod;
+          return mod;
+        })
+        .catch(() => null);
+    }
+    return thinkingEngineImport;
+  }
+
+  /** 同步取已就绪的引擎（collectPluginStatus 是同步的）；注入的引擎随时可读。 */
+  function thinkingEngineSync() {
+    const injected = opts.thinkingEffort;
+    if (injected && injected.engine !== undefined) return injected.engine || null;
+    return cachedThinkingEngine || null;
+  }
+
+  /** 宿主模块注入的 status()（同步/异步都兼容）；没有或抛错返回 null。 */
+  async function readThinkingHostStatus() {
+    const provider = opts.thinkingEffort && opts.thinkingEffort.status;
+    if (typeof provider !== 'function') return null;
+    try {
+      const value = provider();
+      const resolved = value && typeof value.then === 'function' ? await value : value;
+      return isPlainObject(resolved) ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** collectPluginStatus 是同步的：只接受宿主同步返回的对象。 */
+  function readThinkingHostStatusSync() {
+    const provider = opts.thinkingEffort && opts.thinkingEffort.status;
+    if (typeof provider !== 'function') return null;
+    try {
+      const value = provider();
+      return isPlainObject(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function thinkingConfigSourceOf(hostStatus) {
+    if (hostStatus && typeof hostStatus.configSource === 'string' && hostStatus.configSource) return hostStatus.configSource;
+    return hasThinkingEnvOverride(process.env) ? 'env' : 'file';
+  }
+
+  /** 标准档位 id（固定 7 档）+ 当前模型声明的额外档位 id（升序）。 */
+  function thinkingLadder(engine, modelEfforts) {
+    const tiers = Array.isArray(engine.THINKING_TIERS) ? engine.THINKING_TIERS : [];
+    const standard = Array.isArray(engine.THINKING_TIER_IDS)
+      ? engine.THINKING_TIER_IDS.map(String)
+      : tiers.map((tier) => (typeof tier === 'string' ? tier : String((tier && tier.id) || ''))).filter(Boolean);
+    const known = new Set(standard);
+    const declared = modelEfforts && Array.isArray(modelEfforts.efforts) ? modelEfforts.efforts : [];
+    const extra = Array.from(new Set(
+      declared
+        .map((item) => (typeof item === 'string' ? item : item && item.id))
+        .filter((id) => typeof id === 'string' && id && !known.has(id))
+    )).sort();
+    return standard.concat(extra);
+  }
+
+  /** 读文件 → engine.parseThinkingConfig；引擎异常时退回安全默认值，不抛。 */
+  function parseThinkingConfigSafe(engine, raw, env) {
+    try {
+      const parsed = engine.parseThinkingConfig(raw, env);
+      return isPlainObject(parsed) ? parsed : cloneThinkingDefaults();
+    } catch {
+      return cloneThinkingDefaults();
+    }
+  }
+
+  /** GET/POST /thinking-effort：只读写 <dataDir>/thinking-effort.json，不碰其它设置文件。 */
+  async function thinkingEffortRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'POST') {
+      writeJson(res, 405, { ok: false, message: 'method not allowed' });
+      return;
+    }
+    const engine = await loadThinkingEngine();
+    if (!engine) {
+      writeJson(res, 500, { ok: false, message: THINKING_ENGINE_MISSING_MESSAGE });
+      return;
+    }
+    if (method === 'GET') {
+      const config = parseThinkingConfigSafe(engine, readThinkingEffortFile(dataDir), process.env);
+      const hostStatus = await readThinkingHostStatus();
+      const activeModel = hostStatus && isPlainObject(hostStatus.activeModel) ? hostStatus.activeModel : null;
+      const modelEfforts = activeModel || { provider: '', model: '', efforts: [] };
+      let effective = [];
+      let roles = { fastEffort: null, elevatedEffort: null };
+      try {
+        effective = engine.effectiveEfforts(config, modelEfforts) || [];
+        roles = engine.reconcileRoles(config, effective) || roles;
+      } catch {
+        /* 引擎异常时退回空池与空角色，面板仍能显示默认档位 */
+      }
+      writeJson(res, 200, {
+        ok: true,
+        value: config,
+        status: hostStatus,
+        model: activeModel,
+        effectiveEfforts: effective,
+        roles,
+        ladder: thinkingLadder(engine, modelEfforts),
+        presets: engine.PRESETS,
+        tiers: engine.THINKING_TIERS,
+        configSource: thinkingConfigSourceOf(hostStatus),
+      });
+      return;
+    }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) {
+      writeJson(res, body.status || 400, { ok: false, message: body.message });
+      return;
+    }
+    const submitted = isPlainObject(body.value) && isPlainObject(body.value.thinkingEffort) ? body.value.thinkingEffort : null;
+    if (!submitted) {
+      writeJson(res, 400, { ok: false, message: '请求体缺失 thinkingEffort 对象' });
+      return;
+    }
+    // 与文件里的当前配置合并（不带 env 覆盖）：只接受已知顶层键，triggers 逐键合并。
+    const current = parseThinkingConfigSafe(engine, readThinkingEffortFile(dataDir), {});
+    const known = new Set(Object.keys(current));
+    const merged = { ...current };
+    for (const key of Object.keys(submitted)) {
+      if (!known.has(key) || key === 'triggers') continue;
+      merged[key] = submitted[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(submitted, 'triggers')) {
+      merged.triggers = isPlainObject(submitted.triggers)
+        ? { ...(isPlainObject(current.triggers) ? current.triggers : {}), ...submitted.triggers }
+        : submitted.triggers;
+    }
+    let checked;
+    try {
+      checked = engine.normalizeThinkingConfig(merged);
+    } catch (error) {
+      writeJson(res, 400, { ok: false, message: messageOf(error) });
+      return;
+    }
+    if (!checked || checked.ok !== true) {
+      writeJson(res, 400, { ok: false, message: (checked && checked.message) || '思考强度设置不合法' });
+      return;
+    }
+    try {
+      writeThinkingEffortFile(dataDir, checked.value);
+    } catch (error) {
+      console.error('[evolution-desktop-mode] 写 thinking-effort.json 失败：', error);
+      writeJson(res, 500, { ok: false, message: '保存思考强度设置失败：' + messageOf(error) });
+      return;
+    }
+    const host = opts.thinkingEffort;
+    if (host && typeof host.setConfig === 'function') {
+      try {
+        const result = host.setConfig(checked.value);
+        if (result && typeof result.then === 'function') await result;
+      } catch {
+        /* 通知宿主失败不影响已保存的配置 */
+      }
+    }
+    if (host && typeof host.refreshConfig === 'function') {
+      try {
+        const result = host.refreshConfig();
+        if (result && typeof result.then === 'function') await result;
+      } catch {
+        /* 同上 */
+      }
+    }
+    const status = await readThinkingHostStatus();
+    writeJson(res, 200, { ok: true, value: checked.value, status: status ?? null, message: '已保存思考强度设置。' });
+  }
+
+  /** /plugin-status.thinkingEffort：宿主真实状态优先；没有宿主模块时只读文件算最小对象；引擎缺失给安全默认值。 */
+  function buildThinkingEffortStatus() {
+    const hostStatus = readThinkingHostStatusSync();
+    if (hostStatus) return hostStatus;
+    const configSource = thinkingConfigSourceOf(null);
+    const engine = thinkingEngineSync();
+    if (!engine) {
+      return {
+        allowedEfforts: [],
+        effectiveEfforts: [],
+        allowUnsupportedEfforts: false,
+        autoSwitch: true,
+        fastEffort: null,
+        elevatedEffort: null,
+        hysteresis: {
+          downshiftAfterSteadySteps: THINKING_DEFAULT_CONFIG.downshiftAfterSteadySteps,
+          upshiftCooldownSteps: THINKING_DEFAULT_CONFIG.upshiftCooldownSteps,
+          maxOtherLaneDeltaTokens: THINKING_DEFAULT_CONFIG.maxOtherLaneDeltaTokens,
+        },
+        triggers: { ...THINKING_DEFAULT_CONFIG.triggers },
+        lane: 'follow-host',
+        hostSupported: false,
+        activeModelSupportsEffort: null,
+        fallbackReason: 'plugin_lib_missing',
+        activeModel: null,
+        lastDecision: null,
+        configSource,
+      };
+    }
+    const config = parseThinkingConfigSafe(engine, readThinkingEffortFile(dataDir), process.env);
+    const modelEfforts = { provider: '', model: '', efforts: [] };
+    let effective = [];
+    let roles = { fastEffort: null, elevatedEffort: null };
+    let lane = 'follow-host';
+    try {
+      effective = engine.effectiveEfforts(config, modelEfforts) || [];
+      roles = engine.reconcileRoles(config, effective) || roles;
+      const advice = engine.laneAdvice(config, effective, modelEfforts);
+      if (advice && typeof advice.kind === 'string') lane = advice.kind;
+    } catch {
+      /* 兜底值已经就绪 */
+    }
+    return {
+      allowedEfforts: Array.isArray(config.allowedEfforts) ? config.allowedEfforts : [],
+      effectiveEfforts: Array.isArray(effective) ? effective : [],
+      allowUnsupportedEfforts: Boolean(config.allowUnsupportedEfforts),
+      autoSwitch: config.autoSwitch !== false,
+      fastEffort: roles.fastEffort ?? null,
+      elevatedEffort: roles.elevatedEffort ?? null,
+      hysteresis: {
+        downshiftAfterSteadySteps: config.downshiftAfterSteadySteps,
+        upshiftCooldownSteps: config.upshiftCooldownSteps,
+        maxOtherLaneDeltaTokens: config.maxOtherLaneDeltaTokens,
+      },
+      triggers: isPlainObject(config.triggers) ? config.triggers : { ...THINKING_DEFAULT_CONFIG.triggers },
+      lane,
+      hostSupported: false,
+      activeModelSupportsEffort: null,
+      fallbackReason: null,
+      activeModel: null,
+      lastDecision: null,
+      configSource,
+    };
   }
 
   /** 写不了模式文件就如实回 500，不能把“没保存”说成 saved-only。 */
@@ -1184,6 +1492,8 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
   }
 
   function collectPluginStatus(verifyHashes) {
+    // 顺手预热思考强度引擎（同步函数拿不到 await；pluginStatusRoute 会先等它就绪）。
+    if (!cachedThinkingEngine) void loadThinkingEngine();
     const checks = [];
     const nodeVer = process.version;
     const [major, minor] = parseNodeMajorMinor(nodeVer);
@@ -1309,6 +1619,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       lastSelftest: readLastSelftestSummary(),
       canInstallBrowser: existsSync(FETCH_CHROMIUM_SCRIPT),
       canInstallHeaded: existsSync(FETCH_CHROMIUM_HEADED_SCRIPT),
+      thinkingEffort: buildThinkingEffortStatus(),
     };
   }
 
@@ -1399,6 +1710,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     const method = (req.method || 'GET').toUpperCase();
     if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
     if (!sameOrigin(req)) { writeJson(res, 403, { ok: false, message: 'forbidden' }); return; }
+    await loadThinkingEngine();
     const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
     const verify = url.searchParams.get('verify') === '1';
     writeJson(res, 200, { ok: true, value: collectPluginStatus(verify) });
@@ -1805,6 +2117,10 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     if (payload.id !== undefined && payload.id !== state.id) { writeJson(res, 409, { ok: false, message: '这次手动接管已经过期或不是同一个。' }); return; }
     try { atomicJson(HANDOFF_CONTROL_FILE, { id: state.id, action, at: new Date().toISOString() }); }
     catch (error) { writeJson(res, 500, { ok: false, message: '写手动接管控制文件失败：' + messageOf(error) }); return; }
+    if (action === 'continue') {
+      // 通知宿主模块：下一步命中 handoff_resume 升档触发器（失败不影响这次继续）。
+      try { opts.thinkingEffort?.onHandoffContinue?.(); } catch { /* ignore */ }
+    }
     writeJson(res, 200, { ok: true, action, message: action === 'continue' ? '已继续；接下来会做只读校验。' : '已取消这次手动接管。' });
   }
   function handoffContinueRoute(req, res) { return handoffControl(req, res, 'continue'); }
@@ -1933,6 +2249,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     modeFile,
     settingsFile,
     policiesFile,
+    thinkingEffortFile,
     fontsDir,
     foregroundSoundFile,
     init,
@@ -1952,6 +2269,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       { path: '/fonts/delete', handler: guarded(fontsDeleteRoute) },
       { path: '/apps', handler: guarded(appsRoute) },
       { path: '/policies', handler: guarded(policiesRoute) },
+      { path: '/thinking-effort', handler: guarded(thinkingEffortRoute) },
       { path: '/session/status', handler: guarded(sessionStatusRoute) },
       { path: '/session/repair', handler: guarded(sessionRepairRoute) },
       { path: '/session/preview', handler: guarded(sessionPreviewRoute) },

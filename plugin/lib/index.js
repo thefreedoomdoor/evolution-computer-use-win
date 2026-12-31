@@ -13,12 +13,15 @@
  *  3. 挂上 lib/activity.mjs：订阅 DSH 的思考流、回合事件和工具执行，把「正在想什么 /
  *     正在做什么 / 第几步」原子写进 activity.json，
  *     由 evolution-computer-use 的浮窗助手读出来画在桌面上。
+ *  4. 挂上 lib/thinking-effort-host.mjs（v0.9）：读 thinking-effort.json、按需订阅 DSH 事件，
+ *     用 agent.model.select 只改本会话下一步的思考强度；allowedEfforts 为空时零订阅、零写盘。
  */
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { installActivity } from './activity.mjs';
 import { installForegroundSound } from './foreground-sound.mjs';
+import { installThinkingEffort } from './thinking-effort-host.mjs';
 import { createSettingsApi } from './routes.js';
 
 export const name = 'evolution-desktop-mode';
@@ -85,8 +88,27 @@ export function apply(ctx, config) {
   // activity.mjs 要在接口建好之后才能挂；浮窗刷新用闭包兜住，
   // 下面再用 setNotify 换成正式的 publish（写完后立刻刷新桌面浮窗）。
   let activity = null;
+  // 思考强度宿主模块与设置接口之间的桥：routes.js 通过 options.thinkingEffort 读写状态 / 通知配置变化。
+  // engine 初始为 undefined（routes 自己懒加载 lib 产物）；宿主加载完成后回填（显式 null 表示构建产物缺失）。
+  let thinkingHost = null;
+  const thinkingEffortBridge = {
+    engine: undefined,
+    status: () => {
+      try { return thinkingHost ? thinkingHost.status() : null; } catch { return null; }
+    },
+    setConfig: (value) => {
+      try { return thinkingHost ? thinkingHost.setConfig(value) : undefined; } catch { return undefined; }
+    },
+    refreshConfig: () => {
+      try { return thinkingHost ? thinkingHost.refreshConfig() : undefined; } catch { return undefined; }
+    },
+    onHandoffContinue: () => {
+      try { thinkingHost?.notifyHandoffContinue?.(); } catch { /* 通知失败不影响 /handoff/continue */ }
+    },
+  };
   const api = createSettingsApi({
     config: config ?? {},
+    thinkingEffort: thinkingEffortBridge,
     onOverlayChanged: () => {
       try {
         if (activity && typeof activity.publish === 'function') activity.publish();
@@ -147,6 +169,21 @@ export function apply(ctx, config) {
     installForegroundSound(ctx, { dataDir: api.dataDir });
   } catch (error) {
     console.error('[evolution-desktop-mode] 提示音监听启动失败：', error);
+  }
+
+  try {
+    thinkingHost = installThinkingEffort(ctx, {
+      dataDir: api.dataDir,
+      onEngineLoaded: (engine) => { thinkingEffortBridge.engine = engine || null; },
+    });
+  } catch (error) {
+    console.error('[evolution-desktop-mode] 思考强度宿主启动失败：', error);
+    thinkingHost = null;
+  }
+  if (typeof ctx?.on === 'function') {
+    ctx.on('dispose', () => {
+      try { thinkingHost?.dispose?.(); } catch { /* 卸载还原失败不影响插件卸载 */ }
+    });
   }
 
   const register = (sctx) => {

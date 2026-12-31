@@ -1,13 +1,17 @@
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Faults, errorText, extractErrorCode } from './shared/faults.ts';
+import { durableWrite } from './shared/files.ts';
 import { createBrowser, type Browser } from './browser/browser.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
+import { buildSignalSnapshot, createSignalsGate, isChangeAction, mergeSignalOverrides, nextNoChangeCount, SIGNALS_FILE, THINKING_EFFORT_FILE, type SignalOverrides, type ThinkingSignalSnapshot } from './procedures/signals.ts';
 import { computerTools } from './tools.ts';
 import { taintTrackerFromEnv, type TaintTracker } from './procedures/taint.ts';
 import { HandoffController } from './procedures/handoff.ts';
@@ -249,6 +253,14 @@ export function createComputerUse(options: ComputerUseOptions) {
     dataDir: options.dataDir,
     onPrivacy: active => { if (active) { setOverlayActive(false); clearSessionIdle(); } },
   });
+  /** v0.9 思考强度信号：宿主模块读 <dataDir>/thinking-signals.json；只有 enabled（非 follow-host）才对写盘/指纹做任何事。 */
+  const signalsFile = join(options.dataDir, SIGNALS_FILE);
+  const signalsGate = createSignalsGate({ file: join(options.dataDir, THINKING_EFFORT_FILE) });
+  /** 本次 call 的补充信号（outward/handoffResumed/repair/anchorMiss）：用 AsyncLocalStorage 隔离，并发调用各自 await 不串。 */
+  const callSignals = new AsyncLocalStorage<SignalOverrides>();
+  let consecutiveNoChange = 0;
+  /** 用户点「继续」后的一次性标志：下一次 call 结束写入快照时带上 handoffResumed，然后清除。 */
+  let handoffResumedPending = false;
   const library = createProcedureLibrary(options.proceduresDir ?? join(options.dataDir, 'procedures'), { faults });
   const browser = options.browser ?? createBrowser({ dataDir: options.dataDir, profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
@@ -916,6 +928,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     const list = computerTools({
       browser, library, ...(messages ? { messages } : {}), routines: () => routines(), health: () => faults.list(),
       taint, handoff,
+      reportSignals: partial => { const store = callSignals.getStore(); if (store) mergeSignalOverrides(store, partial); },
       isHalted: isHaltedNow,
       withDesktopLock: fn => withActionLock('interactive', desktopMode(), fn),
       init: async input => {
@@ -1173,6 +1186,72 @@ export function createComputerUse(options: ComputerUseOptions) {
     } catch { /* 审计坏了也不能弄坏一次工具调用 */ }
   }
 
+  const signalsHash = (text: string) => createHash('sha256').update(text).digest('hex');
+  /** 当前页面可见文本 + 标题地址的廉价指纹（只在启用且变更类动作成功时算；走只读接口，不标污点）。 */
+  async function pageFingerprint(): Promise<string | null> {
+    try {
+      const status = (browser as unknown as { status?: () => { state?: string } }).status?.();
+      if (!status || status.state !== 'running') return null;
+      return await browser.run(async page => {
+        const where = await page.location();
+        let text = '';
+        try {
+          const value = await page.evaluate('return document.body ? String(document.body.innerText ?? "") : ""', {});
+          if (typeof value === 'string') text = value;
+        } catch { /* 读不到正文（如只读桥接）时只用标题与地址 */ }
+        return signalsHash(`${where}\n${text}`);
+      });
+    } catch { return null; }
+  }
+  const FINGERPRINT_EDGE = 64;
+  function fingerprintFile(): string { return join(tmpdir(), `evolution-cu-signals-${process.pid}-${randomBytes(6).toString('hex')}.jpg`); }
+  /** 桌面指纹：绑定窗口状态（或前台/子会话窗口身份）+ 助手截图的 16×16 print；取不到返回 null（未知）。 */
+  async function desktopFingerprint(): Promise<string | null> {
+    const file = fingerprintFile();
+    const shotArgs = () => ({ file, edge: FINGERPRINT_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1 });
+    try {
+      const mode = desktopMode();
+      if (mode === 'session' && sessionUse) {
+        const about = sessionUse.desktop.about?.();
+        const shot = about?.hwnd !== undefined
+          ? await sessionUse.helper.call('shot', { hwnd: about.hwnd, ...shotArgs() })
+          : await sessionUse.helper.call('screen', shotArgs());
+        const print = typeof shot.print === 'string' ? shot.print : '';
+        return print ? signalsHash(`session|${about?.exe ?? ''}|${about?.title ?? ''}|${print}`) : null;
+      }
+      if (mode === 'foreground' && desktopUse?.foreground) {
+        const about = desktopUse.foreground.screen.about?.();
+        const shot = await desktopUse.foreground.driver.call('screen', shotArgs());
+        const print = typeof shot.print === 'string' ? shot.print : '';
+        return print ? signalsHash(`screen|${about?.exe ?? ''}|${about?.title ?? ''}|${print}`) : null;
+      }
+      if (desktopUse) {
+        const state = await desktopUse.desktop.winState?.();
+        if (!state) return null;
+        const shot = await desktopUse.driver.call('shot', { hwnd: state.hwnd, ...shotArgs() });
+        const print = typeof shot.print === 'string' ? shot.print : '';
+        return print ? signalsHash(`desktop|${JSON.stringify(state)}|${print}`) : null;
+      }
+      return null;
+    } catch { return null; }
+    finally { try { rmSync(file, { force: true }); } catch { /* ignore */ } }
+  }
+  /** 变更类动作前后的廉价指纹（只在启用时按需调用；取不到就是未知，计数清零）。 */
+  async function actionFingerprint(name: string): Promise<string | null> {
+    if (name.startsWith('page_')) return await pageFingerprint();
+    if (name === 'desktop') return await desktopFingerprint();
+    return null;
+  }
+  /** 原子写信号快照（tmp + rename）；写失败吞掉，绝不影响工具调用本身。 */
+  function writeSignals(snapshot: ThinkingSignalSnapshot): void {
+    try {
+      mkdirSync(options.dataDir, { recursive: true });
+      durableWrite(signalsFile, JSON.stringify(snapshot) + '\n');
+    } catch (error) {
+      try { options.log?.(`没能写思考强度信号：${errorText(error)}`); } catch { /* ignore */ }
+    }
+  }
+
   /** 用户主动 init：临时把桌面控制打开（不启动助手），这样桌面自测也有东西可测。 */
   async function init(opts: { full?: boolean; selftest?: boolean; allowNetwork?: boolean; sessionEnv?: boolean; scan?: InitOptions['scan']; selftestRun?: InitOptions['selftestRun'] } = {}): Promise<InitReport> {
     const was = desktopUse !== undefined;
@@ -1214,7 +1293,12 @@ export function createComputerUse(options: ComputerUseOptions) {
     /** 当前 handoff（手动接管）状态：没有在等待时返回 null。 */
     handoffState: () => handoff.state(),
     /** 用户点「继续」/「取消」（同进程测试与 CLI 用；设置页走文件跨进程）。 */
-    handoffContinue: (id?: string) => handoff.continue(id),
+    handoffContinue: (id?: string) => {
+      const ok = handoff.continue(id);
+      // 一次性标志：继续后的下一次 call 写快照时带 handoffResumed（宿主据此升档）。
+      if (ok) handoffResumedPending = true;
+      return ok;
+    },
     handoffCancel: (id?: string) => handoff.cancel(id),
     init,
     autoInit,
@@ -1224,33 +1308,64 @@ export function createComputerUse(options: ComputerUseOptions) {
     tools,
     /** Runs one tool by name. A failure rejects with the reason the agent should read. */
     async call(name: string, args: unknown, signal: AbortSignal = new AbortController().signal): Promise<ToolResult> {
-      if (handoff.active() && name !== 'computer_use') {
-        const waiting = handoff.state();
-        throw new Error(`HANDOFF_ACTIVE：用户正在手动操作${waiting?.prompt ? `：${waiting.prompt}` : ''}。等用户在 DSH 设置页点「继续」后再调用 ${name}`);
-      }
-      const tool = tools().find(entry => entry.name === name);
-      if (!tool) throw new Error(`没有 ${name} 这个工具${name === 'desktop' ? '：桌面控制没有打开，要请用户打开' : ''}`);
       const asked = (args ?? {}) as Record<string, unknown>;
-      const isPageTool = name.startsWith('page_');
-      const runTool = async (): Promise<ToolResult> => {
-        if (isPageTool) await beginBrowserBanner();
-        try {
-          return await tool.execute(args as Record<string, unknown>, { signal });
-        } finally {
-          if (isPageTool) finishBrowserBanner();
+      const overrides: SignalOverrides = {};
+      return await callSignals.run(overrides, async () => {
+        // 思考强度信号：未启用（follow-host）时既不读指纹也不写盘（零侵入）。
+        const signalsOn = signalsGate.isEnabled();
+        const changeAction = signalsOn && isChangeAction(name, asked);
+        const fingerprintBefore = changeAction ? await actionFingerprint(name) : null;
+        /** 每次调用结束写一次快照（成功与失败都写）；写失败吞掉。 */
+        const finishSignals = async (ok: boolean, text: string): Promise<void> => {
+          const resumed = handoffResumedPending || overrides.handoffResumed === true;
+          if (!signalsOn) { consecutiveNoChange = 0; handoffResumedPending = false; return; }
+          const eligible = ok && changeAction;
+          const fingerprintAfter = eligible ? await actionFingerprint(name) : null;
+          consecutiveNoChange = nextNoChangeCount(consecutiveNoChange, { eligible, before: fingerprintBefore, after: fingerprintAfter });
+          handoffResumedPending = false;
+          writeSignals(buildSignalSnapshot({
+            tool: name, at: new Date().toISOString(), ok, text,
+            consecutiveNoChange, tainted: taint.dirty(), handoffResumed: resumed,
+            ...(overrides.outward === true ? { outward: true } : {}),
+            ...(overrides.repair === true ? { repair: true } : {}),
+            ...(overrides.anchorMiss === true ? { anchorMiss: true } : {}),
+          }));
+        };
+        if (handoff.active() && name !== 'computer_use') {
+          const waiting = handoff.state();
+          const message = `HANDOFF_ACTIVE：用户正在手动操作${waiting?.prompt ? `：${waiting.prompt}` : ''}。等用户在 DSH 设置页点「继续」后再调用 ${name}`;
+          await finishSignals(false, message);
+          throw new Error(message);
         }
-      };
-      let result: ToolResult;
-      const startedAt = Date.now();
-      try { result = isPageTool ? await runPageSerialized(runTool) : await runTool(); }
-      catch (error) {
-        const msg = errorText(error);
-        auditedTool(name, asked, false, msg, Date.now() - startedAt, error);
-        throw new Error(msg + asides(), { cause: error });
-      }
-      auditedTool(name, asked, true, result.text, Date.now() - startedAt);
-      pushPipFromResult(name, asked, result);
-      return { ...result, text: result.text + asides() };
+        const tool = tools().find(entry => entry.name === name);
+        if (!tool) {
+          const message = `没有 ${name} 这个工具${name === 'desktop' ? '：桌面控制没有打开，要请用户打开' : ''}`;
+          await finishSignals(false, message);
+          throw new Error(message);
+        }
+        const isPageTool = name.startsWith('page_');
+        const runTool = async (): Promise<ToolResult> => {
+          if (isPageTool) await beginBrowserBanner();
+          try {
+            return await tool.execute(args as Record<string, unknown>, { signal });
+          } finally {
+            if (isPageTool) finishBrowserBanner();
+          }
+        };
+        let result: ToolResult;
+        const startedAt = Date.now();
+        try { result = isPageTool ? await runPageSerialized(runTool) : await runTool(); }
+        catch (error) {
+          const msg = errorText(error);
+          await finishSignals(false, msg);
+          auditedTool(name, asked, false, msg, Date.now() - startedAt, error);
+          throw new Error(msg + asides(), { cause: error });
+        }
+        auditedTool(name, asked, true, result.text, Date.now() - startedAt);
+        pushPipFromResult(name, asked, result);
+        await finishSignals(true, result.text);
+        return { ...result, text: result.text + asides() };
+      });
     },
     desktopOn: () => desktopUse !== undefined || sessionUse !== undefined,
     foregroundOn: () => userForeground,

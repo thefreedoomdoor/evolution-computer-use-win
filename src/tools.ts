@@ -10,6 +10,7 @@ import { buildRepairPack, checkArgs, cut, failureWithHint, fallbackText, noteRun
 import { applyProcedurePatch, desktopAdvice, isWebAddress, WEB_ONLY, type Computer, type DesktopAnchor, type MessageMap, type Param, type Procedure } from './procedures/format.ts';
 import { lintProcedure, lintText } from './procedures/lint.ts';
 import { isRiskyProcedure, originOf, type TaintTracker } from './procedures/taint.ts';
+import { pageBatchOutward, type SignalOverrides } from './procedures/signals.ts';
 import type { HandoffHook } from './procedures/handoff.ts';
 import type { WindowState } from './procedures/run.ts';
 import { distillTrace, type DistillOptions } from './trace/distill.ts';
@@ -73,6 +74,8 @@ export interface ToolsDeps {
   withDesktopLock?<T>(fn: () => Promise<T>): Promise<T>;
   /** Optional hook to distill recent trace segments when `procedure_save(fromTrace)` omits inline trace text. */
   distillRecentTrace?(options: DistillOptions): Promise<Procedure>;
+  /** 思考强度信号（v0.9）：工具处理器把本次调用补充的信号（outward 等）交给 computer.call 写快照。 */
+  reportSignals?(signal: SignalOverrides): void;
 }
 
 /**
@@ -239,6 +242,8 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         confirm: input.confirm === true,
         returnDelta: input.returnDelta !== false,
       });
+      // 只有带 confirm:true 且真的执行过 outward 步骤才算“向外动作”（未确认的边界强停不算）。
+      if (pageBatchOutward(input.confirm === true, steps, outcome)) deps.reportSignals?.({ outward: true });
       if (!outcome.ok) throw new Error(outcome.text);
       await markPageRead(p, 'page_batch');
       return outcome.text;
@@ -413,7 +418,11 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         } catch { /* popup detection is best-effort if listing fails */ }
       }
       const runBatchWork = () => runBatch(steps, {
-        act: step => target.act(step),
+        act: step => {
+          // runBatch 先查 outward 边界（未确认直接抛错、不会调 act）；走到这里说明这一步已被确认执行。
+          if ((step as DesktopInput & { outward?: boolean }).outward === true) deps.reportSignals?.({ outward: true });
+          return target.act(step);
+        },
         signal: context.signal,
         isHalted: deps.isHalted,
         stopOnError: input.stopOnError !== false,
@@ -532,7 +541,9 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
     const procedure = deps.library.get(path);
     if (!procedure) throw new Error(`没有 ${path} 这个操作，先用 computer_use 看看有哪些`);
     if (procedure.draft) throw new Error(`PROCEDURE_DRAFT：${path} 是草稿，等待用户在设置页「操作审阅」批准后才能回放`);
-    const hooks = deps.handoff ? { handoff: deps.handoff } : undefined;
+    const hooks = deps.handoff || deps.reportSignals
+      ? { ...(deps.handoff ? { handoff: deps.handoff } : {}), ...(deps.reportSignals ? { onSignal: deps.reportSignals } : {}) }
+      : undefined;
     checkArgs(procedure, input);
     const kept = deps.library.kept(path);
     if (procedure.where === 'mixed') {

@@ -11,6 +11,7 @@
  *   GET/POST/DELETE /fonts               字体列表、上传、删除
  *   GET  /apps                           运行中的窗口（仿 OBS 窗口捕捉）
  *   GET/POST /policies                   按应用的前后台策略
+ *   GET/POST /thinking-effort            思考强度自定义档位池、角色、滞回规则与触发器
  *
  * 只用 require('react') 的 createElement，不引入构建步骤；样式全部内联，
  * 颜色 / 边框优先取 DSH 主题变量 --dsw-alias-*。
@@ -2122,6 +2123,815 @@ window.__ModuleLoader__.load({
 
 
     // --- 设置容器 -----------------------------------------------------------
+    // --- 思考强度自定义面板（v0.9）----------------------------------------------
+
+    // 标准 7 档元数据：与 src/core/thinking-effort.ts 的 THINKING_TIERS 同源。
+    // 色系常量只用于高亮边框 / LED / 角标点缀；卡片背景与文字一律取 DSH 主题变量，亮暗自动适配。
+    const THINKING_TIER_META = [
+      { id: 'off', label: 'Off', cn: '关闭', desc: '不发推理参数', color: '#94a3b8' },
+      { id: 'minimal', label: 'Minimal', cn: '极简', desc: '极速点击/翻页', color: '#22d3ee' },
+      { id: 'low', label: 'Low', cn: '低', desc: '常规机械步进', color: '#34d399' },
+      { id: 'medium', label: 'Medium', cn: '中', desc: '均衡探索操作', color: '#60a5fa' },
+      { id: 'high', label: 'High', cn: '高', desc: '排错/改版自愈', color: '#fbbf24' },
+      { id: 'xhigh', label: 'XHigh', cn: '超高', desc: '复杂跨端规划', color: '#fb923c' },
+      { id: 'max', label: 'Max', cn: '极限', desc: '深度推理上限', color: '#c084fc' },
+    ];
+    const THINKING_STANDARD_IDS = THINKING_TIER_META.map((tier) => tier.id);
+    const THINKING_EXTRA_TIER_COLOR = 'var(--dsw-alias-brand-primary, #5b8def)';
+
+    const THINKING_MAIN_TRIGGERS = [
+      { id: 'l3_foreground', label: 'L3 前台接管' },
+      { id: 'procedure_repair', label: 'procedure_save / 修复' },
+      { id: 'last_step_failed', label: '上一步失败重试' },
+      { id: 'stagnant_screen', label: '连续 2 步画面无变化' },
+      { id: 'outward_action', label: '外部提交 (outward)' },
+    ];
+    const THINKING_EXTRA_TRIGGERS = [
+      { id: 'tainted_session', label: '污点会话' },
+      { id: 'handoff_resume', label: '人工接管恢复' },
+      { id: 'pixel_guess', label: '桌面纯像素定位' },
+    ];
+
+    // 配置默认值：与 plan §3.1 一致；GET /thinking-effort 缺字段时用它补齐，POST 时提交完整对象。
+    const THINKING_DEFAULT_CONFIG = {
+      allowedEfforts: [],
+      allowUnsupportedEfforts: false,
+      autoSwitch: true,
+      fastEffort: null,
+      elevatedEffort: null,
+      downshiftAfterSteadySteps: 2,
+      upshiftCooldownSteps: 3,
+      maxOtherLaneDeltaTokens: 18000,
+      triggers: {
+        l3_foreground: true,
+        procedure_repair: true,
+        last_step_failed: true,
+        stagnant_screen: true,
+        outward_action: true,
+        tainted_session: true,
+        handoff_resume: true,
+        pixel_guess: true,
+      },
+      allowSubagentOverride: true,
+    };
+
+    // 预设本地兜底：服务端 presets 缺失或为空时使用；有服务端数据时以服务端为准。
+    const THINKING_FALLBACK_PRESETS = [
+      { id: 'dual', label: '推荐双车道 (low + high)', allowedEfforts: ['low', 'high'] },
+      { id: 'fast-dual', label: '极速双档 (minimal + high)', allowedEfforts: ['minimal', 'high'] },
+      { id: 'triple', label: '三档阶梯 (low/med/high)', allowedEfforts: ['low', 'medium', 'high'] },
+      { id: 'all', label: '全部点亮', allowedEfforts: THINKING_STANDARD_IDS.slice() },
+      { id: 'none', label: '清空 (跟随宿主)', allowedEfforts: [] },
+    ];
+
+    function normalizeThinkingConfig(input) {
+      const source = isObject(input) ? input : {};
+      const triggers = Object.assign({}, THINKING_DEFAULT_CONFIG.triggers);
+      if (isObject(source.triggers)) {
+        Object.keys(triggers).forEach((id) => {
+          if (typeof source.triggers[id] === 'boolean') triggers[id] = source.triggers[id];
+        });
+      }
+      const allowed = Array.isArray(source.allowedEfforts)
+        ? source.allowedEfforts.filter((id) => typeof id === 'string' && id)
+        : [];
+      const numberOr = (value, fallback) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+      return {
+        allowedEfforts: Array.from(new Set(allowed)),
+        allowUnsupportedEfforts: typeof source.allowUnsupportedEfforts === 'boolean' ? source.allowUnsupportedEfforts : THINKING_DEFAULT_CONFIG.allowUnsupportedEfforts,
+        autoSwitch: typeof source.autoSwitch === 'boolean' ? source.autoSwitch : THINKING_DEFAULT_CONFIG.autoSwitch,
+        fastEffort: typeof source.fastEffort === 'string' && source.fastEffort ? source.fastEffort : null,
+        elevatedEffort: typeof source.elevatedEffort === 'string' && source.elevatedEffort ? source.elevatedEffort : null,
+        downshiftAfterSteadySteps: numberOr(source.downshiftAfterSteadySteps, THINKING_DEFAULT_CONFIG.downshiftAfterSteadySteps),
+        upshiftCooldownSteps: numberOr(source.upshiftCooldownSteps, THINKING_DEFAULT_CONFIG.upshiftCooldownSteps),
+        maxOtherLaneDeltaTokens: numberOr(source.maxOtherLaneDeltaTokens, THINKING_DEFAULT_CONFIG.maxOtherLaneDeltaTokens),
+        triggers,
+        allowSubagentOverride: typeof source.allowSubagentOverride === 'boolean' ? source.allowSubagentOverride : THINKING_DEFAULT_CONFIG.allowSubagentOverride,
+      };
+    }
+
+    function normalizeThinkingModel(model) {
+      if (!isObject(model)) return null;
+      const raw = Array.isArray(model.efforts) ? model.efforts : [];
+      const efforts = [];
+      const seen = new Set();
+      raw.forEach((item) => {
+        let entry = null;
+        if (typeof item === 'string' && item) {
+          entry = { id: item, name: item, description: '' };
+        } else if (isObject(item) && typeof item.id === 'string' && item.id) {
+          entry = {
+            id: item.id,
+            name: typeof item.name === 'string' && item.name ? item.name : item.id,
+            description: typeof item.description === 'string' ? item.description : '',
+          };
+        }
+        if (entry && !seen.has(entry.id)) {
+          seen.add(entry.id);
+          efforts.push(entry);
+        }
+      });
+      return {
+        provider: typeof model.provider === 'string' ? model.provider : '',
+        model: typeof model.model === 'string' ? model.model : '',
+        efforts,
+        defaultEffort: typeof model.defaultEffort === 'string' && model.defaultEffort ? model.defaultEffort : null,
+        currentEffort: typeof model.currentEffort === 'string' && model.currentEffort ? model.currentEffort : null,
+      };
+    }
+
+    // 档位列表：服务端 tiers（字符串或对象均可）+ 本地 7 档元数据兜底 + 模型声明的额外档位（如 ultra）追加在后。
+    function buildThinkingTiers(serverTiers, extraIds) {
+      const metaById = {};
+      THINKING_TIER_META.forEach((tier) => { metaById[tier.id] = tier; });
+      const list = [];
+      const seen = new Set();
+      const add = (id, extra) => {
+        if (typeof id !== 'string' || !id || seen.has(id)) return;
+        seen.add(id);
+        const meta = metaById[id] || null;
+        const label = (extra && (extra.label || extra.name)) || (meta && meta.label) || id;
+        const cn = (extra && (extra.cn || extra.zh)) || (meta && meta.cn) || '';
+        const desc = (extra && (extra.desc || extra.description)) || (meta && meta.desc) || '';
+        list.push({
+          id,
+          label: String(label),
+          cn: String(cn),
+          desc: String(desc),
+          color: (meta && meta.color) || THINKING_EXTRA_TIER_COLOR,
+        });
+      };
+      const sourceTiers = Array.isArray(serverTiers) && serverTiers.length ? serverTiers : THINKING_TIER_META;
+      sourceTiers.forEach((item) => {
+        if (typeof item === 'string') add(item, null);
+        else if (isObject(item) && typeof item.id === 'string') add(item.id, item);
+      });
+      THINKING_TIER_META.forEach((tier) => add(tier.id, null));
+      (extraIds || []).forEach((item) => {
+        if (typeof item === 'string') add(item, null);
+        else if (isObject(item) && typeof item.id === 'string') add(item.id, item);
+      });
+      return list;
+    }
+
+    // 有效点亮池：与服务端 effectiveEfforts 同源，前端本地重算以便点击后立即重绘。
+    function computeThinkingEffective(config, declaredIds, orderedIds) {
+      const allowedSet = new Set(Array.isArray(config.allowedEfforts) ? config.allowedEfforts : []);
+      const allowUnsupported = config.allowUnsupportedEfforts === true;
+      return orderedIds.filter((id) => allowedSet.has(id) && (allowUnsupported || declaredIds.includes(id)));
+    }
+
+    // 角色校正：留空池 → null；保留仍有效角色；非法快档 → 最低有效档、非法高档 → 最高有效档；单档 → 两角色相同（锁定）。
+    function reconcileThinkingRoles(fastEffort, elevatedEffort, effective) {
+      if (!effective.length) return { fastEffort: null, elevatedEffort: null };
+      return {
+        fastEffort: effective.includes(fastEffort) ? fastEffort : effective[0],
+        elevatedEffort: effective.includes(elevatedEffort) ? elevatedEffort : effective[effective.length - 1],
+      };
+    }
+
+    // 档位映射预览（§3.3）：角色被强行点亮为未声明档位时，提示实际会映射到哪个已声明档位。
+    function mapThinkingEffort(requested, declaredOrdered, orderedIds) {
+      if (typeof requested !== 'string' || !requested) return null;
+      if (!declaredOrdered.length) return null;
+      if (declaredOrdered.includes(requested)) return requested;
+      const nonOffDeclared = declaredOrdered.filter((id) => id !== 'off');
+      if (requested === 'off') {
+        if (nonOffDeclared.length) return nonOffDeclared[0];
+        return declaredOrdered.includes('off') ? 'off' : null;
+      }
+      const rank = orderedIds.indexOf(requested);
+      if (rank >= 0) {
+        const lower = nonOffDeclared.filter((id) => {
+          const idx = orderedIds.indexOf(id);
+          return idx >= 0 && idx <= rank;
+        });
+        if (lower.length) return lower[lower.length - 1];
+      }
+      return nonOffDeclared[0] || declaredOrdered[0] || null;
+    }
+
+    // 车道提示条文案（plan §6.2 原文）：按有效点亮数 0 / 1 / 2 / ≥3 切换。
+    function thinkingLaneText(count) {
+      if (count <= 0) return '跟随宿主（follow-host，零侵入，不与 dsh-reasoning-level 等插件冲突）';
+      if (count === 1) return '单车道锁定（无跨档冷启动损耗）';
+      if (count === 2) return '双车道推荐配置（兼顾操作速度与 Prompt Cache 命中率）';
+      return '多车道提醒（每多启用 1 档会新增一条缓存链与冷启动税）';
+    }
+
+    function normalizeThinkingPresets(serverPresets) {
+      const list = [];
+      const seen = new Set();
+      const push = (item) => {
+        if (!isObject(item) || typeof item.id !== 'string' || !item.id || seen.has(item.id)) return;
+        const fallback = THINKING_FALLBACK_PRESETS.find((preset) => preset.id === item.id) || null;
+        seen.add(item.id);
+        list.push({
+          id: item.id,
+          label: typeof item.label === 'string' && item.label ? item.label : (fallback ? fallback.label : item.id),
+          allowedEfforts: Array.isArray(item.allowedEfforts)
+            ? item.allowedEfforts.filter((id) => typeof id === 'string' && id)
+            : (fallback ? fallback.allowedEfforts.slice() : []),
+        });
+      };
+      if (Array.isArray(serverPresets)) serverPresets.forEach(push);
+      if (!list.length) THINKING_FALLBACK_PRESETS.forEach(push);
+      return list;
+    }
+
+    // 设置页独立标签页「思考强度」：档位池 + 角色/滞回/触发器，全部即时 POST /thinking-effort。
+    function ThinkingEffortPanel() {
+      const [config, setConfig] = react.useState(null);
+      const [payload, setPayload] = react.useState(null);
+      const [hostStatus, setHostStatus] = react.useState(null);
+      const [sliderDraft, setSliderDraft] = react.useState({});
+      const [error, setError] = react.useState('');
+      const [notice, setNotice] = react.useState('');
+      const [loading, setLoading] = react.useState(true);
+      const [saving, setSaving] = react.useState(false);
+      const alive = react.useRef(true);
+      const seq = react.useRef(0);
+      const lastGood = react.useRef(null);
+      const savingRef = react.useRef(false);
+
+      const mergePayload = (data, previous) => {
+        const base = previous || {};
+        return {
+          model: data.model !== undefined ? data.model : (base.model || null),
+          status: data.status !== undefined ? data.status : (base.status || null),
+          tiers: Array.isArray(data.tiers) ? data.tiers : (base.tiers || null),
+          presets: Array.isArray(data.presets) ? data.presets : (base.presets || null),
+        };
+      };
+
+      const loadHostStatus = () => {
+        fetchJson(API + '/plugin-status', { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data;
+            const te = data && data.ok && data.value ? data.value.thinkingEffort : null;
+            if (isObject(te)) setHostStatus(te);
+          })
+          .catch(() => { /* 状态刷新失败不阻塞配置面板 */ });
+      };
+
+      const applyGetResult = (data) => {
+        const value = normalizeThinkingConfig(data.value);
+        lastGood.current = value;
+        setConfig(value);
+        setSliderDraft({});
+        setPayload((prev) => mergePayload(data, prev));
+      };
+
+      const load = () => {
+        setLoading(true);
+        fetchJson(API + '/thinking-effort', { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data;
+            if (data && data.ok && data.value) {
+              applyGetResult(data);
+              setError('');
+            } else {
+              setError((data && data.message) || ('读取思考强度设置失败（HTTP ' + result.status + '）'));
+            }
+          })
+          .catch(() => { if (alive.current) setError('读取思考强度设置失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setLoading(false); });
+        loadHostStatus();
+      };
+
+      // 轮询只刷新 activeModel/status/lastDecision 与档位元数据，不用服务端配置覆盖本地正在编辑的草稿。
+      const poll = () => {
+        if (!alive.current) return;
+        fetchJson(API + '/thinking-effort', { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data;
+            if (data && data.ok && data.value) setPayload((prev) => mergePayload(data, prev));
+          })
+          .catch(() => { /* 轮询失败忽略 */ });
+        loadHostStatus();
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        load();
+        const timer = setInterval(() => { poll(); }, 3000);
+        return () => {
+          alive.current = false;
+          if (timer) clearInterval(timer);
+        };
+      }, []);
+
+      const save = (next) => {
+        const mine = seq.current + 1;
+        seq.current = mine;
+        savingRef.current = true;
+        setConfig(next);
+        setSaving(true);
+        setError('');
+        setNotice('');
+        fetchJson(API + '/thinking-effort', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ thinkingEffort: next }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current || mine !== seq.current) return;
+            const data = result.data || {};
+            if (data && data.ok && data.value) {
+              const value = normalizeThinkingConfig(data.value);
+              lastGood.current = value;
+              setConfig(value);
+              setPayload((prev) => mergePayload(data, prev));
+              if (typeof data.message === 'string' && data.message) setNotice(data.message);
+              setError('');
+            } else {
+              if (lastGood.current) setConfig(lastGood.current);
+              setError((data && data.message) || ('保存思考强度设置失败（HTTP ' + result.status + '）'));
+            }
+          })
+          .catch(() => {
+            if (!alive.current || mine !== seq.current) return;
+            if (lastGood.current) setConfig(lastGood.current);
+            setError('保存思考强度设置失败：本机接口没有响应');
+          })
+          .finally(() => {
+            if (alive.current && mine === seq.current) {
+              savingRef.current = false;
+              setSaving(false);
+            }
+          });
+      };
+
+      if (!config) {
+        return h(
+          Card,
+          null,
+          h(CardTitle, null, '思考强度控制 · 自定义档位'),
+          error ? h(ErrorLine, { text: error }) : null,
+          h('div', { style: hintStyle }, loading ? '正在读取思考强度设置…' : '还没有读取到思考强度设置。')
+        );
+      }
+
+      // 状态合并：/plugin-status.thinkingEffort 优先（更新鲜），缺失字段用 GET /thinking-effort.status 补齐。
+      const mergedStatus = Object.assign({}, (payload && payload.status) || {});
+      if (isObject(hostStatus)) {
+        Object.keys(hostStatus).forEach((key) => {
+          if (hostStatus[key] !== undefined) mergedStatus[key] = hostStatus[key];
+        });
+      }
+      const modelSource = mergedStatus.activeModel != null ? mergedStatus.activeModel : (payload && payload.model ? payload.model : null);
+      const modelInfo = normalizeThinkingModel(modelSource);
+      const declaredIds = modelInfo ? modelInfo.efforts.map((effort) => effort.id) : [];
+      const allowed = config.allowedEfforts || [];
+      const buildExtras = (nextAllowed) => {
+        const extras = [];
+        const seenExtras = new Set();
+        const pushExtra = (id, meta) => {
+          if (typeof id !== 'string' || !id || THINKING_STANDARD_IDS.includes(id) || seenExtras.has(id)) return;
+          seenExtras.add(id);
+          extras.push(meta ? Object.assign({ id }, meta) : id);
+        };
+        (modelInfo ? modelInfo.efforts : []).forEach((effort) => pushExtra(effort.id, { label: effort.name, description: effort.description }));
+        (nextAllowed || []).forEach((id) => pushExtra(id, null));
+        return extras;
+      };
+      const extraIds = buildExtras(allowed);
+      const tierList = buildThinkingTiers(payload && payload.tiers, extraIds);
+      const orderedIds = tierList.map((tier) => tier.id);
+      const effective = computeThinkingEffective(config, declaredIds, orderedIds);
+      const rolesView = reconcileThinkingRoles(config.fastEffort, config.elevatedEffort, effective);
+      const declaredOrdered = orderedIds.filter((id) => declaredIds.includes(id));
+      const presets = normalizeThinkingPresets(payload && payload.presets);
+      const hostSupported = mergedStatus.hostSupported;
+      const fallbackReason = typeof mergedStatus.fallbackReason === 'string' && mergedStatus.fallbackReason ? mergedStatus.fallbackReason : null;
+      const activeModelSupports = mergedStatus.activeModelSupportsEffort;
+      const modelNoEffort = !modelInfo || modelInfo.efforts.length === 0;
+      const lastDecision = isObject(mergedStatus.lastDecision) ? mergedStatus.lastDecision : null;
+      const fullConfig = (patch) => Object.assign({}, config, rolesView, patch || {});
+
+      const toggleTier = (tier) => {
+        const declared = declaredIds.includes(tier.id);
+        const inPool = allowed.includes(tier.id);
+        const disabled = !declared && !config.allowUnsupportedEfforts && !inPool;
+        if (disabled) return;
+        const nextAllowed = inPool ? allowed.filter((id) => id !== tier.id) : allowed.concat([tier.id]);
+        const base = Object.assign({}, config, { allowedEfforts: nextAllowed });
+        const nextTiers = buildThinkingTiers(payload && payload.tiers, buildExtras(nextAllowed));
+        const nextEffective = computeThinkingEffective(base, declaredIds, nextTiers.map((item) => item.id));
+        const nextRoles = reconcileThinkingRoles(config.fastEffort, config.elevatedEffort, nextEffective);
+        save(Object.assign({}, base, nextRoles));
+      };
+
+      const setAllowUnsupported = (checked) => {
+        const base = Object.assign({}, config, { allowUnsupportedEfforts: Boolean(checked) });
+        const nextTiers = buildThinkingTiers(payload && payload.tiers, extraIds);
+        const nextEffective = computeThinkingEffective(base, declaredIds, nextTiers.map((item) => item.id));
+        const nextRoles = reconcileThinkingRoles(config.fastEffort, config.elevatedEffort, nextEffective);
+        save(Object.assign({}, base, nextRoles));
+      };
+
+      const applyPreset = (preset) => {
+        let nextAllowed = preset.allowedEfforts.slice();
+        if (preset.id === 'all') {
+          const extras = declaredIds.filter((id) => !nextAllowed.includes(id));
+          nextAllowed = nextAllowed.concat(extras);
+        }
+        const base = Object.assign({}, config, { allowedEfforts: nextAllowed });
+        const nextTiers = buildThinkingTiers(payload && payload.tiers, buildExtras(nextAllowed));
+        const nextEffective = computeThinkingEffective(base, declaredIds, nextTiers.map((item) => item.id));
+        const nextRoles = reconcileThinkingRoles(config.fastEffort, config.elevatedEffort, nextEffective);
+        save(Object.assign({}, base, nextRoles));
+      };
+
+      const pickRole = (role, id) => {
+        const nextRoles = {
+          fastEffort: role === 'fast' ? id : rolesView.fastEffort,
+          elevatedEffort: role === 'elevated' ? id : rolesView.elevatedEffort,
+        };
+        save(Object.assign({}, config, nextRoles));
+      };
+
+      const setSliderPreview = (key, value) => {
+        setSliderDraft((prev) => Object.assign({}, prev, { [key]: value }));
+      };
+
+      const commitSlider = (key, value) => {
+        setSliderDraft((prev) => {
+          const copy = Object.assign({}, prev);
+          delete copy[key];
+          return copy;
+        });
+        save(fullConfig({ [key]: value }));
+      };
+
+      const toggleTrigger = (id) => {
+        const triggers = Object.assign({}, config.triggers, { [id]: !config.triggers[id] });
+        save(fullConfig({ triggers }));
+      };
+
+      const hostSupportedText = '宿主支持：' + (hostSupported === true ? '是' : hostSupported === false ? '否' : '未知');
+      const fallbackText = '回退原因：' + (fallbackReason || '无');
+      const decisionText = lastDecision
+        ? '最近一次决策：lane=' + String(lastDecision.lane || '-') + ' / effort=' + String(lastDecision.effort == null ? '-' : lastDecision.effort) + ' / reason=' + String(lastDecision.reason || '-') + ' / at=' + String(lastDecision.at || '-') + (lastDecision.mappedFrom ? ' / mappedFrom=' + String(lastDecision.mappedFrom) : '')
+        : '最近一次决策：暂无';
+      const unsupported = hostSupported === false || activeModelSupports === false || mergedStatus.lane === 'unsupported';
+      const unsupportedHint = fallbackReason && unsupported
+        ? h('div', { style: hintStyle }, '宿主/模型不支持自动升降档，已降级为跟随宿主：' + fallbackReason)
+        : null;
+
+      const headerCard = h(
+        Card,
+        null,
+        h(
+          CardTitle,
+          null,
+          '思考强度控制 · 自定义档位',
+          saving ? h('span', { style: hintStyle }, '保存中…') : null
+        ),
+        h('div', { style: hintStyle }, '点击点亮允许大模型使用的思考档位；未点亮的档位不会出现在自动调度与模型可选池中。'),
+        h(
+          'div',
+          { style: { fontSize: '12px', lineHeight: '18px', display: 'flex', flexDirection: 'column', gap: '2px' } },
+          h('div', null, modelInfo ? ('当前对话模型：' + (modelInfo.provider || '未知') + '/' + (modelInfo.model || '未知')) : '当前对话模型：未知（尚无活动会话）'),
+          modelInfo ? h('div', null, '声明档位：' + (modelInfo.efforts.length ? modelInfo.efforts.map((effort) => effort.id).join('、') : '无')) : null,
+          modelInfo ? h('div', null, '当前基线档位：' + (modelInfo.currentEffort || modelInfo.defaultEffort || '未指定')) : null,
+          modelNoEffort ? h('div', { style: hintStyle }, '当前模型未声明思考强度档位，本功能不生效（跟随宿主）') : null
+        ),
+        h(
+          'div',
+          { role: 'status', style: Object.assign({}, hintStyle, { display: 'flex', flexDirection: 'column', gap: '2px' }) },
+          h('div', null, hostSupportedText),
+          h('div', null, fallbackText),
+          h('div', null, decisionText)
+        )
+      );
+
+      const litBadge = '已点亮 ' + effective.length + ' 档';
+      const laneBanner = h(
+        'div',
+        {
+          role: 'status',
+          style: {
+            fontSize: '12px',
+            lineHeight: '18px',
+            padding: '6px 8px',
+            borderRadius: '6px',
+            border: '1px solid ' + (effective.length === 0
+              ? 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))'
+              : effective.length >= 3
+                ? 'var(--dsw-alias-state-warning, #e0a33b)'
+                : 'var(--dsw-alias-brand-primary, #5b8def)'),
+            background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12))',
+            color: 'var(--dsw-alias-label-primary, #f9fafb)',
+          },
+        },
+        thinkingLaneText(effective.length)
+      );
+
+      const tierCards = tierList.map((tier) => {
+        const declared = declaredIds.includes(tier.id);
+        const inPool = allowed.includes(tier.id);
+        const lit = effective.includes(tier.id);
+        const disabled = !declared && !config.allowUnsupportedEfforts && !inPool;
+        const isFast = rolesView.fastEffort === tier.id;
+        const isElevated = rolesView.elevatedEffort === tier.id;
+        const badge = lit
+          ? (isFast && isElevated ? '锁定' : isFast ? '快档' : isElevated ? '高档' : '可选')
+          : (disabled ? '未声明' : '关闭');
+        const mapped = lit && (isFast || isElevated) && !declared && declaredOrdered.length
+          ? mapThinkingEffort(tier.id, declaredOrdered, orderedIds)
+          : null;
+        return h(
+          'button',
+          {
+            key: tier.id,
+            type: 'button',
+            'data-tier': tier.id,
+            'aria-label': tier.label + ' ' + tier.cn,
+            'aria-pressed': lit ? 'true' : 'false',
+            disabled,
+            onClick: () => toggleTier(tier),
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '3px',
+              textAlign: 'left',
+              flex: '1 1 100px',
+              minWidth: '100px',
+              maxWidth: '168px',
+              padding: '8px 10px',
+              borderRadius: '8px',
+              border: '1px solid ' + (lit ? tier.color : 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))'),
+              background: lit ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))' : 'transparent',
+              color: 'var(--dsw-alias-label-primary, #f9fafb)',
+              cursor: disabled ? 'not-allowed' : 'pointer',
+              opacity: disabled ? 0.45 : 1,
+              boxShadow: lit ? '0 0 0 1px ' + tier.color : 'none',
+            },
+          },
+          h(
+            'span',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' } },
+            h('span', {
+              style: {
+                width: '8px',
+                height: '8px',
+                borderRadius: '999px',
+                display: 'inline-block',
+                background: lit ? tier.color : 'var(--dsw-alias-border-l2, rgba(128,128,128,.45))',
+                boxShadow: lit ? '0 0 6px ' + tier.color : 'none',
+              },
+            }),
+            h('span', {
+              style: {
+                fontSize: '10px',
+                lineHeight: '14px',
+                padding: '0 4px',
+                borderRadius: '4px',
+                border: '1px solid ' + (lit ? tier.color : 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))'),
+                color: 'var(--dsw-alias-label-primary, #f9fafb)',
+                fontWeight: 600,
+              },
+              'data-tier-badge': tier.id,
+            }, badge)
+          ),
+          h('span', { style: { fontSize: '12px', fontWeight: 600 } }, tier.label),
+          h('span', { style: { fontSize: '11px', opacity: 0.85 } }, tier.cn),
+          h('span', { style: { fontSize: '10px', lineHeight: '14px', opacity: 0.65 } }, tier.desc),
+          mapped && mapped !== tier.id ? h('span', { style: { fontSize: '10px', lineHeight: '14px', opacity: 0.8 } }, '映射为 ' + mapped) : null
+        );
+      });
+
+      const presetButtons = presets.map((preset) => h(
+        'button',
+        { key: preset.id, type: 'button', 'data-preset': preset.id, style: buttonStyle, onClick: () => applyPreset(preset) },
+        preset.label
+      ));
+
+      const poolCard = h(
+        Card,
+        null,
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            h(CardTitle, null, '大模型可用思考档位池'),
+            h('span', {
+              style: {
+                fontSize: '11px',
+                lineHeight: '16px',
+                padding: '0 6px',
+                borderRadius: '4px',
+                border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+                color: 'var(--dsw-alias-label-primary, #f9fafb)',
+              },
+            }, litBadge)
+          ),
+          h(CheckField, {
+            label: '允许强行点亮未声明档位',
+            checked: config.allowUnsupportedEfforts === true,
+            onChange: setAllowUnsupported,
+          })
+        ),
+        laneBanner,
+        unsupportedHint,
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } }, tierCards),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginTop: '4px' } },
+          h('span', { style: hintStyle }, '快捷预设：'),
+          presetButtons
+        )
+      );
+
+      const rolePills = (role, accentColor) => {
+        if (!effective.length) return [h('span', { key: 'empty', style: hintStyle }, '请先在上方点亮至少 1 个档位')];
+        return effective.map((id) => {
+          const active = (role === 'fast' ? rolesView.fastEffort : rolesView.elevatedEffort) === id;
+          return h(
+            'button',
+            {
+              key: id,
+              type: 'button',
+              'aria-label': (role === 'fast' ? '快档 ' : '高档 ') + id,
+              'aria-pressed': active ? 'true' : 'false',
+              onClick: () => pickRole(role, id),
+              style: Object.assign({}, buttonStyle, {
+                fontFamily: 'Consolas, Menlo, monospace',
+                borderColor: active ? accentColor : undefined,
+                background: active ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))' : 'transparent',
+                fontWeight: active ? 600 : 400,
+              }),
+            },
+            id
+          );
+        });
+      };
+
+      const roleBoxes = h(
+        'div',
+        { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } },
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 220px', padding: '8px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))', background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--dsw-alias-label-primary, #f9fafb)' } }, '机械步进默认档（快档）'),
+            h('span', { style: miniLabelStyle }, 'steady')
+          ),
+          h('div', { style: rowStyle }, rolePills('fast', '#10b981'))
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 220px', padding: '8px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))', background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--dsw-alias-label-primary, #f9fafb)' } }, '排错 / 高危升档目标（高档）'),
+            h('span', { style: miniLabelStyle }, 'elevated')
+          ),
+          h('div', { style: rowStyle }, rolePills('elevated', '#f59e0b'))
+        )
+      );
+
+      const sliderBlock = (opts) => {
+        const draftValue = sliderDraft[opts.key];
+        const value = draftValue != null ? draftValue : config[opts.key];
+        return h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '4px', flex: '1 1 200px', minWidth: '190px' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+            h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-primary, #f9fafb)' } }, opts.label),
+            h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-primary, #f9fafb)' } }, opts.readout(value))
+          ),
+          h('input', {
+            type: 'range',
+            min: opts.min,
+            max: opts.max,
+            step: opts.step,
+            value: value,
+            'aria-label': opts.label,
+            onInput: (event) => setSliderPreview(opts.key, Number(event.target.value)),
+            onChange: (event) => commitSlider(opts.key, Number(event.target.value)),
+            style: { width: '100%', accentColor: 'var(--dsw-alias-brand-primary, #5b8def)' },
+          }),
+          h('div', { style: hintStyle }, opts.hint)
+        );
+      };
+
+      const slidersRow = h(
+        'div',
+        { style: { display: 'flex', flexWrap: 'wrap', gap: '10px' } },
+        sliderBlock({
+          key: 'downshiftAfterSteadySteps',
+          label: '连续机械步数达到 N 步才降档',
+          min: 1,
+          max: 5,
+          step: 1,
+          readout: (value) => String(value) + ' 步',
+          hint: '防止短暂 1 步操作来回换档',
+        }),
+        sliderBlock({
+          key: 'upshiftCooldownSteps',
+          label: '升档后冷却期',
+          min: 1,
+          max: 6,
+          step: 1,
+          readout: (value) => String(value) + ' 步',
+          hint: '升档稳定 N 步后才允许回落',
+        }),
+        sliderBlock({
+          key: 'maxOtherLaneDeltaTokens',
+          label: '对面车道未同步增量闸门',
+          min: 5000,
+          max: 40000,
+          step: 1000,
+          readout: (value) => String(value) + ' tokens',
+          hint: '对面车道落后超限则暂不切',
+        })
+      );
+
+      const triggerChip = (def) => {
+        const active = config.triggers[def.id] !== false;
+        return h(
+          'button',
+          {
+            key: def.id,
+            type: 'button',
+            'data-trigger': def.id,
+            'aria-pressed': active ? 'true' : 'false',
+            onClick: () => toggleTrigger(def.id),
+            style: Object.assign({}, buttonStyle, {
+              borderColor: active ? 'var(--dsw-alias-brand-primary, #5b8def)' : 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+              background: active ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))' : 'transparent',
+              fontWeight: active ? 600 : 400,
+              color: 'var(--dsw-alias-label-primary, #f9fafb)',
+            }),
+          },
+          (active ? '✓ ' : '+ ') + def.label
+        );
+      };
+
+      const triggerRow = h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        h('div', { style: hintStyle }, '强制立即升档触发器（命中后 0ms 切高档）：'),
+        h('div', { style: rowStyle }, THINKING_MAIN_TRIGGERS.map(triggerChip))
+      );
+
+      const extraTriggerRow = h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        h('div', { style: hintStyle }, '补充触发器（v0.8 对接）'),
+        h('div', { style: rowStyle }, THINKING_EXTRA_TRIGGERS.map(triggerChip))
+      );
+
+      const schedulerCard = h(
+        Card,
+        null,
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+            h(CardTitle, null, '调度角色与缓存滞回规则'),
+            h('div', { style: hintStyle }, '从上面已点亮的档位中指定「快档」与「高档」，并控制换档节奏保护 Prompt Cache')
+          ),
+          h(CheckField, {
+            label: '启用自动升降档',
+            checked: config.autoSwitch !== false,
+            onChange: (checked) => save(fullConfig({ autoSwitch: Boolean(checked) })),
+          })
+        ),
+        roleBoxes,
+        slidersRow,
+        triggerRow,
+        extraTriggerRow
+      );
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        error ? h(ErrorLine, { text: error }) : null,
+        notice ? h('div', { style: { fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, notice) : null,
+        headerCard,
+        poolCard,
+        schedulerCard
+      );
+    }
+
+
+
 
     const TABS = [
       { id: 'mode', label: '模式' },
@@ -2132,6 +2942,7 @@ window.__ModuleLoader__.load({
       { id: 'sound', label: '提示音' },
       { id: 'review', label: '操作审阅' },
       { id: 'status', label: '状态检测' },
+      { id: 'thinking', label: '思考强度' },
     ];
 
     const POLICY_MODES = [
@@ -2371,6 +3182,8 @@ window.__ModuleLoader__.load({
         body = h(ProcedureReviewPanel, null);
       } else if (tab === 'status') {
         body = h(PluginStatusPanel, null);
+      } else if (tab === 'thinking') {
+        body = h(ThinkingEffortPanel, null);
       } else if (!appearance) {
         body = h('div', { style: hintStyle }, busy ? '正在读取外观设置…' : '还没有读取到外观设置，请点「重新读取」。');
       } else if (tab === 'banner') {
@@ -3811,6 +4624,7 @@ window.__ModuleLoader__.load({
     exports.ForegroundSoundPanel = ForegroundSoundPanel;
     exports.PluginStatusPanel = PluginStatusPanel;
     exports.ProcedureReviewPanel = ProcedureReviewPanel;
+    exports.ThinkingEffortPanel = ThinkingEffortPanel;
     exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;

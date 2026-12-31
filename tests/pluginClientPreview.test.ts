@@ -448,6 +448,211 @@ function statusWithExtras(overrides: Json = {}): Json {
   };
 }
 
+// --- 思考强度面板（v0.9）测试辅助 -------------------------------------------
+
+const THINKING_TRIGGER_IDS = [
+  'l3_foreground',
+  'procedure_repair',
+  'last_step_failed',
+  'stagnant_screen',
+  'outward_action',
+  'tainted_session',
+  'handoff_resume',
+  'pixel_guess',
+];
+
+function thinkingConfig(overrides: Json = {}): Json {
+  return {
+    allowedEfforts: [],
+    allowUnsupportedEfforts: false,
+    autoSwitch: true,
+    fastEffort: null,
+    elevatedEffort: null,
+    downshiftAfterSteadySteps: 2,
+    upshiftCooldownSteps: 3,
+    maxOtherLaneDeltaTokens: 18000,
+    triggers: {
+      l3_foreground: true,
+      procedure_repair: true,
+      last_step_failed: true,
+      stagnant_screen: true,
+      outward_action: true,
+      tainted_session: true,
+      handoff_resume: true,
+      pixel_guess: true,
+    },
+    allowSubagentOverride: true,
+    ...overrides,
+  };
+}
+
+function thinkingModel(overrides: Json = {}): Json {
+  return {
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'high', name: 'High' },
+    ],
+    defaultEffort: 'high',
+    currentEffort: 'high',
+    ...overrides,
+  };
+}
+
+type ThinkingBackendOptions = {
+  config?: Json;
+  model?: Json | null;
+  presets?: Json;
+  tiers?: Json;
+  lastDecision?: Json | null;
+  fallbackReason?: string | null;
+  hostSupported?: boolean;
+  activeModelSupportsEffort?: boolean | null;
+  lane?: string;
+};
+
+function createThinkingBackend(options: ThinkingBackendOptions = {}) {
+  let config = thinkingConfig(options.config || {});
+  let model: Json | null = options.model === undefined ? thinkingModel() : options.model;
+  let lastDecision: Json | null = options.lastDecision === undefined ? null : options.lastDecision;
+  const hostSupported = options.hostSupported === undefined ? true : options.hostSupported;
+  const activeModelSupportsEffort = options.activeModelSupportsEffort === undefined ? true : options.activeModelSupportsEffort;
+  const fallbackReason = options.fallbackReason === undefined ? null : options.fallbackReason;
+  const posts: Json[] = [];
+  let nextPostError: string | null = null;
+  const buildStatus = () => ({
+    allowedEfforts: config.allowedEfforts,
+    effectiveEfforts: config.allowedEfforts,
+    allowUnsupportedEfforts: config.allowUnsupportedEfforts,
+    autoSwitch: config.autoSwitch,
+    fastEffort: config.fastEffort,
+    elevatedEffort: config.elevatedEffort,
+    hysteresis: {
+      downshiftAfterSteadySteps: config.downshiftAfterSteadySteps,
+      upshiftCooldownSteps: config.upshiftCooldownSteps,
+      maxOtherLaneDeltaTokens: config.maxOtherLaneDeltaTokens,
+    },
+    triggers: config.triggers,
+    lane: options.lane || (config.allowedEfforts.length === 0 ? 'follow-host' : config.allowedEfforts.length === 1 ? 'single' : config.allowedEfforts.length === 2 ? 'dual' : 'multi'),
+    hostSupported,
+    activeModelSupportsEffort,
+    fallbackReason,
+    activeModel: model,
+    lastDecision,
+    configSource: 'file',
+  });
+  const responder: Responder = (url, init) => {
+    if (url === API + '/thinking-effort' && (!init || init.method !== 'POST')) {
+      const payload: Json = {
+        ok: true,
+        value: config,
+        status: buildStatus(),
+        model,
+        effectiveEfforts: config.allowedEfforts,
+        roles: { fastEffort: config.fastEffort, elevatedEffort: config.elevatedEffort },
+        ladder: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      };
+      if (options.presets !== undefined) payload.presets = options.presets;
+      if (options.tiers !== undefined) payload.tiers = options.tiers;
+      return jsonResponse(payload);
+    }
+    if (url === API + '/thinking-effort' && init && init.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      posts.push(body);
+      if (nextPostError) {
+        const message = nextPostError;
+        nextPostError = null;
+        return jsonResponse({ ok: false, message });
+      }
+      config = thinkingConfig(body.thinkingEffort);
+      return jsonResponse({ ok: true, value: config, status: buildStatus(), message: '已保存思考强度设置。' });
+    }
+    if (url === API + '/plugin-status') {
+      return jsonResponse({ ok: true, value: statusWithExtras({ thinkingEffort: buildStatus() }) });
+    }
+    return jsonResponse({ ok: false, message: 'unexpected ' + url });
+  };
+  return {
+    responder,
+    posts,
+    get config() { return config; },
+    setModel(next: Json | null) { model = next; },
+    setLastDecision(next: Json | null) { lastDecision = next; },
+    failNextPost(message: string) { nextPostError = message; },
+  };
+}
+
+function mountThinking(backend: ReturnType<typeof createThinkingBackend>, options: { timers?: FakeTimer[] } = {}) {
+  const harness = createClientHarness({ timers: options.timers || [] });
+  harness.setResponder(backend.responder);
+  const root = harness.mountNamed('ThinkingEffortPanel', {});
+  return { harness, root };
+}
+
+function clickEl(el: Json): void {
+  el.props.onClick({ preventDefault() {}, stopPropagation() {} });
+}
+
+function checkboxByLabel(harness: Harness, root: Json, label: string): Json {
+  const labels = findAll(harness.view(root), (el) => el.type === 'label' && textOf(el).includes(label));
+  assert.equal(labels.length, 1, '应恰好有一个复选框「' + label + '」');
+  const inputs = findAll(labels[0], (el) => el.type === 'input' && el.props.type === 'checkbox');
+  assert.equal(inputs.length, 1, '复选框「' + label + '」应恰有一个 input');
+  return inputs[0];
+}
+
+function tierCard(harness: Harness, root: Json, id: string): Json {
+  const cards = findAll(harness.view(root), (el) => el.type === 'button' && el.props['data-tier'] === id);
+  assert.equal(cards.length, 1, '应恰好有一张档位卡 ' + id);
+  return cards[0];
+}
+
+function tierIds(harness: Harness, root: Json): string[] {
+  return findAll(harness.view(root), (el) => el.type === 'button' && typeof el.props['data-tier'] === 'string').map((el) => String(el.props['data-tier']));
+}
+
+function tierBadge(harness: Harness, root: Json, id: string): string {
+  const card = tierCard(harness, root, id);
+  const badge = findAll(card, (el) => Boolean(el.props) && el.props['data-tier-badge'] === id);
+  assert.equal(badge.length, 1, '档位卡 ' + id + ' 应恰有一个角色角标');
+  return textOf(badge[0]);
+}
+
+function triggerChip(harness: Harness, root: Json, id: string): Json {
+  const chips = findAll(harness.view(root), (el) => el.type === 'button' && el.props['data-trigger'] === id);
+  assert.equal(chips.length, 1, '应恰好有一个触发器芯片 ' + id);
+  return chips[0];
+}
+
+function rolePill(harness: Harness, root: Json, role: '快档' | '高档', id: string): Json {
+  const pills = findAll(harness.view(root), (el) => el.type === 'button' && el.props['aria-label'] === role + ' ' + id);
+  assert.equal(pills.length, 1, '应恰好有一个角色 pill「' + role + ' ' + id + '」');
+  return pills[0];
+}
+
+function sliderByLabel(harness: Harness, root: Json, label: string): Json {
+  const sliders = findAll(harness.view(root), (el) => el.type === 'input' && el.props.type === 'range' && el.props['aria-label'] === label);
+  assert.equal(sliders.length, 1, '应恰好有一个滑块「' + label + '」');
+  return sliders[0];
+}
+
+function collectStyleColors(harness: Harness, root: Json): Array<{ path: string; color: string }> {
+  const out: Array<{ path: string; color: string }> = [];
+  const nodes = findAll(harness.view(root), () => true);
+  nodes.forEach((node, index) => {
+    const style = node.props && node.props.style;
+    if (!style || typeof style !== 'object') return;
+    for (const key of ['color', 'backgroundColor', 'borderColor']) {
+      const value = style[key];
+      if (typeof value === 'string' && value && value !== 'inherit') {
+        out.push({ path: (node.type || 'node') + '#' + index + '.' + key, color: value });
+      }
+    }
+  });
+  return out;
+}
+
 test('帧率为 0 时点「打开预览」只提示、不发 /session/preview 请求', async () => {
   const harness = createClientHarness();
   harness.setResponder((url) => {
@@ -2140,4 +2345,545 @@ test('冲突检测：没有冲突或缺少 conflicts 字段时显示没有检测
   const text = textOf(harness.view(root));
   assert.ok(text.includes('没有检测到其他电脑操控插件。'));
   assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '停用本插件').length, 0);
+});
+
+// --- 思考强度面板（v0.9）用例 -----------------------------------------------
+
+test('思考强度：独立标签页「思考强度」紧跟在状态检测之后，不在状态检测卡片内', async () => {
+  const backend = createThinkingBackend({});
+  const harness = createClientHarness({ timers: [] });
+  const base = structuredClone(DEFAULT_APPEARANCE);
+  harness.setResponder((url, init) => {
+    if (url === API + '/appearance') return jsonResponse({ ok: true, value: base });
+    if (url === API + '/fonts') return jsonResponse({ ok: true, value: { installed: [], uploaded: [] } });
+    return backend.responder(url, init);
+  });
+  const root = harness.mountNamed('AppearanceSettings', { initialTab: 'status' });
+  await root.settle();
+  const tabs = findAll(harness.view(root), (el) => el.type === 'button' && el.props.role === 'tab');
+  const labels = tabs.map((el) => textOf(el));
+  assert.equal(labels.slice(-3).join(','), '操作审阅,状态检测,思考强度');
+  const thinkingTab = tabs.find((el) => textOf(el) === '思考强度');
+  assert.ok(thinkingTab);
+  assert.equal(thinkingTab.props['aria-selected'], 'false');
+  let viewText = textOf(harness.view(root));
+  assert.equal(viewText.includes('大模型可用思考档位池'), false, '状态检测标签页内不应出现思考强度面板');
+  clickEl(thinkingTab);
+  await root.settle();
+  const thinkingTabAfter = findAll(harness.view(root), (el) => el.type === 'button' && el.props.role === 'tab' && textOf(el) === '思考强度')[0];
+  assert.equal(thinkingTabAfter.props['aria-selected'], 'true');
+  viewText = textOf(harness.view(root));
+  assert.ok(viewText.includes('思考强度控制 · 自定义档位'));
+  assert.equal(viewText.includes('插件状态检测'), false, '切到思考强度后不应再渲染状态检测卡片');
+  assert.equal(viewText.includes('大模型可用思考档位池'), false, '标签页内嵌组件在预览 DOM 中只做首帧渲染（不跑 effect），配置内容由独立挂载的用例覆盖');
+});
+
+test('思考强度：7+ 档位卡片按模型声明追加额外档位，并显示快档/高档/可选/未声明/关闭角标', async () => {
+  const model = thinkingModel({
+    efforts: [
+      { id: 'off', name: 'Off' },
+      { id: 'minimal', name: 'Minimal' },
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'max', name: 'Max' },
+      { id: 'ultra', name: 'Ultra' },
+    ],
+  });
+  const backend = createThinkingBackend({
+    model,
+    config: { allowedEfforts: ['low', 'medium', 'high'], fastEffort: 'low', elevatedEffort: 'high' },
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  assert.deepEqual(tierIds(harness, root), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(tierBadge(harness, root, 'low'), '快档');
+  assert.equal(tierBadge(harness, root, 'high'), '高档');
+  assert.equal(tierBadge(harness, root, 'medium'), '可选');
+  assert.equal(tierBadge(harness, root, 'off'), '关闭');
+  assert.equal(tierBadge(harness, root, 'ultra'), '关闭');
+  assert.equal(tierBadge(harness, root, 'xhigh'), '未声明');
+  assert.equal(tierCard(harness, root, 'ultra').props.disabled, false);
+  assert.equal(tierCard(harness, root, 'low').props['aria-pressed'], 'true');
+  assert.equal(tierCard(harness, root, 'off').props['aria-pressed'], 'false');
+  assert.ok(textOf(harness.view(root)).includes('已点亮 3 档'));
+  assert.ok(textOf(tierCard(harness, root, 'ultra')).includes('Ultra'));
+});
+
+test('思考强度：未声明档位默认置灰禁用标「未声明」，勾选「允许强行点亮未声明档位」后可点亮', async () => {
+  const backend = createThinkingBackend({
+    config: { allowedEfforts: ['low', 'high'], fastEffort: 'low', elevatedEffort: 'high' },
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  assert.equal(tierBadge(harness, root, 'minimal'), '未声明');
+  assert.equal(tierCard(harness, root, 'minimal').props.disabled, true);
+  clickEl(tierCard(harness, root, 'minimal'));
+  await root.settle();
+  assert.equal(backend.posts.length, 0, '未声明且禁用时点击不应保存');
+  const allowBox = checkboxByLabel(harness, root, '允许强行点亮未声明档位');
+  assert.equal(allowBox.props.checked, false);
+  allowBox.props.onChange({ target: { checked: true } });
+  await root.settle();
+  assert.equal(backend.posts.length, 1);
+  assert.equal(backend.posts[0].thinkingEffort.allowUnsupportedEfforts, true);
+  assert.equal(tierCard(harness, root, 'minimal').props.disabled, false);
+  assert.equal(tierBadge(harness, root, 'minimal'), '关闭');
+  clickEl(tierCard(harness, root, 'minimal'));
+  await root.settle();
+  assert.equal(backend.posts.length, 2);
+  assert.deepEqual(backend.posts[1].thinkingEffort.allowedEfforts, ['low', 'high', 'minimal']);
+  assert.equal(tierBadge(harness, root, 'minimal'), '可选');
+  assert.equal(tierCard(harness, root, 'minimal').props['aria-pressed'], 'true');
+});
+
+test('思考强度：车道与缓存提示条按有效点亮数显示 4 种文案', async () => {
+  const model = thinkingModel({ efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] });
+  const cases: Array<[string[], string]> = [
+    [[], '跟随宿主（follow-host，零侵入，不与 dsh-reasoning-level 等插件冲突）'],
+    [['low'], '单车道锁定（无跨档冷启动损耗）'],
+    [['low', 'high'], '双车道推荐配置（兼顾操作速度与 Prompt Cache 命中率）'],
+    [['low', 'medium', 'high'], '多车道提醒（每多启用 1 档会新增一条缓存链与冷启动税）'],
+  ];
+  for (const [allowed, expected] of cases) {
+    const config: Json = { allowedEfforts: allowed };
+    if (allowed.length >= 2) {
+      config.fastEffort = allowed[0];
+      config.elevatedEffort = allowed[allowed.length - 1];
+    } else if (allowed.length === 1) {
+      config.fastEffort = allowed[0];
+      config.elevatedEffort = allowed[0];
+    }
+    const backend = createThinkingBackend({ model, config });
+    const { harness, root } = mountThinking(backend);
+    await root.settle();
+    const statusTexts = textsByRole(harness, root, 'status');
+    assert.ok(statusTexts.includes(expected), '文案应为：' + expected + '，实际：' + JSON.stringify(statusTexts));
+  }
+});
+
+test('思考强度：5 个快捷预设设置 allowedEfforts 并校正角色，不改滑块与触发器', async () => {
+  const model = thinkingModel({
+    efforts: [{ id: 'off' }, { id: 'minimal' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }, { id: 'ultra' }],
+  });
+  const backend = createThinkingBackend({
+    model,
+    config: {
+      allowedEfforts: ['medium'],
+      fastEffort: 'medium',
+      elevatedEffort: 'medium',
+      downshiftAfterSteadySteps: 4,
+      triggers: { ...thinkingConfig().triggers, pixel_guess: false },
+    },
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  clickButton(harness, root, '推荐双车道 (low + high)');
+  await root.settle();
+  assert.equal(backend.posts.length, 1);
+  let body = backend.posts[0].thinkingEffort;
+  assert.deepEqual(body.allowedEfforts, ['low', 'high']);
+  assert.equal(body.fastEffort, 'low');
+  assert.equal(body.elevatedEffort, 'high');
+  assert.equal(body.downshiftAfterSteadySteps, 4, '预设不改滑块');
+  assert.equal(body.triggers.pixel_guess, false, '预设不改触发器');
+  assert.equal(tierBadge(harness, root, 'low'), '快档');
+  assert.equal(tierBadge(harness, root, 'high'), '高档');
+
+  clickButton(harness, root, '极速双档 (minimal + high)');
+  await root.settle();
+  body = backend.posts[1].thinkingEffort;
+  assert.deepEqual(body.allowedEfforts, ['minimal', 'high']);
+  assert.equal(body.fastEffort, 'minimal');
+  assert.equal(body.elevatedEffort, 'high');
+
+  clickButton(harness, root, '三档阶梯 (low/med/high)');
+  await root.settle();
+  body = backend.posts[2].thinkingEffort;
+  assert.deepEqual(body.allowedEfforts, ['low', 'medium', 'high']);
+  assert.equal(body.fastEffort, 'low');
+  assert.equal(body.elevatedEffort, 'high');
+
+  clickButton(harness, root, '全部点亮');
+  await root.settle();
+  body = backend.posts[3].thinkingEffort;
+  assert.deepEqual(body.allowedEfforts, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(body.fastEffort, 'low');
+  assert.equal(body.elevatedEffort, 'high');
+
+  clickButton(harness, root, '清空 (跟随宿主)');
+  await root.settle();
+  body = backend.posts[4].thinkingEffort;
+  assert.deepEqual(body.allowedEfforts, []);
+  assert.equal(body.fastEffort, null);
+  assert.equal(body.elevatedEffort, null);
+  const text = textOf(harness.view(root));
+  assert.ok(text.includes('已点亮 0 档'));
+  assert.ok(text.includes('请先在上方点亮至少 1 个档位'));
+});
+
+test('思考强度：角色 pill 可指定快档/高档，移除档位后自动校正并在单档锁定', async () => {
+  const model = thinkingModel({ efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] });
+  const backend = createThinkingBackend({
+    model,
+    config: { allowedEfforts: ['low', 'medium', 'high'], fastEffort: 'low', elevatedEffort: 'high' },
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  assert.equal(rolePill(harness, root, '快档', 'low').props['aria-pressed'], 'true');
+  assert.equal(rolePill(harness, root, '高档', 'high').props['aria-pressed'], 'true');
+  assert.equal(rolePill(harness, root, '高档', 'low').props['aria-pressed'], 'false');
+  clickEl(rolePill(harness, root, '高档', 'medium'));
+  await root.settle();
+  assert.equal(backend.posts.length, 1);
+  assert.equal(backend.posts[0].thinkingEffort.fastEffort, 'low');
+  assert.equal(backend.posts[0].thinkingEffort.elevatedEffort, 'medium');
+  assert.equal(tierBadge(harness, root, 'medium'), '高档');
+  assert.equal(tierBadge(harness, root, 'high'), '可选');
+
+  clickEl(tierCard(harness, root, 'high'));
+  await root.settle();
+  clickEl(tierCard(harness, root, 'medium'));
+  await root.settle();
+  assert.equal(backend.posts.length, 3);
+  const single = backend.posts[2].thinkingEffort;
+  assert.deepEqual(single.allowedEfforts, ['low']);
+  assert.equal(single.fastEffort, 'low');
+  assert.equal(single.elevatedEffort, 'low');
+  assert.equal(tierBadge(harness, root, 'low'), '锁定');
+  assert.equal(rolePill(harness, root, '快档', 'low').props['aria-pressed'], 'true');
+  assert.equal(rolePill(harness, root, '高档', 'low').props['aria-pressed'], 'true');
+
+  clickEl(tierCard(harness, root, 'medium'));
+  await root.settle();
+  clickEl(rolePill(harness, root, '快档', 'medium'));
+  await root.settle();
+  const split = backend.posts[backend.posts.length - 1].thinkingEffort;
+  assert.equal(split.fastEffort, 'medium');
+  assert.equal(split.elevatedEffort, 'low');
+  assert.equal(tierBadge(harness, root, 'medium'), '快档');
+  assert.equal(tierBadge(harness, root, 'low'), '高档');
+
+  const autoSwitchBox = checkboxByLabel(harness, root, '启用自动升降档');
+  assert.equal(autoSwitchBox.props.checked, true);
+  autoSwitchBox.props.onChange({ target: { checked: false } });
+  await root.settle();
+  const autoSwitchSaved = backend.posts[backend.posts.length - 1].thinkingEffort;
+  assert.equal(autoSwitchSaved.autoSwitch, false);
+});
+
+test('思考强度：3 个滞回滑块范围/步进/值显示与 oninput 预览、onchange 保存', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  const downshift = sliderByLabel(harness, root, '连续机械步数达到 N 步才降档');
+  assert.equal(downshift.props.min, 1);
+  assert.equal(downshift.props.max, 5);
+  assert.equal(downshift.props.step, 1);
+  assert.equal(downshift.props.value, 2);
+  const cooldown = sliderByLabel(harness, root, '升档后冷却期');
+  assert.equal(cooldown.props.min, 1);
+  assert.equal(cooldown.props.max, 6);
+  assert.equal(cooldown.props.step, 1);
+  assert.equal(cooldown.props.value, 3);
+  const gate = sliderByLabel(harness, root, '对面车道未同步增量闸门');
+  assert.equal(gate.props.min, 5000);
+  assert.equal(gate.props.max, 40000);
+  assert.equal(gate.props.step, 1000);
+  assert.equal(gate.props.value, 18000);
+  let text = textOf(harness.view(root));
+  assert.ok(text.includes('2 步'));
+  assert.ok(text.includes('3 步'));
+  assert.ok(text.includes('18000 tokens'));
+  assert.ok(text.includes('对面车道落后超限则暂不切'));
+
+  sliderByLabel(harness, root, '连续机械步数达到 N 步才降档').props.onInput({ target: { value: '4' } });
+  await flushImmediate();
+  await root.settle();
+  assert.equal(backend.posts.length, 0, 'oninput 只更新本地预览，不保存');
+  assert.equal(sliderByLabel(harness, root, '连续机械步数达到 N 步才降档').props.value, 4);
+  assert.ok(textOf(harness.view(root)).includes('4 步'));
+
+  sliderByLabel(harness, root, '连续机械步数达到 N 步才降档').props.onChange({ target: { value: '4' } });
+  await root.settle();
+  assert.equal(backend.posts.length, 1);
+  assert.equal(backend.posts[0].thinkingEffort.downshiftAfterSteadySteps, 4);
+  assert.equal(sliderByLabel(harness, root, '连续机械步数达到 N 步才降档').props.value, 4);
+
+  sliderByLabel(harness, root, '升档后冷却期').props.onChange({ target: { value: '5' } });
+  await root.settle();
+  assert.equal(backend.posts.length, 2);
+  assert.equal(backend.posts[1].thinkingEffort.upshiftCooldownSteps, 5);
+  assert.ok(textOf(harness.view(root)).includes('5 步'));
+
+  sliderByLabel(harness, root, '对面车道未同步增量闸门').props.onInput({ target: { value: '24000' } });
+  await flushImmediate();
+  await root.settle();
+  assert.equal(backend.posts.length, 2);
+  assert.ok(textOf(harness.view(root)).includes('24000 tokens'));
+  sliderByLabel(harness, root, '对面车道未同步增量闸门').props.onChange({ target: { value: '24000' } });
+  await root.settle();
+  assert.equal(backend.posts.length, 3);
+  assert.equal(backend.posts[2].thinkingEffort.maxOtherLaneDeltaTokens, 24000);
+  assert.ok(textOf(harness.view(root)).includes('24000 tokens'));
+});
+
+test('思考强度：8 个触发器芯片分主行（5）与单列补充行（3），点击可切换并保存', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  const allChips = findAll(harness.view(root), (el) => el.type === 'button' && typeof el.props['data-trigger'] === 'string');
+  assert.equal(allChips.length, 8);
+  assert.deepEqual(allChips.map((el) => el.props['data-trigger']), THINKING_TRIGGER_IDS);
+
+  const view = harness.view(root);
+  const mainRow = findAll(view, (el) => el.type === 'div' && Array.isArray(el.props.children) && textOf(el.props.children[0]) === '强制立即升档触发器（命中后 0ms 切高档）：');
+  assert.equal(mainRow.length, 1, '应有一个主触发器行');
+  const mainChips = findAll(mainRow[0], (el) => el.type === 'button' && typeof el.props['data-trigger'] === 'string');
+  assert.equal(mainChips.length, 5, '主触发器行应有 5 个芯片');
+  const extraRow = findAll(view, (el) => el.type === 'div' && Array.isArray(el.props.children) && textOf(el.props.children[0]) === '补充触发器（v0.8 对接）');
+  assert.equal(extraRow.length, 1, '应有单列的补充触发器行');
+  const extraChips = findAll(extraRow[0], (el) => el.type === 'button' && typeof el.props['data-trigger'] === 'string');
+  assert.deepEqual(extraChips.map((el) => el.props['data-trigger']), ['tainted_session', 'handoff_resume', 'pixel_guess']);
+  assert.equal(extraChips.length, 3, '补充触发器行应有 3 个芯片');
+
+  assert.equal(textOf(triggerChip(harness, root, 'l3_foreground')), '✓ L3 前台接管');
+  assert.equal(textOf(triggerChip(harness, root, 'procedure_repair')), '✓ procedure_save / 修复');
+  assert.equal(textOf(triggerChip(harness, root, 'last_step_failed')), '✓ 上一步失败重试');
+  assert.equal(textOf(triggerChip(harness, root, 'stagnant_screen')), '✓ 连续 2 步画面无变化');
+  assert.equal(textOf(triggerChip(harness, root, 'outward_action')), '✓ 外部提交 (outward)');
+  assert.equal(textOf(triggerChip(harness, root, 'tainted_session')), '✓ 污点会话');
+  assert.equal(textOf(triggerChip(harness, root, 'handoff_resume')), '✓ 人工接管恢复');
+  assert.equal(textOf(triggerChip(harness, root, 'pixel_guess')), '✓ 桌面纯像素定位');
+
+  clickEl(triggerChip(harness, root, 'l3_foreground'));
+  await root.settle();
+  assert.equal(backend.posts.length, 1);
+  const triggers1 = backend.posts[0].thinkingEffort.triggers;
+  assert.deepEqual(Object.keys(triggers1).sort(), THINKING_TRIGGER_IDS.slice().sort());
+  assert.equal(triggers1.l3_foreground, false);
+  for (const id of THINKING_TRIGGER_IDS.filter((item) => item !== 'l3_foreground')) assert.equal(triggers1[id], true);
+  assert.equal(textOf(triggerChip(harness, root, 'l3_foreground')), '+ L3 前台接管');
+  assert.equal(triggerChip(harness, root, 'l3_foreground').props['aria-pressed'], 'false');
+
+  clickEl(triggerChip(harness, root, 'tainted_session'));
+  await root.settle();
+  const triggers2 = backend.posts[1].thinkingEffort.triggers;
+  assert.equal(triggers2.l3_foreground, false);
+  assert.equal(triggers2.tainted_session, false);
+  assert.equal(triggers2.pixel_guess, true);
+  assert.equal(textOf(triggerChip(harness, root, 'tainted_session')), '+ 污点会话');
+});
+
+test('思考强度：每次操作立即 POST /thinking-effort，请求体含完整配置字段', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  clickEl(tierCard(harness, root, 'low'));
+  await root.settle();
+  const posts = postsTo(harness, API + '/thinking-effort');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].init.headers['content-type'], 'application/json');
+  const body = bodyOf(posts[0]);
+  assert.deepEqual(Object.keys(body), ['thinkingEffort']);
+  const sent = body.thinkingEffort;
+  assert.deepEqual(Object.keys(sent).sort(), [
+    'allowSubagentOverride',
+    'allowUnsupportedEfforts',
+    'allowedEfforts',
+    'autoSwitch',
+    'downshiftAfterSteadySteps',
+    'elevatedEffort',
+    'fastEffort',
+    'maxOtherLaneDeltaTokens',
+    'triggers',
+    'upshiftCooldownSteps',
+  ].sort());
+  assert.deepEqual(sent.allowedEfforts, ['low']);
+  assert.equal(sent.fastEffort, 'low');
+  assert.equal(sent.elevatedEffort, 'low');
+  assert.equal(sent.allowUnsupportedEfforts, false);
+  assert.equal(sent.autoSwitch, true);
+  assert.equal(sent.downshiftAfterSteadySteps, 2);
+  assert.equal(sent.upshiftCooldownSteps, 3);
+  assert.equal(sent.maxOtherLaneDeltaTokens, 18000);
+  assert.equal(sent.allowSubagentOverride, true);
+  assert.deepEqual(Object.keys(sent.triggers).sort(), THINKING_TRIGGER_IDS.slice().sort());
+  for (const id of THINKING_TRIGGER_IDS) assert.equal(sent.triggers[id], true);
+  assert.ok(textOf(harness.view(root)).includes('已保存思考强度设置。'));
+  assert.equal(tierBadge(harness, root, 'low'), '锁定');
+});
+
+test('思考强度：/plugin-status 的宿主支持、回退原因与最近决策显示在状态行', async () => {
+  const backend = createThinkingBackend({
+    model: null,
+    hostSupported: false,
+    activeModelSupportsEffort: null,
+    fallbackReason: 'host_no_agent_model',
+    lane: 'unsupported',
+    config: { allowedEfforts: ['low'], fastEffort: 'low', elevatedEffort: 'low' },
+    lastDecision: { lane: 'elevated', effort: 'high', reason: 'l3_foreground', at: '2026-12-31T12:00:00.000Z', mappedFrom: 'xhigh' },
+  });
+  const first = mountThinking(backend);
+  await first.root.settle();
+  const text = textOf(first.harness.view(first.root));
+  assert.ok(text.includes('当前对话模型：未知（尚无活动会话）'));
+  assert.ok(text.includes('当前模型未声明思考强度档位，本功能不生效（跟随宿主）'));
+  assert.ok(text.includes('宿主支持：否'));
+  assert.ok(text.includes('回退原因：host_no_agent_model'));
+  assert.ok(text.includes('最近一次决策：lane=elevated / effort=high / reason=l3_foreground / at=2026-12-31T12:00:00.000Z / mappedFrom=xhigh'));
+  assert.ok(text.includes('宿主/模型不支持自动升降档，已降级为跟随宿主：host_no_agent_model'));
+
+  const backend2 = createThinkingBackend({});
+  const second = mountThinking(backend2);
+  await second.root.settle();
+  const text2 = textOf(second.harness.view(second.root));
+  assert.ok(text2.includes('当前对话模型：deepseek/deepseek-chat'));
+  assert.ok(text2.includes('声明档位：low、high'));
+  assert.ok(text2.includes('当前基线档位：high'));
+  assert.ok(text2.includes('宿主支持：是'));
+  assert.ok(text2.includes('回退原因：无'));
+  assert.ok(text2.includes('最近一次决策：暂无'));
+  assert.equal(text2.includes('当前模型未声明思考强度档位，本功能不生效（跟随宿主）'), false);
+});
+
+test('思考强度：面板不含「实时调度试演」与「JSON 预览」，也没有模拟模型下拉或主题切换按钮', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  const view = harness.view(root);
+  const text = textOf(view);
+  assert.equal(text.includes('实时调度试演'), false);
+  assert.equal(text.includes('JSON 预览'), false);
+  assert.equal(findAll(view, (el) => el.type === 'select').length, 0, '不提供模拟当前模型下拉');
+  assert.equal(findAll(view, (el) => el.type === 'button' && /主题/.test(textOf(el))).length, 0, '不提供主题切换按钮');
+  assert.equal(CLIENT_SOURCE.includes('实时调度试演'), false);
+  assert.equal(CLIENT_SOURCE.includes('JSON 预览'), false);
+});
+
+test('思考强度：内联样式只用 DSH 主题变量着色，不写死深色背景/文字色', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  const styledNodes = findAll(harness.view(root), (el) => Boolean(el.props) && typeof el.props.style === 'object' && el.props.style !== null);
+  assert.ok(styledNodes.length > 0);
+  const colors = collectStyleColors(harness, root);
+  const textColors = colors.filter((entry) => entry.path.endsWith('.color'));
+  assert.ok(textColors.length > 0, '应有显式文字色样式');
+  for (const entry of textColors) {
+    assert.ok(entry.color === 'inherit' || entry.color.includes('var(--dsw-alias-'), '文字样式 ' + entry.path + ' 写死了颜色：' + entry.color);
+  }
+  const serialized = JSON.stringify(styledNodes.map((node) => node.props.style));
+  for (const variable of [
+    '--dsw-alias-bg-layer-1',
+    '--dsw-alias-bg-layer-2',
+    '--dsw-alias-border-l1',
+    '--dsw-alias-border-l2',
+    '--dsw-alias-label-primary',
+    '--dsw-alias-brand-primary',
+  ]) {
+    assert.ok(serialized.includes(variable), '应使用主题变量 ' + variable);
+  }
+  assert.equal(serialized.includes('#0b0e14'), false);
+  assert.equal(serialized.includes('#131722'), false);
+  assert.equal(serialized.includes('rgba(0, 0, 0'), false);
+});
+
+test('思考强度：保存失败时显示中文 message、回滚本地配置且不阻塞其它卡片', async () => {
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  const message = 'downshiftAfterSteadySteps 必须是 1–5 的整数';
+  backend.failNextPost(message);
+  clickEl(triggerChip(harness, root, 'l3_foreground'));
+  await root.settle();
+  assert.deepEqual(textsByRole(harness, root, 'alert'), [message]);
+  const alertNode = findAll(harness.view(root), (el) => Boolean(el.props) && el.props.role === 'alert')[0];
+  assert.ok(String(alertNode.props.style.color).includes('var(--dsw-alias-state-error-primary'));
+  const text = textOf(harness.view(root));
+  assert.ok(text.includes('大模型可用思考档位池'));
+  assert.ok(text.includes('调度角色与缓存滞回规则'));
+  assert.equal(textOf(triggerChip(harness, root, 'l3_foreground')), '✓ L3 前台接管', '失败后回滚到上次成功配置');
+  clickEl(triggerChip(harness, root, 'l3_foreground'));
+  await root.settle();
+  assert.deepEqual(textsByRole(harness, root, 'alert'), []);
+  assert.equal(textOf(triggerChip(harness, root, 'l3_foreground')), '+ L3 前台接管');
+});
+
+test('思考强度：面板打开时读取 GET /thinking-effort 与 /plugin-status，轮询刷新状态并在卸载时清理定时器', async () => {
+  const timers: FakeTimer[] = [];
+  const backend = createThinkingBackend({});
+  const { harness, root } = mountThinking(backend, { timers });
+  await root.settle();
+  assert.equal(timers.length, 1, '面板应创建一个轮询定时器');
+  assert.ok(callsTo(harness, API + '/thinking-effort').length >= 1);
+  assert.ok(callsTo(harness, API + '/plugin-status').length >= 1);
+  assert.ok(textOf(harness.view(root)).includes('最近一次决策：暂无'));
+  const before = harness.calls.length;
+  backend.setLastDecision({ lane: 'fast', effort: 'low', reason: 'steady_downshift', at: '2026-12-31T12:05:00.000Z' });
+  timers[0].fn();
+  await flushImmediate();
+  await root.settle();
+  assert.ok(harness.calls.length > before);
+  assert.ok(callsTo(harness, API + '/thinking-effort').length >= 2);
+  assert.ok(callsTo(harness, API + '/plugin-status').length >= 2);
+  assert.ok(textOf(harness.view(root)).includes('最近一次决策：lane=fast / effort=low / reason=steady_downshift / at=2026-12-31T12:05:00.000Z'));
+  root.unmount();
+  assert.equal(timers[0].cleared, true, '卸载时应清理轮询定时器');
+  const afterUnmount = harness.calls.length;
+  timers[0].fn();
+  await flushImmediate();
+  assert.equal(harness.calls.length, afterUnmount, '卸载后定时器回调不应再请求');
+});
+
+test('思考强度：优先使用 GET /thinking-effort 返回的 presets/tiers，缺失时用本地兜底', async () => {
+  const serverTiers = [
+    { id: 'low', label: 'LOW!', cn: '低档', desc: '服务端自定义' },
+    { id: 'high', label: 'HIGH!', cn: '高档', desc: '服务端自定义' },
+  ];
+  const serverPresets = [{ id: 'dual', label: '服务端双车道', allowedEfforts: ['medium', 'high'] }];
+  const backend = createThinkingBackend({
+    model: thinkingModel({ efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] }),
+    tiers: serverTiers,
+    presets: serverPresets,
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  let text = textOf(harness.view(root));
+  assert.ok(text.includes('LOW!'));
+  assert.ok(text.includes('低档'));
+  assert.ok(text.includes('服务端自定义'));
+  assert.equal(findAll(harness.view(root), (el) => el.type === 'button' && textOf(el) === '服务端双车道').length, 1);
+  clickButton(harness, root, '服务端双车道');
+  await root.settle();
+  assert.deepEqual(backend.posts[0].thinkingEffort.allowedEfforts, ['medium', 'high']);
+
+  const fallbackBackend = createThinkingBackend({
+    model: thinkingModel({ efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] }),
+  });
+  const second = mountThinking(fallbackBackend);
+  await second.root.settle();
+  const view2 = second.harness.view(second.root);
+  const presetLabels = findAll(view2, (el) => el.type === 'button' && typeof el.props['data-preset'] === 'string').map((el) => textOf(el));
+  assert.deepEqual(presetLabels, [
+    '推荐双车道 (low + high)',
+    '极速双档 (minimal + high)',
+    '三档阶梯 (low/med/high)',
+    '全部点亮',
+    '清空 (跟随宿主)',
+  ]);
+  assert.deepEqual(tierIds(second.harness, second.root), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+});
+
+test('思考强度：强行点亮未声明档位时角色卡显示映射预览（mappedFrom）', async () => {
+  const backend = createThinkingBackend({
+    model: thinkingModel({ efforts: [{ id: 'low' }, { id: 'high' }] }),
+    config: { allowedEfforts: ['minimal', 'high'], allowUnsupportedEfforts: true, fastEffort: 'minimal', elevatedEffort: 'high' },
+  });
+  const { harness, root } = mountThinking(backend);
+  await root.settle();
+  assert.equal(tierBadge(harness, root, 'minimal'), '快档');
+  assert.equal(tierBadge(harness, root, 'high'), '高档');
+  assert.ok(textOf(tierCard(harness, root, 'minimal')).includes('映射为 low'));
+  assert.ok(textOf(harness.view(root)).includes('已点亮 2 档'));
 });

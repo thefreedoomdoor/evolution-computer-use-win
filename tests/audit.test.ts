@@ -20,10 +20,12 @@ test.after(() => {
   forgetAppearance();
 });
 
-/** 一个和真实 ~/.evolution-computer-use 隔开的审计环境：临时审计目录、临时 appearance.json、临时 activity.json。 */
+/** 一个和真实 ~/.evolution-computer-use 隔开的审计环境：临时 dataDir（home）、它下面的 audit/、临时 appearance.json 与 activity.json。 */
 function setup(options: { auditLog?: Partial<AuditLogAppearance>; activity?: unknown } = {}) {
-  const root = temp('evocu-audit-');
-  const home = temp('evocu-audit-settings-');
+  // 与真实布局一致：审计目录是 <dataDir>/audit，思考强度状态文件在它上一级 <dataDir>/thinking-effort-state.json。
+  const home = temp('evocu-audit-home-');
+  const root = join(home, 'audit');
+  mkdirSync(root, { recursive: true });
   const appearanceFile = join(home, 'appearance.json');
   writeFileSync(appearanceFile, JSON.stringify({ auditLog: { ...DEFAULT_APPEARANCE.auditLog, ...(options.auditLog ?? {}) } }), 'utf8');
   const activityFile = join(home, 'activity.json');
@@ -101,7 +103,7 @@ test('the reason: what the agent said, else the last thought in activity.json, f
   audit.close();
 });
 
-test('the audit window reads audit-live.tsv: 40 rows, 9 columns, no tab or newline inside a field, no .tmp left behind', () => {
+test('the audit window reads audit-live.tsv: 40 rows, 12 columns, no tab or newline inside a field, no .tmp left behind', () => {
   const s = setup();
   const audit = createAudit();
   for (let i = 0; i < 45; i += 1) {
@@ -112,10 +114,10 @@ test('the audit window reads audit-live.tsv: 40 rows, 9 columns, no tab or newli
   const shown = lines(file);
   assert.equal(shown.length, 40, 'only the latest 40');
   for (const row of shown) {
-    assert.equal(row.split('\t').length, 9, 'tab only ever separates columns');
+    assert.equal(row.split('\t').length, 12, 'tab only ever separates columns');
     assert.ok(!/[\r\n]/.test(row));
   }
-  const [at, ok, action, app, detail, reason, shot, hwnd, channel] = shown.at(-2)!.split('\t');
+  const [at, ok, action, app, detail, reason, shot, hwnd, channel, effortMode, effortApplied, effortReason] = shown.at(-2)!.split('\t');
   assert.match(at, /^\d{2}:\d{2}:\d{2}$/, 'HH:mm:ss');
   assert.equal(ok, '1');
   assert.equal(action, 'press');
@@ -125,6 +127,9 @@ test('the audit window reads audit-live.tsv: 40 rows, 9 columns, no tab or newli
   assert.equal(shot, '');
   assert.equal(hwnd, '', 'no bound window handle: the column is still there, just empty');
   assert.equal(channel, '', 'no channel: the column is still there, just empty');
+  assert.equal(effortMode, '', 'no effort state file: the column is still there, just empty');
+  assert.equal(effortApplied, '', 'no applied effort without a state file');
+  assert.equal(effortReason, '', 'no effort reason without a state file');
   assert.ok(!readdirSync(s.root).some(name => name.includes('.tmp')), 'written aside and renamed, never left half');
   const failed = shown.at(-1)!.split('\t');
   assert.equal(failed[1], '0', 'a step that failed says so');
@@ -144,17 +149,19 @@ test('the audit window reads audit-live.tsv: 40 rows, 9 columns, no tab or newli
 test('audit-live carries the bound window handle on the 8th column and the channel on the 9th; an old 7-column row still loads', () => {
   const s = setup();
   const file = join(s.root, 'audit-live.tsv');
-  // 上次留下的老文件只有 7 列（没有 hwnd、没有通道）：读进来补成 9 列，后两列空。
+  // 上次留下的老文件只有 7 列（没有 hwnd、没有通道、没有思考强度）：读进来补成 12 列，后五列空。
   writeFileSync(file, '13:02:11\t1\tclick\t微信\t点击 (1,2)\t\t\n', 'utf8');
   const audit = createAudit();
   audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12), hwnd: 987654 }));
   const shown = lines(file);
   assert.equal(shown.length, 2, 'the old row carries on and the new one is appended');
-  assert.equal(shown[0].split('\t').length, 9, 'the old 7-column row is padded to 9');
+  assert.equal(shown[0].split('\t').length, 12, 'the old 7-column row is padded to 12');
   assert.equal(shown[0].split('\t')[7], '', 'an old row has no window handle');
   assert.equal(shown[0].split('\t')[8], '', 'an old row has no channel');
+  assert.deepEqual(shown[0].split('\t').slice(9), ['', '', ''], 'an old row has no effort columns');
   assert.equal(shown.at(-1)!.split('\t')[7], '987654', 'the new row names the window it is bound to');
   assert.equal(shown.at(-1)!.split('\t')[8], '', 'a plain desktop step has no channel');
+  assert.deepEqual(shown.at(-1)!.split('\t').slice(9), ['', '', ''], 'a step with no state file has empty effort columns');
   audit.close();
 });
 
@@ -163,7 +170,7 @@ test('a session-container step keeps its channel in audit-live, the trace and th
   const audit = createAudit();
   audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 10), action: 'click', mode: 'session', sessionId: 2 }));
   const columns = lines(join(s.root, 'audit-live.tsv')).at(-1)!.split('\t');
-  assert.equal(columns.length, 9);
+  assert.equal(columns.length, 12);
   assert.equal(columns[8], 'session', 'the channel rides the 9th column');
   const traced = dayRows(s.root, NOON).at(-1)!;
   assert.equal(traced.mode, 'session', 'the trace keeps the channel');
@@ -173,6 +180,110 @@ test('a session-container step keeps its channel in audit-live, the trace and th
   assert.equal(plain.mode, undefined, 'a plain step has no channel key at all');
   audit.close();
 });
+
+
+/** 宿主插件写的思考强度状态文件：<dataDir>/thinking-effort-state.json（在审计目录的上一级）。 */
+const effortStateFile = (s: { home: string }) => join(s.home, 'thinking-effort-state.json');
+
+test('audit-live appends the thinking effort of the step: mode, applied and reason from thinking-effort-state.json', () => {
+  const s = setup();
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'elevated', applied: 'high', reason: 'outward_action', at: '2026-11-24T13:02:11.482+08:00', mappedFrom: 'xhigh' }), 'utf8');
+  const audit = createAudit();
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 11) }));
+  const columns = lines(join(s.root, 'audit-live.tsv')).at(-1)!.split('\t');
+  assert.equal(columns.length, 12);
+  assert.deepEqual(columns.slice(9), ['elevated', 'high', 'outward_action'], 'columns 10-12 carry effort_mode, effort_applied, effort_reason');
+
+  // 下一步宿主改了状态：新行读到新的值（不是缓存）。
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'follow-host', applied: null, reason: '', at: '2026-11-24T13:02:12.000+08:00' }), 'utf8');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12) }));
+  const next = lines(join(s.root, 'audit-live.tsv')).at(-1)!.split('\t');
+  assert.equal(next.length, 12);
+  assert.deepEqual(next.slice(9), ['follow-host', '', ''], 'a null applied and empty reason are empty cells');
+  audit.close();
+});
+
+test('when thinking-effort-state.json is missing, broken or empty the three effort columns are empty', () => {
+  const s = setup();
+  const audit = createAudit();
+  const last = () => lines(join(s.root, 'audit-live.tsv')).at(-1)!.split('\t').slice(9);
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 11) }));
+  assert.deepEqual(last(), ['', '', ''], 'no state file: empty');
+
+  writeFileSync(effortStateFile(s), '{not json at all', 'utf8');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12) }));
+  assert.deepEqual(last(), ['', '', ''], 'broken JSON: empty');
+
+  writeFileSync(effortStateFile(s), '  \n', 'utf8');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 13) }));
+  assert.deepEqual(last(), ['', '', ''], 'empty file: empty');
+
+  writeFileSync(effortStateFile(s), '[]', 'utf8');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 14) }));
+  assert.deepEqual(last(), ['', '', ''], 'not an object: empty');
+
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 42, applied: 7, reason: null }), 'utf8');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 15) }));
+  assert.deepEqual(last(), ['', '', ''], 'wrong field types: empty');
+  audit.close();
+});
+
+test('an old 9-column audit-live row still loads: padded to 12 with empty effort columns and its original values kept', () => {
+  const s = setup();
+  const file = join(s.root, 'audit-live.tsv');
+  const old = '13:02:11\t1\tpress\t微信\t按键 Ctrl+S\t第 9 列原因\t\t987654\tsession';
+  writeFileSync(file, `${old}\n`, 'utf8');
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'fast', applied: 'low', reason: 'simple_open' }), 'utf8');
+  const audit = createAudit();
+  assert.equal(lines(file)[0], old, 'loading reads the old file without rewriting it');
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12), action: 'click' }));
+  const shown = lines(file);
+  assert.equal(shown.length, 2, 'the old row stays in front of the new one');
+  assert.equal(shown[0]!.split('\t').length, 12, 'the old 9-column row is padded to 12');
+  assert.deepEqual(shown[0]!.split('\t').slice(0, 9), old.split('\t'), 'the old 9 columns keep their values');
+  assert.deepEqual(shown[0]!.split('\t').slice(9), ['', '', ''], 'the old row has no effort columns');
+  assert.deepEqual(shown[1]!.split('\t').slice(9), ['fast', 'low', 'simple_open'], 'the new row carries the current effort state');
+  audit.close();
+});
+
+test('a stored 12-column row keeps its own effort columns across a restart', () => {
+  const s = setup();
+  const file = join(s.root, 'audit-live.tsv');
+  writeFileSync(file, '13:02:11\t1\tclick\t微信\t点击 (1,2)\t\t\t\t\tsingle\tlow\tuser_toggle\n', 'utf8');
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'elevated', applied: 'high', reason: 'outward_action' }), 'utf8');
+  const audit = createAudit();
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 12) }));
+  const shown = lines(file);
+  assert.equal(shown.length, 2);
+  assert.deepEqual(shown[0]!.split('\t').slice(9), ['single', 'low', 'user_toggle'], 'the old row keeps the effort it was written with');
+  assert.deepEqual(shown[1]!.split('\t').slice(9), ['elevated', 'high', 'outward_action'], 'the new row reflects the current state');
+  audit.close();
+});
+
+test('effort fields are cleaned like every other column: tab, newline and empty values stay in their cells', () => {
+  const s = setup();
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'single', applied: 'low', reason: '第1行\t原因\n第二行' }), 'utf8');
+  const audit = createAudit();
+  audit.record(entry({ at: new Date(2026, 10, 24, 13, 2, 11) }));
+  const line = lines(join(s.root, 'audit-live.tsv')).at(-1)!;
+  assert.ok(!/[\r\n]/.test(line), 'no raw newline in the live row');
+  const columns = line.split('\t');
+  assert.equal(columns.length, 12, 'tab and newline inside effort fields do not add columns');
+  assert.deepEqual(columns.slice(9), ['single', 'low', '第1行 原因 第二行'], 'tab and newline become a space');
+  audit.close();
+});
+
+test('the thinking effort state never enters the 23-field daily JSONL', () => {
+  const s = setup();
+  writeFileSync(effortStateFile(s), JSON.stringify({ mode: 'elevated', applied: 'high', reason: 'outward_action' }), 'utf8');
+  const audit = createAudit();
+  audit.record(entry());
+  const [row] = dayRows(s.root, NOON);
+  assert.equal(Object.keys(row).length, 23, 'the daily JSONL keeps its 23 fields');
+  assert.doesNotMatch(JSON.stringify(row), /elevated|outward_action/, 'no effort fields leak into the JSONL');
+  audit.close();
+});
+
 
 test('one Chinese phrase per step for the audit window: click, double, right, drag, keys, text, scroll, tools', () => {
   const say = (patch: Partial<AuditEntry>) => detailOf(entry(patch));
@@ -593,7 +704,8 @@ test('audit enriches result and audit-live detail with ms, error code, and polic
   assert.equal(row.result, '[ELEVATED · policy:app-policies · 42ms] 被权限拦截');
   const liveLine = readFileSync(join(s.root, 'audit-live.tsv'), 'utf8').split(/\r?\n/).filter(Boolean).at(-1)!;
   const cells = liveLine.split('\t');
-  assert.equal(cells.length, 9, 'audit-live.tsv keeps 9 columns');
+  assert.equal(cells.length, 12, 'audit-live.tsv keeps 12 columns');
+  assert.deepEqual(cells.slice(9), ['', '', ''], 'the effort columns stay on the row, empty without a state file');
   assert.match(cells[4]!, /ELEVATED · policy:app-policies · 42ms/);
 
   // Concealed content tools keep content hidden even when ms is supplied.
