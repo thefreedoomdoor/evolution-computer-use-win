@@ -2,6 +2,19 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.8.1 (2027-01-01)
+
+### Fixed
+- **L3 前台模式启动失败**（`src/desktop/driver.ts`、`src/computer.ts`、`src/cli.ts`）：
+  - `ready()` 里 `starting` 保存的是 `startElevated().then(...)` 生成的新链式 Promise，却拿去和原始 `mine` 比较，`starting !== mine` 恒真：提权助手连上命名管道并通过 hello 校验后立刻被当成“前台模式关掉了”，`desktop_mode foreground` 必失败（约 8–11 秒后返回「前台模式没有打开，仍保持后台模式：前台模式关掉了」）。现用独立的 `attempt = mine` 判定当前启动，`starting` 只用于去重；成功/失败/清理都按 `attempt` 比较。
+  - 诊断与错误归因：`deps.log` 记录提权助手启动、启动器退出（退出码/stderr 首行）、管道收到连接、hello 校验耗时与 `stop(reason)`；错误明确区分「前台模式启动已取消（…）」「提权助手启动崩溃：…」「命名管道握手超时：…」，不再笼统报「前台模式关掉了」。`-Verb RunAs` 不能直接重定向 stderr，改为临时 wrapper 捕获提权助手 stderr 与退出码并轮询 `.exit` 快速判定崩溃；`src/cli.ts` 把 `log` 传入电脑；`src/computer.ts` 为 `stopForeground` / `driver.stop` 传停止原因；新增测试缝 `launchElevated`。
+  - 回归测试：`tests/desktopDriver.test.ts` + `tests/fixtures/desktop/elevated.mjs` 覆盖提权握手成功、启动器崩溃、UAC 取消、握手超时、停止后重试、连上后助手退出。
+- **L3 授权框尺寸**（`scripts/l3-authorize.ps1`、`tests/l3.test.ts`）：原固定 `Height = 190` 时客户区约 150px，而按钮 `Top = 140`、默认高约 23px，三个按钮被裁成约 4px；改为按 `TextRenderer::MeasureText` 实测标题/明细/说明/倒计时与按钮文字动态排版（按钮宽度随文案、换行自动增高、`ClientSize` 由内容计算、贴右下角），保留非抢焦点表单与 `Deny` / `Allow once` / `Allow session` 三按钮。
+- **日期硬编码测试**（`tests/audit.test.ts`）：`pruneShots` 用例把旧审计文件日期写死为 2026-01-01、且 `retentionDays` 上限 365，跨年后被 `pruneDays` 先删导致失败；改为相对今天的日期。
+
+### Verified
+- `npm run typecheck` 0、`npm run build` 0、`npm test` 1,271 项 / 1,269 通过 / 0 失败 / 2 skipped、`git diff --check` 干净。
+- Win11 VM（Win11 VM + DSH 客户端 + VNC 鼠标/键盘）：`desktop_mode foreground(confirm=true)` → 点 `Allow session` → `desktop shot`（只读整屏 1024×573）→ `desktop_mode background`；审计 `l3-decision` / `desktop_mode foreground`（21,167ms）/ `shot`（224ms）/ `desktop_mode background`（114ms）均成功；切回后无提权助手、wrapper 或临时文件残留，`desktop-mode.json` 为 `background`。
 ## 0.8.0 (2026-12-30)
 
 ### Added — 自进化引擎 2.0（P0）

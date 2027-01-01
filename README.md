@@ -16,7 +16,7 @@
 - **Prompt Cache 友好**：`--lazy-tools`（DSH 插件默认开启）展开后冻结 `tools/list`；在线修补与蒸馏复用 `procedure_save`，不膨胀工具列表。
 - **自进化操作库与混合编排**：操作为可读 JSON 文件（保留 `.v<n>.json` 历史），支持 `computer_use` BM25 召回、`saveAs` / `{{vars.*}}`、`where: "mixed"` 浏览器+桌面混合流程，以及失败现场包 + 局部 `patch` / `fromTrace` 在线自愈。
 - **实时可视化与零 LLM 审计**：顶部操作胶囊（含无头浏览器提示）、双击 `Esc` / 按钮急停、思考与审计浮窗、可选画中画缩略窗（`DwmRegisterThumbnail` + `IsIconic` 最新帧回退与点击落点淡出）、全屏截屏原子隐藏防套娃；所有护栏走 0ms 确定性规则，不引入额外审计模型。
- - **自动化验证**：1,264 个 `node:test` 测试用例（1,262 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
+ - **自动化验证**：1,271 个 `node:test` 测试用例（1,269 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
 
 > **演示占位**：后续可在此补入实测动图（如 `![高速网页批处理](docs/demo-web-batch.gif)`、`![纯后台操作桌面软件](docs/demo-desktop-bg.gif)`）。
 
@@ -35,10 +35,10 @@
 
 ```powershell
 # GitHub 简短命令安装（锁定已发布版本）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.0
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.1
 
 # 或安装 Release 包（免 git、免构建；npm 包不含 Chromium，首次启动自动下载）
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.0/evolution-computer-use-win-0.8.0.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.1/evolution-computer-use-win-0.8.1.tgz"
 ```
 
 安装完成后**完整重启 DSH**。npm 包不含 Chromium 二进制（解压后运行时约 230MB）：插件加载时若内置 Chromium 未安装且自动下载为开（默认开），会在后台自动下载并安装；完成后即可使用 `page_*`。
@@ -136,8 +136,9 @@ npm run bench    # 等价于 node --experimental-strip-types --disable-warning=E
 
 完整发布历史与实测基准见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **当前版本（`v0.8.0`）**：自进化引擎 2.0（脏会话保存桌面/outward/script 操作先落**草稿**，设置页「操作审阅」看 diff 批准/拒绝；保存时选择器体检 + `testId` 锚点；`handoff` 人工盲接管步骤与隐私态）；桌面感知补齐（零依赖 **WinRT OCR**：`desktop` 新增 `locate_text` / `click_text` / `shot ocr:true` 文字布局，`inspect_window` 给 OCR 指引；桌面步骤语义锚点 `automationId/controlType+name/OCR 文本` 优先、坐标兜底，`DESKTOP_STATE_CHANGED` 过期状态拒绝）；**浏览器来源**设置页可选「专用浏览器」或「系统默认浏览器（只读单标签桥接，切换时弹仿 DSH 完全权限风险确认框）」，专用浏览器下可勾选临时借用本机 Edge/Chrome；下载器支持镜像源与 HTTP Range 断点续传；DSH 冲突检测与一键停用本插件；EvoCU-Bench 增加工具返回负载字符/估算 tokens 与公开 `RESULTS.md`。
-- **上一版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
+- **当前版本（`v0.8.1`）**：修复 L3 前台模式启动失败（提权助手连上命名管道后被误判为“已停止”，`desktop_mode foreground` 必失败）；启动失败明确区分用户停止 / 提权助手启动崩溃 / 命名管道握手超时并补诊断日志；L3 授权框按实际字体与文本自适应尺寸，按钮不再被裁；顺带修复跨年失效的审计清理测试。
+- **上一版本（`v0.8.0`）**：自进化引擎 2.0（脏会话保存桌面/outward/script 操作先落**草稿**，设置页「操作审阅」看 diff 批准/拒绝；保存时选择器体检 + `testId` 锚点；`handoff` 人工盲接管步骤与隐私态）；桌面感知补齐（零依赖 **WinRT OCR**：`desktop` 新增 `locate_text` / `click_text` / `shot ocr:true` 文字布局，`inspect_window` 给 OCR 指引；桌面步骤语义锚点 `automationId/controlType+name/OCR 文本` 优先、坐标兜底，`DESKTOP_STATE_CHANGED` 过期状态拒绝）；**浏览器来源**设置页可选「专用浏览器」或「系统默认浏览器（只读单标签桥接，切换时弹仿 DSH 完全权限风险确认框）」，专用浏览器下可勾选临时借用本机 Edge/Chrome；下载器支持镜像源与 HTTP Range 断点续传；DSH 冲突检测与一键停用本插件；EvoCU-Bench 增加工具返回负载字符/估算 tokens 与公开 `RESULTS.md`。
+- **更早版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
 - **更早版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。
 
 ## 许可与致谢

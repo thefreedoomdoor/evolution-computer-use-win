@@ -16,10 +16,11 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 - **Prompt-cache friendly**: `--lazy-tools` (default on in DSH plugin) freezes `tools/list` after expansion; online repair & distillation extend `procedure_save` without adding MCP tools.
 - **Self-evolving procedures & mixed flows**: plain JSON procedures with `.v<n>.json` backups, BM25 `computer_use` recall, `saveAs` / `{{vars.*}}`, `where: "mixed"` browser+desktop workflows, structured failure repair packs, and `patch` / `fromTrace` save modes.
 - **Live visual audit (zero extra LLM)**: top capsule banner (including headless browser indicator), double-`Esc` / button emergency stop, thought & audit overlays, optional PiP thumbnail (`DwmRegisterThumbnail` with `IsIconic` frame fallback & fading click marker), and capture exclusion + full-screen hide fallback.
+- **L3 foreground fix (v0.8.1)**: the elevated foreground helper is no longer reported as stopped after it connects to the named pipe; start failures now distinguish user stop, elevated-helper startup crash and pipe handshake timeout, with diagnostics; the L3 authorization prompt now lays itself out from measured text so its buttons are never clipped.
 - **Self-evolution guardrails (v0.8.0)**: untrusted page/desktop reads mark the session; risky saves (desktop / `outward` / `script`) become drafts until the user reviews the diff in DSH settings 「操作审阅」; selector linter + `testId` anchors; `handoff` steps for QR/2FA/payment with a privacy state and read-only verify.
 - **Desktop perception (v0.8.0)**: zero-dependency WinRT OCR (`desktop` `locate_text` / `click_text` / `shot ocr:true` text layout, OCR hints in `inspect_window`); desktop steps prefer semantic anchors (`automationId` / `controlType+name` / OCR text) with pixel fallback and `anchor-miss`; `DESKTOP_STATE_CHANGED` aborts blind replay when the window changes.
 - **Browser source choice (v0.8.0)**: settings 「浏览器来源」 switches between the dedicated browser and the system browser via a read-only single-tab bridge (confirmed through a DSH full-permission style risk modal); the dedicated browser can temporarily borrow system Edge/Chrome with its own profile; downloader supports mirrors and HTTP Range resume; DSH conflict detection; EvoCU-Bench response-size/token-estimate metrics and public `RESULTS.md`.
- - **Verified**: 1,264 `node:test` tests (1,262 passing, 0 failing, 2 opt-in live tests skipped by default).
+ - **Verified**: 1,271 `node:test` tests (1,269 passing, 0 failing, 2 opt-in live tests skipped by default).
 
 ## Modes
 
@@ -34,10 +35,10 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 
 ```powershell
 # Recommended (latest DSH)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.0
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.1
 
 # Or Release tarball (prebuilt lib/ and native DLLs; Chromium downloads on first start)
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.0/evolution-computer-use-win-0.8.0.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.1/evolution-computer-use-win-0.8.1.tgz"
 ```
 
 Fully restart DSH after install. The npm package does not include the Chromium binary (about 230 MB unpacked): on plugin apply, if the runtime is missing and auto-download is enabled (default), it is fetched and installed in the background, after which `page_*` works.
