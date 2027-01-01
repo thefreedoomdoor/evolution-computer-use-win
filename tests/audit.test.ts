@@ -427,14 +427,21 @@ test('a trace segment number taken by another process is skipped, not overwritte
 });
 
 test('pruneShots keeps screenshots that are still referenced; only unreferenced oldest ones are dropped', () => {
-  const s = setup({ auditLog: { retentionDays: 36500, maxScreenshotsMB: 20 } });
+  const s = setup({ auditLog: { retentionDays: 365, maxScreenshotsMB: 20 } });
   mkdirSync(join(s.root, 'shots'), { recursive: true });
-  const keep = '20260101-000000-000-1.png';
-  const drop = '20260102-000000-000-2.png';
+  // 日期相对今天取：retentionDays 上限 365，写死的旧日期迟早会被 pruneDays 当过期删掉。
+  const today = new Date();
+  const daysAgo = (n: number) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - n);
+  const stamp = (d: Date) => `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}`;
+  const isoDay = (d: Date) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const keepDay = daysAgo(2);
+  const dropDay = daysAgo(1);
+  const keep = `${stamp(keepDay)}-000000-000-1.png`;
+  const drop = `${stamp(dropDay)}-000000-000-2.png`;
   writeFileSync(join(s.root, 'shots', keep), Buffer.alloc(11 * 1024 * 1024));
   writeFileSync(join(s.root, 'shots', drop), Buffer.alloc(11 * 1024 * 1024));
-  writeFileSync(join(s.root, 'audit-2026-01-01.jsonl'),
-    JSON.stringify({ at: '2026-01-01T10:00:00.000+08:00', shot: 'shots/' + keep, app: '微信' }) + '\n', 'utf8');
+  writeFileSync(join(s.root, `audit-${isoDay(keepDay)}.jsonl`),
+    JSON.stringify({ at: `${isoDay(keepDay)}T10:00:00.000+08:00`, shot: 'shots/' + keep, app: '微信' }) + '\n', 'utf8');
   createAudit();
   assert.ok(existsSync(join(s.root, 'shots', keep)), '被旧日 JSONL 引用的截图不删');
   assert.ok(!existsSync(join(s.root, 'shots', drop)), '没被引用的最旧截图让位');
