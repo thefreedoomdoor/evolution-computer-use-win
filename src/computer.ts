@@ -809,18 +809,18 @@ export function createComputerUse(options: ComputerUseOptions) {
     }
   }
 
-  function stopForeground(): void {
+  function stopForeground(reason = '用户主动停止'): void {
     activeMode = undefined; activeFor = undefined;
     l3.clearGrants();
     const foreground = desktopUse?.foreground;
     if (!foreground) return;
-    foreground.screen.reset(); foreground.driver.stop();
+    foreground.screen.reset(); foreground.driver.stop(reason);
     delete desktopUse!.foreground;
   }
   // What was recorded goes with the switch, like the window that was open.
   function stopDesktop(): void {
     userForeground = false; activeMode = undefined; activeFor = undefined;
-    stopForeground(); desktopUse?.inbox?.stop(); desktopUse?.desktop.reset(); desktopUse?.driver.stop(); desktopUse = undefined;
+    stopForeground('已关闭桌面控制'); desktopUse?.inbox?.stop(); desktopUse?.desktop.reset(); desktopUse?.driver.stop(); desktopUse = undefined;
     const banner = sessionSignDriver; sessionSignDriver = undefined;
     if (banner) { try { banner.stop(); } catch { /* ignore */ } }
     mailbox.length = 0; mailHinted = false; faults.clear('desktop-sign');
@@ -949,7 +949,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (!on) { stopDesktop(); faults.clear('desktop'); changed(before); return undefined; }
     if (desktopUse) return undefined;
     if (!windows()) { faults.set('desktop', '桌面控制目前只支持 Windows'); return '桌面控制目前只支持 Windows'; }
-    const driver = options.desktopDriver?.(events) ?? createDesktopDriver({ faults, events });
+    const driver = options.desktopDriver?.(events) ?? createDesktopDriver({ faults, events, ...(options.log ? { log: options.log } : {}) });
     // 预热：打开桌面控制时就把 helper（PowerShell + Add-Type）启动并跑一次轻量调用，别等首个动作才付这秒级冷启动。
     // 测试注入的桌面助手不预热，免得打乱它们记录的调用序列。
     if (!options.desktopDriver) void driver.call('windows').catch(() => { /* 预热失败，首个动作再照常重试 */ });
@@ -989,10 +989,10 @@ export function createComputerUse(options: ComputerUseOptions) {
       } catch (error) { return errorText(error); }
       if (!desktopUse) { l3.clearGrants(); return '桌面控制已经关掉了'; }
       if (desktopUse.foreground) return undefined;
-      const driver = options.foregroundDriver?.(events) ?? createDesktopDriver({ faults, events, elevated: true });
+      const driver = options.foregroundDriver?.(events) ?? createDesktopDriver({ faults, events, elevated: true, ...(options.log ? { log: options.log } : {}) });
       try { await driver.start?.(); }
-      catch (error) { driver.stop(); l3.clearGrants(); return errorText(error); }
-      if (!desktopUse) { driver.stop(); l3.clearGrants(); return '桌面控制已经关掉了'; }
+      catch (error) { driver.stop('启动失败清理'); l3.clearGrants(); return errorText(error); }
+      if (!desktopUse) { driver.stop('桌面控制已关闭'); l3.clearGrants(); return '桌面控制已经关掉了'; }
       desktopUse.foreground = { driver, screen: createScreen({ hands: driver, eyes: desktopUse.driver, companion, signFault, audit: audited, l3 }) };
       changed(before);
       return undefined;
@@ -1004,7 +1004,7 @@ export function createComputerUse(options: ComputerUseOptions) {
   /** The user's own switch: remembered even when the UAC request is refused, in which case background mode stays on. */
   async function setForeground(on: boolean): Promise<string | undefined> {
     const before = revision();
-    if (!on) { userForeground = false; stopForeground(); changed(before); return undefined; }
+    if (!on) { userForeground = false; stopForeground('切回后台模式'); changed(before); return undefined; }
     const why = await startForeground();
     userForeground = !why;
     return why;
@@ -1028,7 +1028,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     const who = named || target?.app;
     const same = activeMode !== undefined && who !== undefined && who === activeFor;
     if (!policies.length || !target) {
-      if (!policies.length && activeMode === 'foreground' && !userForeground) { stopForeground(); activeMode = undefined; activeFor = undefined; }
+      if (!policies.length && activeMode === 'foreground' && !userForeground) { stopForeground('按应用策略离开前台模式'); activeMode = undefined; activeFor = undefined; }
       return same || who === undefined ? (activeMode ?? global) : global;
     }
     // A program not open yet cannot be told by its executable: look it up in the window list so exe: policies know it too.
@@ -1073,7 +1073,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     if (mode === 'session') {
       if (!sessionUse || sessionUse.previewOnly) { const why = await startSession(false); if (why) throw new Error(`这个程序按你的设置要用 session 模式，但没能打开子会话：${why}`); }
       if (action === 'open' || !same) {
-        if (activeMode === 'foreground' && !userForeground) stopForeground();
+        if (activeMode === 'foreground' && !userForeground) stopForeground('按应用策略离开前台模式');
         activeMode = 'session'; activeFor = who;
       }
       touchSession();
@@ -1085,7 +1085,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       if (why) throw new Error(`这个程序按你的设置要用前台模式，但没能启动管理员助手：${why}`);
     }
     if (action === 'open' || !same) {
-      if (activeMode === 'foreground' && !userForeground && mode !== 'foreground') stopForeground();
+      if (activeMode === 'foreground' && !userForeground && mode !== 'foreground') stopForeground('按应用策略离开前台模式');
       activeMode = mode === 'foreground' || mode === 'background' ? mode : undefined;
       activeFor = activeMode ? who : undefined;
     }

@@ -352,6 +352,7 @@ function open(options: Options, hooks: { onToolsChanged?(): void; onHalt?(): voi
     ...(options.name ? { name: options.name } : {}), ...(options.messages ? {} : { messages: false as const }),
     inbox: options.inbox ? { ignore: options.ignore } : false,
     faults: new Faults((key, text) => log(text === undefined ? `已恢复：${key}` : `故障（${key}）：${text}`)),
+    log,
     ...hooks,
   });
 }
