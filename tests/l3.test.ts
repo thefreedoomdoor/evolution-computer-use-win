@@ -2,6 +2,7 @@
 // L3 前台授权：超时默认拒绝、用户拒绝、会话级授权绑定 target+action、安全桌面拒绝、执行后恢复与审计事件。
 // 全部用假对象（假时钟、假提示音、假审批、假 audit），不弹窗、不联网。
 import assert from 'node:assert/strict';
+ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { AuditEntry, AuditSink } from '../src/audit.ts';
 import {
@@ -409,4 +410,16 @@ test('only a whole secure-desktop title is refused; an ordinary title containing
     assert.equal(denied.message, '锁屏、安全桌面、UAC 弹窗或登录界面不允许前台输入。');
   }
   assert.equal(asked, 1, 'no prompt was raised for any secure title');
+});
+
+test('the authorization dialog sizes itself from measured text (no fixed size or clipped buttons)', () => {
+  const script = readFileSync(new URL('../scripts/l3-authorize.ps1', import.meta.url), 'utf8');
+  assert.match(script, /function Measure-DialogText/, 'a measurement helper decides the layout');
+  assert.match(script, /TextRenderer\]::MeasureText\(\$text, \$font/, 'text is measured with the real font');
+  assert.match(script, /\$label\.Size = Measure-DialogText \$text \$font \$maxTextWidth/, 'labels wrap at the measured width');
+  assert.match(script, /\$button\.Size = New-Object System\.Drawing\.Size\(\$width, \$height\)/, 'buttons grow with their text');
+  assert.match(script, /\$buttonTop = \$y/, 'button row follows the measured stack');
+  assert.match(script, /\$form\.ClientSize = New-Object System\.Drawing\.Size\(\(\$contentWidth \+ 2 \* \$pad\), \(\$buttonTop \+ \$deny\.Height \+ \$pad\)\)/, 'the client area is derived from content, not a constant');
+  assert.doesNotMatch(script, /\$form\.(?:Width|Height) = \d+/, 'no fixed window size');
+  assert.doesNotMatch(script, /\.(?:Top|Left|Width|Height) = \d+/, 'no fixed control coordinates');
 });
