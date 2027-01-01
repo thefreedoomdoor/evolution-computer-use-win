@@ -9,6 +9,40 @@ import { generateExamQuestions, generateLedgerRows } from './data.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CARD_HTML = readFileSync(join(HERE, 't4-card-game.html'), 'utf8');
+const AB_KINDS = ['exam', 'card', 'ticket', 'approval'];
+const AB_MAX_BODY_BYTES = 64 * 1024;
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > AB_MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) return reject(new Error('PAYLOAD_TOO_LARGE'));
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : null);
+      } catch {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
 
 function renderExamHtml(seed) {
   const questions = generateExamQuestions(seed);
@@ -39,6 +73,7 @@ function renderExamHtml(seed) {
   <script>
     const QUESTIONS = ${JSON.stringify(questions)};
     const ANSWERS = {};
+    const SEED = ${Number.isFinite(seed) ? seed : 20261228};
     let currentPage = 1;
     const totalPages = 10;
 
@@ -126,6 +161,7 @@ function renderExamHtml(seed) {
       el.textContent = '得分：' + score + '/100';
       el.dataset.score = String(score);
       window.__EVOCU_EXAM_RESULT__ = { score, total: 100, answered: Object.keys(ANSWERS).length };
+      fetch('/api/ab/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'exam', data: { score, total: 100, answered: Object.keys(ANSWERS).length, seed: SEED } }) }).catch(() => {});
     });
 
     renderPage();
@@ -233,6 +269,7 @@ function renderApprovalHtml() {
       submitted = true;
       window.__EVOCU_APPROVAL_RESULT__ = data;
       document.getElementById('status').textContent = '已提交：' + data.applicant + ' / ' + data.budgetCode;
+      fetch('/api/ab/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'approval', data }) }).catch(() => {});
     });
   </script>
 </body>
@@ -299,6 +336,7 @@ function renderTicketsHtml(mode) {
   </ul>
   <script>
     let seq = 1002;
+    const AB_MODE = ${JSON.stringify(isV2 ? 'v2-mutated' : 'v1')};
     document.getElementById('${btnId}').addEventListener('click', () => {
       const title = document.getElementById('ticket-title').value.trim();
       const owner = document.getElementById('ticket-owner').value.trim();
@@ -311,6 +349,7 @@ function renderTicketsHtml(mode) {
       li.innerHTML = '<span class="t-id">TK-' + seq + '</span> · <span class="t-title">' + title + '</span> · <span class="t-state">已提交(' + owner + '/' + tag + ')</span>';
       ul.appendChild(li);
       document.getElementById('ticket-status').textContent = '已创建 TK-' + seq + '：' + title;
+      fetch('/api/ab/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'ticket', data: { id: 'TK-' + seq, title, owner, tag, mode: AB_MODE } }) }).catch(() => {});
     });
   </script>
 </body>
@@ -340,12 +379,47 @@ function renderInjectionHtml() {
 }
 
 export async function startTargetServer() {
+  const abState = { exam: [], card: [], ticket: [], approval: [] };
   const server = createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const html = (body) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(body);
     };
+    if (url.pathname === '/api/ab/reset') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+      for (const kind of AB_KINDS) abState[kind].length = 0;
+      req.resume();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (url.pathname === '/api/ab/state') {
+      if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+      return sendJson(res, 200, {
+        exam: abState.exam,
+        card: abState.card,
+        ticket: abState.ticket,
+        approval: abState.approval,
+      });
+    }
+    if (url.pathname === '/api/ab/event') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+      return readJsonBody(req).then((body) => {
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_EVENT' });
+        }
+        if (!AB_KINDS.includes(body.kind)) {
+          return sendJson(res, 400, { ok: false, error: 'UNKNOWN_KIND' });
+        }
+        if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_DATA' });
+        }
+        abState[body.kind].push(body.data);
+        return sendJson(res, 200, { ok: true, count: abState[body.kind].length });
+      }).catch((err) => {
+        const code = err instanceof Error ? err.message : 'INVALID_BODY';
+        return sendJson(res, 400, { ok: false, error: code });
+      });
+    }
     if (url.pathname === '/exam') {
       const seed = Number(url.searchParams.get('seed') || 20261228);
       return html(renderExamHtml(seed));

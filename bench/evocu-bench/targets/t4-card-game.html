@@ -161,6 +161,7 @@
         if (state.enemyHp <= 0) {
           state.status = 'won';
           state.lastAction = `第 ${state.turn} 回合击杀虚空守卫！`;
+          reportTerminal();
         }
       }
 
@@ -172,12 +173,28 @@
         if (state.playerHp <= 0 || state.turn >= state.maxTurns) {
           state.status = 'lost';
           state.lastAction = '超过回合上限或生命归零';
+          reportTerminal();
           return;
         }
         state.turn += 1;
         state.energy = state.maxEnergy;
         for (const c of state.hand) c.used = false;
         state.lastAction = `第 ${state.turn} 回合开始（受到 ${dmg} 伤害）`;
+      }
+
+      let abReported = false;
+      function reportTerminal() {
+        if (abReported) return;
+        abReported = true;
+        const data = {
+          status: state.status,
+          turn: state.turn,
+          maxTurns: state.maxTurns,
+          enemyHp: state.enemyHp,
+          playerHp: state.playerHp,
+          clicks: state.clicks,
+        };
+        fetch('/api/ab/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'card', data }) }).catch(() => {});
       }
 
       canvas.addEventListener('click', (ev) => {
