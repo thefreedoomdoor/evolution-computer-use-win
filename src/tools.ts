@@ -76,6 +76,8 @@ export interface ToolsDeps {
   withDesktopLock?<T>(fn: () => Promise<T>): Promise<T>;
   /** Optional hook to distill recent trace segments when `procedure_save(fromTrace)` omits inline trace text. */
   distillRecentTrace?(options: DistillOptions): Promise<Procedure>;
+  /** Called after a non-draft procedure version is saved via `procedure_save` (used to auto-resolve routine repair tickets). */
+  onProcedureSaved?(path: string, version: number): void;
 }
 
 /**
@@ -352,6 +354,7 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           if (saved.draft) {
             return `已保存 ${path}（第 ${version} 版，草稿）。${saved.draftNote ? `\n原因：${saved.draftNote}` : ''}\n草稿不能回放；请用户在 DSH 设置页「操作审阅」批准后再跑。${tail}`;
           }
+          deps.onProcedureSaved?.(path, version);
           return `已保存 ${path}（第 ${version} 版），可以用 procedure_run 跑了。${tail}`;
         };
 

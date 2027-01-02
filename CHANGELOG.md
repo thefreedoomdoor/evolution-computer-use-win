@@ -2,6 +2,21 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 1.0.0 (2027-01-02)
+
+### Added — 无人值守自动化工作台
+- **内置浏览器并发 Tab 池**（`src/browser/tabPool.ts`、`tests/tabPoolConcurrency.test.ts`）：支持 `1..8`（默认 `4`）路独立标签页并发运行，每页独立 `elementRegistry`、MutationObserver 快环缓存与单页串行队列；`ephemeral` 标签页用完即毁，空闲非主会话标签页自动回收，排队支持 `AbortSignal` 取消。
+- **Routines 可视化调度与失败自愈闭环**（`src/routines/store.ts`、`src/routines/scheduler.ts`、`tests/routinesScheduler.test.ts`）：支持 `interval`、5 段 `cron` 与跨午夜 `quietHours`、单次超时中止、休眠唤醒补跑（最多 1 次）、连续失败自动熔断暂停并生成带现场包路径的修复工单；硬拒绝 `draft`、`outward`（含控制流嵌套分支）、必填参数与无人值守 L3 前台模式。
+- **设置页「例行任务」Tab 与 API**（`plugin/lib/routes.js`、`plugin/lib/client.js`、`tests/pluginRoutinesRoutes.test.ts`）：新增 `/routines/{config,runs,run,toggle,repair-prompt}`、`/messages/recent`（GET 过滤 / 静态加密计数 / DELETE 清空）与 `/plugin-status.routines`；设置页新增「例行任务」Tab（任务启停、立即试跑、运行历史、待修复工单「交由 Agent 修复」指令生成与消息归档只读预览）。
+- **一键脱敏诊断与 1.0 契约迁移**（`src/doctor.ts`、`src/migrations.ts`、`src/cli.ts`、`src/index.ts`、`tests/doctor.test.ts`、`tests/migrationsCompat.test.ts`）：新增 `evolution-computer-use-win doctor [--json]`（严格脱敏，绝不输出 `pairingToken` 或密钥）；新增 v0.7–v0.10 历史 Procedure、`appearance.json`、`browser-bridge.json`、`routines.json` 的 `schemaVersion: 1` 无损迁移层。
+
+## 0.10.0 (2027-01-02)
+
+### Added — 日常浏览器轻量化受控桥接（Browser Bridge）
+- 新增轻量 MV3 扩展（`bridge-ext/`）、零运行时依赖回环 WebSocket Broker（`src/browser/bridgeBroker.ts`）、跨进程单实例租约宿主（`src/browser/bridgeHost.ts`）与统一路由层（`src/browser/router.ts`）。
+- 支持单标签显式授权（`none`/`readonly`/`readwrite`）、30 分钟 TTL、无痕窗口硬拒绝、取消调试持久锁定、密码/OTP/支付控件盲接管与隐私幕布自动解除、设置页实时轮询、「全局急停 / 解除急停」与 `haltCleared` 同步、`handoff` 横幅粘顶显示。
+- 同步修复桌面 `open app:"notepad"` 系统目录安全兜底、`type` 无坐标诚实提示、自动蒸馏 `open` 漏读 `fields.path` 与桥接 `page_shot` 文案。
+
 ## 0.9.0 (2027-01-01)
 
 ### Added — 视觉定位 2.0（多屏 DPI + 本地 SoM/网格）

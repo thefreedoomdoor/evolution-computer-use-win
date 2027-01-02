@@ -7,9 +7,15 @@ English | [简体中文](README.md)
 [![Windows](https://img.shields.io/badge/desktop-Windows%2010%2F11-0078D4)](package.json)
 [![MCP](https://img.shields.io/badge/protocol-stdio-6E4AFF)](https://modelcontextprotocol.io)
 
-Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest DeepSeek Harness (DSH)**. One install registers both the MCP server and the DSH settings UI. Runtime: **single Node host + managed bundled Chromium subprocess** (pinned `159.0.8154.112`, isolated profile, headless by default). The npm package no longer ships the Chromium binary (tarball well under 100 MB); it is downloaded in the background on first start after install/update (can be disabled), while the offline installer still bundles it.
+A **deterministic, auditable, token-efficient Windows automation engine** for long-running unattended tasks (DSH plugin + stdio MCP server). If you only want to casually click around web pages, a lightweight browser bridge extension is enough; reach for this project when you need **high-frequency reuse, low-cost deterministic replay, and long-running workflows that do not fall over**.
+
+Runtime: **single Node host + managed bundled Chromium subprocess** (pinned `159.0.8154.112`, isolated profile, headless by default; optional `bridge-ext/` MV3 extension for explicit single-tab access to daily Edge/Chrome). The npm package has **zero runtime dependencies** and does not ship the Chromium binary (~1.5 MB tarball); Chromium downloads in the background on first start (can be disabled), while the offline installer bundles it.
 
 ## Highlights
+
+- **Zero runtime dependencies & supply-chain hygiene**: `dependencies` is empty (`package-lock.json` contains only 5 dev/type packages and no `cross-spawn`); legacy `0.5.0–0.7.x` transitive CVE references no longer apply to the current dependency tree.
+- **Unattended Workbench (v1.0.0)**: concurrent isolated Tab Pool (default 4, clamped `1..8`), Routines scheduler (`interval` / `cron` / `quietHours` / circuit breaker + repair tickets auto-resolved on `procedure_save`), redacted `evolution-computer-use-win doctor [--json]`, and lossless `schemaVersion: 1` migrations.
+- **Browser Bridge (v0.10.0)**: optional `bridge-ext/` MV3 extension + loopback WebSocket broker (off by default, read-only by default, per-tab 30-min TTL, incognito blocked, password/OTP/payment privacy curtain with automatic lift on `handoff`).
 
 - **Four execution modes**: isolated browser, L1 background window, Win11 child session, and L3 foreground authorization — never silently escalates across permission tiers.
 - **Fast, low-token loop**: `page_delta` / `page_batch`, `MutationObserver` fast-loop cache, visible-text & control diffs, perceptual dirty-region cropping, desktop `observe: "delta" | "none"`, and UIA `batch`.
@@ -21,7 +27,7 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 - **Self-evolution guardrails (v0.8.0)**: untrusted page/desktop reads mark the session; risky saves (desktop / `outward` / `script`) become drafts until the user reviews the diff in DSH settings 「操作审阅」; selector linter + `testId` anchors; `handoff` steps for QR/2FA/payment with a privacy state and read-only verify.
 - **Desktop perception (v0.8.0)**: zero-dependency WinRT OCR (`desktop` `locate_text` / `click_text` / `shot ocr:true` text layout, OCR hints in `inspect_window`); desktop steps prefer semantic anchors (`automationId` / `controlType+name` / OCR text) with pixel fallback and `anchor-miss`; `DESKTOP_STATE_CHANGED` aborts blind replay when the window changes.
 - **Browser source choice (v0.8.0)**: settings 「浏览器来源」 switches between the dedicated browser and the system browser via a read-only single-tab bridge (confirmed through a DSH full-permission style risk modal); the dedicated browser can temporarily borrow system Edge/Chrome with its own profile; downloader supports mirrors and HTTP Range resume; DSH conflict detection; EvoCU-Bench response-size/token-estimate metrics and public `RESULTS.md`.
- - **Verified**: 1,271 `node:test` tests (1,269 passing, 0 failing, 2 opt-in live tests skipped by default).
+- **Verified**: 1,377 `node:test` tests (1,375 passing, 0 failing, 2 opt-in live tests skipped by default).
 
 ## Modes
 

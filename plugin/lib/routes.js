@@ -1303,6 +1303,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       autoInstall: readAutoInstallPref(),
       browserSource: (() => { const pref = readBrowserPref(); return { source: pref.source, systemFallback: pref.systemFallback, bridge: pref.bridge, bridgeConsent: pref.bridgeConsent }; })(),
       browserBridge: readBrowserBridgeStatus(),
+      routines: readRoutinesSummary(),
       proceduresDrafts: listDraftProcedures().length,
       handoff: readHandoffState(),
       conflicts: detectConflicts(),
@@ -2164,6 +2165,228 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     writeJson(res, 200, { ok: true, browserBridge: readBrowserBridgeStatus(), message: '已解除浏览器桥接急停，请在扩展弹窗重新授权标签页。' });
   }
 
+  // ---- v1.0.0 例行任务（Routines）配置、运行历史、修复工单与归档消息预览 ----
+  const ROUTINES_FILE = join(dataDir, 'routines.json');
+  const ROUTINES_RUNS_DIR = join(dataDir, 'routines-runs');
+  const ROUTINES_CONTROL_FILE = join(dataDir, 'routines-control.json');
+  const REPAIR_TICKETS_FILE = join(dataDir, 'repair-tickets.json');
+  const MESSAGES_FILE = join(dataDir, 'messages.jsonl');
+
+  function readRoutinesConfigRaw() {
+    const raw = readJsonIfAny(ROUTINES_FILE);
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const rawJobs = Array.isArray(src.jobs) ? src.jobs : [];
+    const seen = new Set();
+    const jobs = [];
+    for (const item of rawJobs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      const procedure = typeof item.procedure === 'string' ? item.procedure.trim() : '';
+      if (!id || !procedure || seen.has(id) || /[/\\]/.test(id)) continue;
+      seen.add(id);
+      const sched = item.schedule && typeof item.schedule === 'object' ? item.schedule : {};
+      const schedule = sched.kind === 'cron' && typeof sched.expression === 'string' && sched.expression.trim().split(/\s+/).length === 5
+        ? { kind: 'cron', expression: sched.expression.trim() }
+        : { kind: 'interval', minutes: Math.max(1, Math.min(7 * 24 * 60, Math.round(Number(sched.minutes) || 30))) };
+      // Safety invariant: unattended routines never enter foreground/L3 mode.
+      const targetMode = item.targetMode === 'background' || item.targetMode === 'session' ? item.targetMode : 'isolated-browser';
+      jobs.push({
+        id,
+        procedure,
+        schedule,
+        targetMode,
+        enabled: item.enabled !== false,
+        timeoutSec: Math.max(5, Math.min(3600, Math.round(Number(item.timeoutSec) || 90))),
+        maxConsecutiveFailures: Math.max(1, Math.min(20, Math.round(Number(item.maxConsecutiveFailures) || 3))),
+        catchUp: item.catchUp === 'skip' ? 'skip' : 'once',
+        ...(item.quietHours && typeof item.quietHours === 'object' ? { quietHours: item.quietHours } : {}),
+        ...(typeof item.pausedReason === 'string' && item.pausedReason.trim() ? { pausedReason: item.pausedReason.trim() } : {}),
+      });
+    }
+    return {
+      schemaVersion: 1,
+      version: 1,
+      enabled: src.enabled === true,
+      maxConcurrentRuns: Math.max(1, Math.min(8, Math.round(Number(src.maxConcurrentRuns) || 2))),
+      jobs,
+    };
+  }
+  function readRepairTicketsRaw() {
+    const raw = readJsonIfAny(REPAIR_TICKETS_FILE);
+    return Array.isArray(raw) ? raw.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
+  }
+  function readRoutineRunsRaw(jobId, limit = 50) {
+    let dirs = [];
+    if (jobId) {
+      const safe = String(jobId).replace(/[^a-zA-Z0-9._-]/g, '_');
+      dirs = [join(ROUTINES_RUNS_DIR, safe)];
+    } else {
+      try {
+        dirs = readdirSync(ROUTINES_RUNS_DIR, { withFileTypes: true })
+          .filter(d => d.isDirectory())
+          .map(d => join(ROUTINES_RUNS_DIR, d.name));
+      } catch { dirs = []; }
+    }
+    const list = [];
+    for (const dir of dirs) {
+      let files = [];
+      try { files = readdirSync(dir).filter(f => f.endsWith('.json')); } catch { continue; }
+      for (const file of files) {
+        const parsed = readJsonIfAny(join(dir, file));
+        if (parsed && typeof parsed.jobId === 'string' && typeof parsed.startedAt === 'string') list.push(parsed);
+      }
+    }
+    list.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+    return list.slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+  function readRoutinesSummary() {
+    const cfg = readRoutinesConfigRaw();
+    const tickets = readRepairTicketsRaw();
+    const openTickets = tickets.filter(t => t.status === 'open').length;
+    return {
+      enabled: cfg.enabled,
+      maxConcurrentRuns: cfg.maxConcurrentRuns,
+      totalJobs: cfg.jobs.length,
+      enabledJobs: cfg.jobs.filter(j => j.enabled).length,
+      openTickets,
+    };
+  }
+  async function routinesConfigRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'GET') {
+      const config = readRoutinesConfigRaw();
+      const tickets = readRepairTicketsRaw();
+      const latestByJob = {};
+      for (const run of readRoutineRunsRaw(undefined, 200)) {
+        if (!latestByJob[run.jobId]) latestByJob[run.jobId] = run;
+      }
+      writeJson(res, 200, { ok: true, config, tickets, latestByJob });
+      return;
+    }
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    if (Array.isArray(payload.jobs) && payload.jobs.some(j => j && j.targetMode === 'foreground')) {
+      writeJson(res, 400, { ok: false, code: 'ROUTINE_FOREGROUND_FORBIDDEN', message: '定时任务严禁无人值守切入 L3 前台模式，仅允许 isolated-browser / background / session。' });
+      return;
+    }
+    const current = readRoutinesConfigRaw();
+    const merged = {
+      schemaVersion: 1,
+      version: 1,
+      enabled: typeof payload.enabled === 'boolean' ? payload.enabled : current.enabled,
+      maxConcurrentRuns: payload.maxConcurrentRuns !== undefined ? payload.maxConcurrentRuns : current.maxConcurrentRuns,
+      jobs: Array.isArray(payload.jobs) ? payload.jobs : current.jobs,
+    };
+    atomicWriteJson(ROUTINES_FILE, merged);
+    const saved = readRoutinesConfigRaw();
+    atomicWriteJson(ROUTINES_FILE, saved);
+    writeJson(res, 200, { ok: true, config: saved, message: '已保存例行任务调度配置。' });
+  }
+  async function routinesRunsRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    const jobId = url.searchParams.get('jobId') || undefined;
+    const runs = readRoutineRunsRaw(jobId, 50);
+    const tickets = readRepairTicketsRaw().filter(t => !jobId || t.jobId === jobId);
+    writeJson(res, 200, { ok: true, runs, tickets });
+  }
+  async function routinesRunRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const jobId = typeof payload.jobId === 'string' && payload.jobId.trim() ? payload.jobId.trim() : '';
+    if (!jobId) { writeJson(res, 400, { ok: false, message: 'jobId 必须是非空字符串。' }); return; }
+    const cfg = readRoutinesConfigRaw();
+    if (!cfg.jobs.some(j => j.id === jobId)) {
+      writeJson(res, 404, { ok: false, message: `找不到例行任务：${jobId}` });
+      return;
+    }
+    atomicWriteJson(ROUTINES_CONTROL_FILE, { version: 1, action: 'runNow', jobId, at: new Date().toISOString() });
+    writeJson(res, 200, { ok: true, jobId, message: `已下发立即试跑指令：${jobId}` });
+  }
+  async function routinesToggleRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const jobId = typeof payload.jobId === 'string' && payload.jobId.trim() ? payload.jobId.trim() : '';
+    if (!jobId || typeof payload.enabled !== 'boolean') {
+      writeJson(res, 400, { ok: false, message: '需要提供 jobId 和布尔值 enabled。' });
+      return;
+    }
+    const cfg = readRoutinesConfigRaw();
+    const target = cfg.jobs.find(j => j.id === jobId);
+    if (!target) { writeJson(res, 404, { ok: false, message: `找不到例行任务：${jobId}` }); return; }
+    target.enabled = payload.enabled;
+    if (payload.enabled) delete target.pausedReason;
+    atomicWriteJson(ROUTINES_FILE, cfg);
+    writeJson(res, 200, { ok: true, config: cfg, message: payload.enabled ? `已启用例行任务：${jobId}` : `已暂停例行任务：${jobId}` });
+  }
+  async function routinesRepairPromptRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const ticketId = typeof payload.ticketId === 'string' && payload.ticketId.trim() ? payload.ticketId.trim() : '';
+    const ticket = readRepairTicketsRaw().find(t => t.id === ticketId);
+    if (!ticket) { writeJson(res, 404, { ok: false, message: `找不到待修复工单：${ticketId}` }); return; }
+    const prompt = [
+      `请修复已自动熔断暂停的例行任务「${ticket.jobId}」对应的流程 \`${ticket.procedure}\`。`,
+      `- 失败原因：${ticket.error}`,
+      ...(ticket.failedStep !== undefined ? [`- 失败步骤：第 ${ticket.failedStep} 步`] : []),
+      `- 连续失败次数：${ticket.consecutiveFailures}`,
+      `- 现场包路径：\`${ticket.artifactPath}\``,
+      '请先读取现场包与目标页面/窗口，修复后用 `procedure_save` 生成新版本，再回到设置页「例行任务」恢复调度。',
+    ].join('\n');
+    writeJson(res, 200, { ok: true, ticketId, prompt });
+  }
+  async function messagesRecentRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'DELETE') {
+      try { rmSync(MESSAGES_FILE, { force: true }); } catch { /* ignore */ }
+      writeJson(res, 200, { ok: true, message: '已清空归档消息记录。' });
+      return;
+    }
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    let lines = [];
+    try { lines = readFileSync(MESSAGES_FILE, 'utf8').split(/\r?\n/).filter(Boolean); } catch { lines = []; }
+    const seen = new Set();
+    const messages = [];
+    let encryptedCount = 0;
+    for (let i = lines.length - 1; i >= 0 && messages.length < 50; i--) {
+      const line = lines[i];
+      let rec = null;
+      try { rec = JSON.parse(line); } catch { encryptedCount += 1; continue; }
+      if (!rec || typeof rec !== 'object') continue;
+      const id = typeof rec.id === 'string' ? rec.id : String(i);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (q) {
+        const hay = [rec.channel, rec.content, rec.speakerName, rec.conversationName, rec.procedure].filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      messages.push({
+        id,
+        channel: String(rec.channel || ''),
+        procedure: String(rec.procedure || ''),
+        speakerName: String(rec.speakerName || rec.speakerId || ''),
+        conversationName: String(rec.conversationName || rec.conversationId || ''),
+        content: String(rec.content || '').slice(0, 300),
+        occurredAt: String(rec.occurredAt || ''),
+      });
+    }
+    writeJson(res, 200, { ok: true, messages, encryptedCount });
+  }
+
   const CONFLICT_PATTERNS = [/computer[-_]?use/i, /desktop[-_]?use/i, /gui[-_]?agent/i];
   const SELF_PLUGIN_NAMES = new Set(['evolution-computer-use-win', 'evolution-computer-use-win/plugin', 'evolution-desktop-mode', 'evolution-computer-use']);
   function resolveProfileDir() {
@@ -2274,6 +2497,12 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       { path: '/browser/bridge/revoke', handler: guarded(browserBridgeRevokeRoute) },
       { path: '/browser/bridge/halt', handler: guarded(browserBridgeHaltRoute) },
       { path: '/browser/bridge/clear-halt', handler: guarded(browserBridgeClearHaltRoute) },
+      { path: '/routines/config', handler: guarded(routinesConfigRoute) },
+      { path: '/routines/runs', handler: guarded(routinesRunsRoute) },
+      { path: '/routines/run', handler: guarded(routinesRunRoute) },
+      { path: '/routines/toggle', handler: guarded(routinesToggleRoute) },
+      { path: '/routines/repair-prompt', handler: guarded(routinesRepairPromptRoute) },
+      { path: '/messages/recent', handler: guarded(messagesRecentRoute) },
       { path: '/conflicts/disable-self', handler: guarded(conflictsDisableSelfRoute) },
       { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },
     ],

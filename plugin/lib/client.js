@@ -2132,6 +2132,7 @@ window.__ModuleLoader__.load({
       { id: 'sound', label: '提示音' },
       { id: 'review', label: '操作审阅' },
       { id: 'status', label: '状态检测' },
+      { id: 'routines', label: '例行任务' },
     ];
 
     const POLICY_MODES = [
@@ -2371,6 +2372,8 @@ window.__ModuleLoader__.load({
         body = h(ProcedureReviewPanel, null);
       } else if (tab === 'status') {
         body = h(PluginStatusPanel, null);
+      } else if (tab === 'routines') {
+        body = h(RoutinesPanel, null);
       } else if (!appearance) {
         body = h('div', { style: hintStyle }, busy ? '正在读取外观设置…' : '还没有读取到外观设置，请点「重新读取」。');
       } else if (tab === 'banner') {
@@ -3023,6 +3026,248 @@ window.__ModuleLoader__.load({
       );
     }
 
+
+    // --- 例行任务工作台（v1.0.0：调度任务 + 修复工单 + 运行历史 + 消息归档预览） ---
+    function RoutinesPanel() {
+      const [config, setConfig] = react.useState(null);
+      const [tickets, setTickets] = react.useState([]);
+      const [latestByJob, setLatestByJob] = react.useState({});
+      const [runs, setRuns] = react.useState([]);
+      const [selectedJob, setSelectedJob] = react.useState('');
+      const [messages, setMessages] = react.useState([]);
+      const [encryptedCount, setEncryptedCount] = react.useState(0);
+      const [filter, setFilter] = react.useState('');
+      const [repairPrompt, setRepairPrompt] = react.useState('');
+      const [message, setMessage] = react.useState('');
+      const [error, setError] = react.useState('');
+      const [busy, setBusy] = react.useState(false);
+      const alive = react.useRef(true);
+
+      const loadAll = () => {
+        setError('');
+        fetchJson(API + '/routines/config', { cache: 'no-store' })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) {
+              setConfig(data.config || { enabled: false, maxConcurrentRuns: 2, jobs: [] });
+              setTickets(Array.isArray(data.tickets) ? data.tickets : []);
+              setLatestByJob(data.latestByJob || {});
+            } else {
+              setError(data.message || '读取例行任务失败');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); });
+      };
+
+      const loadRuns = (jobId) => {
+        setSelectedJob(jobId);
+        const qs = jobId ? '?jobId=' + encodeURIComponent(jobId) : '';
+        fetchJson(API + '/routines/runs' + qs, { cache: 'no-store' })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) setRuns(Array.isArray(data.runs) ? data.runs : []);
+          })
+          .catch(() => {});
+      };
+
+      const loadMessages = (query) => {
+        const qs = query ? '?q=' + encodeURIComponent(query) : '';
+        fetchJson(API + '/messages/recent' + qs, { cache: 'no-store' })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) {
+              setMessages(Array.isArray(data.messages) ? data.messages : []);
+              setEncryptedCount(Number(data.encryptedCount || 0));
+            }
+          })
+          .catch(() => {});
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        loadAll();
+        loadMessages('');
+        return () => { alive.current = false; };
+      }, []);
+
+      const toggleJob = (jobId, enabled) => {
+        setBusy(true); setError(''); setMessage('');
+        fetchJson(API + '/routines/toggle', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jobId: jobId, enabled: enabled }),
+          cache: 'no-store',
+        })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) {
+              setConfig(data.config || config);
+              setMessage(data.message || '已更新任务状态');
+            } else setError(data.message || '切换失败');
+          })
+          .catch(() => { if (alive.current) setError('请求失败'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      const runNow = (jobId) => {
+        setBusy(true); setError(''); setMessage('');
+        fetchJson(API + '/routines/run', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jobId: jobId }),
+          cache: 'no-store',
+        })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) setMessage(data.message || '已触发试跑');
+            else setError(data.message || '触发试跑失败');
+          })
+          .catch(() => { if (alive.current) setError('请求失败'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      const openRepair = (ticketId) => {
+        setBusy(true); setError('');
+        fetchJson(API + '/routines/repair-prompt', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ticketId: ticketId }),
+          cache: 'no-store',
+        })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) {
+              const text = String(data.prompt || '');
+              setRepairPrompt(text);
+              setMessage('已生成修复指令，请复制到对话交给 Agent 修复。');
+            } else setError(data.message || '生成修复指令失败');
+          })
+          .catch(() => { if (alive.current) setError('请求失败'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      const clearMessages = () => {
+        setBusy(true); setError(''); setMessage('');
+        fetchJson(API + '/messages/recent', { method: 'DELETE', cache: 'no-store' })
+          .then((res) => {
+            if (!alive.current) return;
+            const data = res.data || {};
+            if (data.ok) {
+              setMessages([]);
+              setEncryptedCount(0);
+              setMessage(data.message || '已清空归档消息');
+            } else setError(data.message || '清空失败');
+          })
+          .catch(() => { if (alive.current) setError('请求失败'); })
+          .finally(() => { if (alive.current) setBusy(false); });
+      };
+
+      const jobs = config && Array.isArray(config.jobs) ? config.jobs : [];
+      const openTickets = tickets.filter((t) => t && t.status === 'open');
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '例行任务调度（v1.0 工作台）'),
+          h('div', { style: hintStyle }, '仅允许调度无必填参数且不含 outward 外发步骤的流程；严禁无人值守切入 L3 前台模式。连续失败达到阈值后自动熔断并生成修复工单。'),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: hintStyle }, config ? ('调度：' + (config.enabled ? '已开启' : '未开启') + ' · 并发上限 ' + config.maxConcurrentRuns + ' · 待修复工单 ' + openTickets.length) : '读取中…'),
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: loadAll }, '刷新')
+          ),
+          message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #4ca674)' } }, message) : null,
+          error ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-danger, #e06c75)' } }, error) : null
+        ),
+        openTickets.length
+          ? h(
+              Card,
+              null,
+              h(CardTitle, null, '待修复工单（' + openTickets.length + '）'),
+              openTickets.map((t) =>
+                h(
+                  'div',
+                  { key: t.id, style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '12px' } },
+                  h('span', null, t.jobId + ' · ' + t.procedure + '：' + (t.error || '连续失败已熔断')),
+                  h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => openRepair(t.id) }, '交由 Agent 修复')
+                )
+              ),
+              repairPrompt ? h('textarea', { readOnly: true, value: repairPrompt, rows: 5, style: Object.assign({}, boxStyle, { width: '100%', fontFamily: 'monospace', fontSize: '11px' }) }) : null
+            )
+          : null,
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '任务列表（' + jobs.length + '）'),
+          jobs.length
+            ? jobs.map((job) => {
+                const latest = latestByJob[job.id];
+                const schedText = job.schedule && job.schedule.kind === 'cron'
+                  ? ('cron: ' + job.schedule.expression)
+                  : ('每 ' + ((job.schedule && job.schedule.minutes) || 30) + ' 分钟');
+                return h(
+                  'div',
+                  { key: job.id, style: { display: 'flex', flexDirection: 'column', gap: '4px', padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2))' } },
+                  h('div', { style: { fontSize: '12px', fontWeight: 600 } }, (job.enabled ? '● ' : '○ ') + job.id + ' · ' + job.procedure + '（' + schedText + '）'),
+                  h('div', { style: hintStyle },
+                    '模式：' + job.targetMode
+                    + (job.pausedReason ? ' · 已熔断：' + job.pausedReason : '')
+                    + (latest ? ' · 最近：' + latest.status + '（' + (latest.summary || '') + '）' : ' · 暂无运行记录')
+                  ),
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                    h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => runNow(job.id) }, '立即运行'),
+                    h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => toggleJob(job.id, !job.enabled) }, job.enabled ? '暂停' : '恢复'),
+                    h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => loadRuns(job.id) }, '查看历史')
+                  )
+                );
+              })
+            : h('div', { style: hintStyle }, '暂无定时任务。可在 dataDir/routines.json 配置 onAlarm 流程。')
+        ),
+        selectedJob
+          ? h(
+              Card,
+              null,
+              h(CardTitle, null, '运行历史：' + selectedJob),
+              runs.length
+                ? runs.map((r) => h('div', { key: r.id, style: { fontSize: '11px', lineHeight: 1.5 } }, r.startedAt + ' · [' + r.status + '] ' + (r.summary || '') + '（' + r.durationMs + 'ms）'))
+                : h('div', { style: hintStyle }, '暂无历史记录。')
+            )
+          : null,
+        h(
+          Card,
+          null,
+          h(CardTitle, null, '最近归档消息（只读预览）'),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('input', {
+              type: 'text',
+              value: filter,
+              placeholder: '关键词过滤',
+              style: Object.assign({}, boxStyle, { flex: '1 1 160px' }),
+              onChange: (event) => setFilter(String(event.target.value)),
+            }),
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: () => loadMessages(filter) }, '筛选'),
+            h('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: clearMessages }, '清空')
+          ),
+          encryptedCount > 0 ? h('div', { style: hintStyle }, '另有 ' + encryptedCount + ' 条静态加密记录（设置页只读预览不解密明文）。') : null,
+          messages.length
+            ? messages.map((m) => h('div', { key: m.id, style: { fontSize: '11px', lineHeight: 1.5 } }, '[' + m.channel + '] ' + m.speakerName + '：' + m.content))
+            : h('div', { style: hintStyle }, '暂无可预览的归档消息。')
+        )
+      );
+    }
 
     function ProcedureReviewPanel() {
       const [drafts, setDrafts] = react.useState(null);
@@ -4323,6 +4568,7 @@ window.__ModuleLoader__.load({
     exports.PluginStatusPanel = PluginStatusPanel;
     exports.ProcedureReviewPanel = ProcedureReviewPanel;
     exports.DistilledDraftsPanel = DistilledDraftsPanel;
+    exports.RoutinesPanel = RoutinesPanel;
     exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;

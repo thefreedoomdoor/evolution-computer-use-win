@@ -7,9 +7,15 @@
 [![Windows](https://img.shields.io/badge/desktop-Windows%2010%2F11-0078D4)](package.json)
 [![MCP](https://img.shields.io/badge/protocol-stdio-6E4AFF)](https://modelcontextprotocol.io)
 
-面向 **Windows 10/11 + 最新版 DeepSeek Harness（DSH）** 的重装多模 Computer Use 插件与 stdio MCP 服务。一次安装同时注册 MCP 工具与设置页；运行时为 **Node 唯一主进程 + 受管内置 Chromium 子进程**（固定版本 `159.0.8154.112`，独立 profile，默认无头）。npm 包不含 Chromium 二进制（tarball 远小于 100MB），安装/更新后首次启动在后台自动下载（可关）；离线安装器仍自带 Chromium。
+面向高确定性、可审计、省 Token 长任务的 **Windows 自进化自动化引擎**（DSH 插件 + stdio MCP 服务）。如果你只是想随便点点网页，轻量浏览器桥接插件就够了；如果你需要**高频复用、低成本重放、无人值守跑长任务不翻车**，才该用这个项目。
+
+运行时为 **Node 唯一主进程 + 受管内置 Chromium 子进程**（固定版本 `159.0.8154.112`，独立 profile，默认无头；可选配 `bridge-ext/` 轻量 MV3 扩展按标签页桥接日常 Edge/Chrome）。npm 包**零运行时依赖**、不含 Chromium 二进制（tarball 约 1.5MB），安装/更新后首次启动在后台自动下载（可关）；离线安装器仍自带 Chromium。
 
 ## 核心亮点
+
+- **零运行时依赖与供应链透明**：`dependencies` 为空（`package-lock.json` 仅含 5 个开发/类型包，无 `cross-spawn`）；历史 `0.5.0–0.7.x` 的传递依赖告警已随依赖树收口彻底清理。
+- **无人值守工作台（v1.0.0）**：内置浏览器并发 Tab 池（默认 4 路、上限 8 路，零串台/空闲回收）、Routines 可视化调度（`interval` / `cron` / `quietHours` / 连续失败自动熔断与修复工单，`procedure_save` 后自动关单）、`evolution-computer-use-win doctor [--json]` 严格脱敏诊断、以及 `schemaVersion: 1` 无损迁移。
+- **日常浏览器受控桥接（v0.10.0）**：可选 `bridge-ext/` MV3 扩展 + 回环 WebSocket Broker（默认关闭、默认只读、单标签授权、30 分钟 TTL、无痕窗口硬拒绝、密码/OTP/支付隐私幕布与 `handoff` 自动解除）。
 
 - **四模式隔离运行**：隔离浏览器、L1 后台窗口、Win11 子会话容器、L3 前台授权；跨权限绝不静默自动升档。
 - **高速低 Token 管线**：`page_delta` / `page_batch`、`MutationObserver` 快环内存缓存、语义增量与新增文字 diff、感知哈希脏区裁剪、桌面 `observe: "delta" | "none"` 与 UIA `batch`。
@@ -17,7 +23,7 @@
 - **自进化操作库与混合编排**：操作为可读 JSON 文件（保留 `.v<n>.json` 历史），支持 `computer_use` BM25 召回、`saveAs` / `{{vars.*}}`、`where: "mixed"` 浏览器+桌面混合流程，以及失败现场包 + 局部 `patch` / `fromTrace` 在线自愈。
 - **视觉定位 2.0 与自动蒸馏（v0.9.0）**：多屏 / Per-Monitor DPI 与 `monitor` 截图；网页与桌面 `overlay: "som" | "grid"` 标框/网格（桌面 `click(mark)`、`zoom(cell)`，UIA+OCR 合并去重）；Procedure `ifExists` / `repeatUntil` / `onError` 控制流；走通的轨迹自动蒸馏为待审阅草稿（`procedures/_drafts/`），在设置页「操作审阅」批准入库。
 - **实时可视化与零 LLM 审计**：顶部操作胶囊（含无头浏览器提示）、双击 `Esc` / 按钮急停、思考与审计浮窗、可选画中画缩略窗（`DwmRegisterThumbnail` + `IsIconic` 最新帧回退与点击落点淡出）、全屏截屏原子隐藏防套娃；所有护栏走 0ms 确定性规则，不引入额外审计模型。
- - **自动化验证**：1,341 个 `node:test` 测试用例（1,339 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
+- **自动化验证**：1,377 个 `node:test` 测试用例（1,375 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
 
 > **演示占位**：后续可在此补入实测动图（如 `![高速网页批处理](docs/demo-web-batch.gif)`、`![纯后台操作桌面软件](docs/demo-desktop-bg.gif)`）。
 

@@ -10,6 +10,8 @@ import { createBrowserRouter } from './browser/router.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
+import { createRoutineHost } from './routines/host.ts';
+import { runVersions } from './procedures/run.ts';
 import { distillAutoDraft, shouldAutoDistill, writeAutoDraftTo } from './procedures/distill.ts';
 import type { AuditRecord } from './trace/codec.ts';
 import { computerTools } from './tools.ts';
@@ -264,6 +266,24 @@ export function createComputerUse(options: ComputerUseOptions) {
   bridgeHost?.start();
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
   const routines = createRoutines({ library, browser });
+  const routineHost = createRoutineHost({
+    dataDir: options.dataDir,
+    loadProcedure: path => library.list().find(entry => entry.path === path)?.procedure,
+    execute: async (job, procedure, signal) => {
+      const kept = library.kept(job.procedure);
+      if (job.targetMode === 'isolated-browser' || !procedure.where) {
+        const outcome = await browser.scratch((page, tabSignal) => runVersions(procedure, kept, {}, page, AbortSignal.any([tabSignal, signal])), signal);
+        return {
+          ok: outcome.result.ok,
+          summary: outcome.result.ok ? '运行成功' : (outcome.result.error ?? '运行失败'),
+          ...(outcome.fallback ? { fallbackVersion: outcome.fallback.version } : {}),
+          ...(outcome.result.ok ? {} : { error: outcome.result.error ?? '运行失败' }),
+        };
+      }
+      return { ok: false, summary: `当前宿主暂不支持自动调度模式 ${job.targetMode}`, error: `unsupported targetMode: ${job.targetMode}` };
+    },
+  });
+  if (!options.browser) routineHost.start();
   const companion = () => options.name?.trim() || 'DSH';
   /** 审计：桌面每一步（turns 里记）和工具调用（call 里记）都写进同一个目录，给用户的审计窗口读。 */
   const auditDir = options.auditDir ?? (process.env.EVOCU_AUDIT_DIR?.trim() ? undefined : join(options.dataDir, 'audit'));
@@ -928,6 +948,7 @@ export function createComputerUse(options: ComputerUseOptions) {
       browser, library, ...(messages ? { messages } : {}), routines: () => routines(), health: () => faults.list(),
       taint, handoff,
       isHalted: isHaltedNow,
+      onProcedureSaved: (path, version) => { routineHost.markRepaired(path, version); },
       withDesktopLock: fn => withActionLock('interactive', desktopMode(), fn),
       init: async input => {
         const report = await init(input);
@@ -1348,7 +1369,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     show: () => browser.show(),
     /** Uninstall/explicit cleanup: kill the managed browser tree and remove its isolated profile/cache. */
     cleanupBrowser: () => { if (typeof (browser as unknown as { cleanup?: () => void }).cleanup === 'function') (browser as unknown as { cleanup: () => void }).cleanup(); },
-    stop: () => { overlayActive = false; void closeBrowserBanner(); stopSessionStartupGuard(); void bridgeHost?.stop(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
+    stop: () => { overlayActive = false; void closeBrowserBanner(); stopSessionStartupGuard(); routineHost.stop(); void bridgeHost?.stop(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
 /** 去掉 URL 查询串与片段，避免把 token/code 等凭据写进审计 action。 */

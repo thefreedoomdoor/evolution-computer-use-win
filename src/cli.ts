@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createComputerUse } from './computer.ts';
 import { cleanupRuntimeData } from './browser/runtime.ts';
+import { formatDoctorReport, runDoctor } from './doctor.ts';
 import { auditDir } from './appearance.ts';
 import type { DesktopMode } from './desktop/mode.ts';
 import { resolveBootDesktopMode, startupDesktopMode } from './desktop/modeFile.ts';
@@ -34,6 +35,7 @@ const HELP = `evolution-computer-use-win：会自己进化的电脑操作插件�
   evolution-computer-use-win routines [选项]  跑一遍例行操作（onAlarm），打印结果，给定时任务用
   evolution-computer-use-win status [选项]    列出学会的操作
   evolution-computer-use-win init [选项]      扫描软件位置、自测电脑操作，写一份报告
+  evolution-computer-use-win doctor [选项]    导出脱敏一键诊断报告（Node/Chromium/桌面/桥接/例行任务）
   evolution-computer-use-win cleanup [选项]   关闭内置 Chromium 进程并清理隔离 profile/cache（卸载用）
   evolution-computer-use-win trace export [选项]  还原某天的轨迹：audit jsonl（默认）或可读回放 md
   evolution-computer-use-win trace distill [选项]  把某天的紧凑轨迹蒸馏成 procedure 草稿 JSON
@@ -89,7 +91,7 @@ function parse(argv: string[]): { command: string; options: Options } {
   const trace = first === 'trace';
   if (trace) {
     if (positionals.length !== 2 || !['export', 'distill', 'visual'].includes(positionals[1] ?? '')) throw new Error(`不认识的命令：${positionals.join(' ')}`);
-  } else if (!['serve', 'resume', 'routines', 'status', 'init', 'cleanup'].includes(first) || positionals.length > 1) {
+  } else if (!['serve', 'resume', 'routines', 'status', 'init', 'doctor', 'cleanup'].includes(first) || positionals.length > 1) {
     throw new Error(`不认识的命令：${positionals.join(' ')}`);
   }
   const command = trace ? `trace ${positionals[1]}` : first;
@@ -468,6 +470,12 @@ async function main(): Promise<void> {
     cleanupRuntimeData(profile, join(options.data, 'browser-cache'));
     process.stdout.write(`已清理内置浏览器运行时数据：${profile}\n`);
     return;
+  }
+  if (command === 'doctor') {
+    const report = runDoctor({ dataDir: options.data });
+    if (options.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    else process.stdout.write(formatDoctorReport(report));
+    process.exit(report.ok ? 0 : 1);
   }
   if (command === 'init') {
     const computer = open(options);

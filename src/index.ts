@@ -49,6 +49,61 @@ export {
   parseBridgeTabId,
 } from './browser/router.ts';
 export type { BrowserRouterOptions, RoutedBrowser, RoutedTabEntry } from './browser/router.ts';
+export {
+  DEFAULT_IDLE_TAB_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_TABS,
+  MAIN_OWNER_TAG,
+  MAX_CONCURRENT_TABS,
+  MIN_CONCURRENT_TABS,
+  clampMaxConcurrentTabs,
+  createTabPool,
+} from './browser/tabPool.ts';
+export type { TabAcquireOptions, TabContext, TabPool, TabPoolOptions, TabPoolStats, TabPoolTarget } from './browser/tabPool.ts';
+export {
+  DEFAULT_ROUTINES_CONFIG,
+  REPAIR_TICKETS_FILE,
+  ROUTINES_CONTROL_FILE,
+  ROUTINES_FILE,
+  ROUTINES_RUNS_DIR,
+  ROUTINES_SCHEMA_VERSION,
+  buildRepairPrompt,
+  computeNextRunMs,
+  isInQuietHours,
+  isValidCronExpression,
+  matchesCron,
+  parseRoutinesConfig,
+  readRepairTickets,
+  readRoutinesConfig,
+  validateRoutineProcedure,
+  writeRoutinesConfig,
+} from './routines/store.ts';
+export type {
+  QuietHours,
+  RoutineCatchUp,
+  RoutineJob,
+  RoutinePolicyCheck,
+  RoutinePolicyCode,
+  RoutineRepairTicket,
+  RoutineRunRecord,
+  RoutineRunStatus,
+  RoutineSchedule,
+  RoutineTargetMode,
+  RoutinesConfig,
+} from './routines/store.ts';
+export { createRoutineScheduler } from './routines/scheduler.ts';
+export type { RoutineExecutionOutcome, RoutineSchedulerDeps } from './routines/scheduler.ts';
+export { DEFAULT_ROUTINE_HOST_POLL_MS, ROUTINES_OWNER_LOCK_FILE, createRoutineHost } from './routines/host.ts';
+export type { RoutineHost, RoutineHostOptions } from './routines/host.ts';
+export { formatDoctorReport, redactText, runDoctor } from './doctor.ts';
+export type { DoctorCheck, DoctorCheckStatus, DoctorOptions, DoctorReport } from './doctor.ts';
+export {
+  SCHEMA_VERSION,
+  migrateAppearance,
+  migrateBrowserBridge,
+  migrateProcedure,
+  migrateRoutinesConfig,
+} from './migrations.ts';
+export type { MigrationResult } from './migrations.ts';
 
 // DSH plugin entry: package.json 的 main 指向本模块，宿主从这里读取 name / inject / apply。
 export { apply, bridgeConfig, inject, name } from './plugin.ts';
