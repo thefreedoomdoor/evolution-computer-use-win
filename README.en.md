@@ -15,6 +15,7 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 - **Fast, low-token loop**: `page_delta` / `page_batch`, `MutationObserver` fast-loop cache, visible-text & control diffs, perceptual dirty-region cropping, desktop `observe: "delta" | "none"`, and UIA `batch`.
 - **Prompt-cache friendly**: `--lazy-tools` (default on in DSH plugin) freezes `tools/list` after expansion; online repair & distillation extend `procedure_save` without adding MCP tools.
 - **Self-evolving procedures & mixed flows**: plain JSON procedures with `.v<n>.json` backups, BM25 `computer_use` recall, `saveAs` / `{{vars.*}}`, `where: "mixed"` browser+desktop workflows, structured failure repair packs, and `patch` / `fromTrace` save modes.
+- **Visual grounding 2.0 & auto-distill (v0.9.0)**: multi-monitor / Per-Monitor DPI and `monitor` screenshots; page & desktop `overlay: "som" | "grid"` with desktop `click(mark)` / `zoom(cell)` and UIA+OCR merge; procedure control flow `ifExists` / `repeatUntil` / `onError`; successful traces auto-distill into reviewable drafts under `procedures/_drafts/` (approve in settings 「操作审阅」); headless browser launches no longer pop a visible console window on Windows (started detached through the hidden PowerShell helper `scripts/spawn-hidden.ps1`).
 - **Live visual audit (zero extra LLM)**: top capsule banner (including headless browser indicator), double-`Esc` / button emergency stop, thought & audit overlays, optional PiP thumbnail (`DwmRegisterThumbnail` with `IsIconic` frame fallback & fading click marker), and capture exclusion + full-screen hide fallback.
 - **L3 foreground fix (v0.8.1)**: the elevated foreground helper is no longer reported as stopped after it connects to the named pipe; start failures now distinguish user stop, elevated-helper startup crash and pipe handshake timeout, with diagnostics; the L3 authorization prompt now lays itself out from measured text so its buttons are never clipped.
 - **Self-evolution guardrails (v0.8.0)**: untrusted page/desktop reads mark the session; risky saves (desktop / `outward` / `script`) become drafts until the user reviews the diff in DSH settings 「操作审阅」; selector linter + `testId` anchors; `handoff` steps for QR/2FA/payment with a privacy state and read-only verify.
@@ -35,10 +36,10 @@ Multi-mode Computer Use plugin and stdio MCP server for **Windows 10/11 + latest
 
 ```powershell
 # Recommended (latest DSH)
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.1
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.9.0
 
 # Or Release tarball (prebuilt lib/ and native DLLs; Chromium downloads on first start)
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.1/evolution-computer-use-win-0.8.1.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.9.0/evolution-computer-use-win-0.9.0.tgz"
 ```
 
 Fully restart DSH after install. The npm package does not include the Chromium binary (about 230 MB unpacked): on plugin apply, if the runtime is missing and auto-download is enabled (default), it is fetched and installed in the background, after which `page_*` works.
@@ -49,9 +50,9 @@ Fully restart DSH after install. The npm package does not include the Chromium b
 
 ## Tool Surface (25 tools)
 
-- **Browser (14)**: `page_open`, `page_read`, `page_delta`, `page_batch`, `page_click`, `page_type`, `page_press`, `page_scroll`, `page_wait`, `page_eval`, `page_shot`, `page_tabs`, `page_switch`, `page_close`.
-- **Procedures & Catalog (5)**: `computer_use`, `procedure_run`, `procedure_save` (`json` | `patch` | `fromTrace`), `procedure_note`, `procedure_routines`.
-- **Desktop (4)**: `desktop`, `batch`, `inspect_window`, `desktop_mode`.
+- **Browser (14)**: `page_open`, `page_read`, `page_delta`, `page_batch`, `page_click`, `page_type`, `page_press`, `page_scroll`, `page_wait`, `page_eval`, `page_shot` (`overlay: som | grid`), `page_tabs`, `page_switch`, `page_close`.
+- **Procedures & Catalog (5)**: `computer_use`, `procedure_run`, `procedure_save` (`json` | `patch` | `fromTrace`), `procedure_note`, `procedure_routines`; steps support `ifExists` / `repeatUntil` / `onError`, and auto-distilled drafts wait in `procedures/_drafts/` for review.
+- **Desktop (4)**: `desktop` (`overlay: som | grid`, `monitor`, `click(mark)`, `zoom(cell)`), `batch`, `inspect_window`, `desktop_mode`.
 - **Auxiliary (2)**: `init`, `inbox_read`.
 
 ## Safety & Troubleshooting
@@ -69,7 +70,7 @@ The tool-layer suite (9 tasks across browser / desktop / mixed / self-evolution 
 npm run bench
 ```
 
-Latest Windows host run (2026-12-30, Node v24.21.0): **9/9 PASS**, 15.5s total, 24,850 response chars / 6,216 estimated tokens (`ceil(chars / 4)`, a deterministic estimate — not a model tokenizer count); layout-change self-heal (T7) passed; zero focus steals, zero clipboard mutations, zero audit canary leaks. Per-task table, metric definitions and the four-mode matrix live in [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md); real-LLM rounds/token comparison lives in [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md). Manual CI: `.github/workflows/bench.yml` (`workflow_dispatch`).
+Latest Windows host run (2027-01-01, Node v24.21.0, v0.9.0): **9/9 PASS**, 12.7s total, 24,873 response chars / 6,222 estimated tokens (`ceil(chars / 4)`, a deterministic estimate — not a model tokenizer count); T1 100/100 (11 turns, 0 images), T5 mixed replay 1,179ms, T6 replay 61ms vs 788ms baseline (−92%), layout-change self-heal (T7) passed; zero focus steals, zero clipboard mutations, zero audit canary leaks. Per-task table, metric definitions and the four-mode matrix live in [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md); real-LLM rounds/token comparison lives in [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md). Manual CI: `.github/workflows/bench.yml` (`workflow_dispatch`).
 ## Development & Changelog
 
 ```powershell

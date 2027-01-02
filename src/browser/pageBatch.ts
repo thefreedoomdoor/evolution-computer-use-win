@@ -3,7 +3,7 @@
 // Stops immediately on assertion failures, abort signals, or unconfirmed `outward: true` boundaries.
 
 import { errorText } from '../shared/faults.ts';
-import { isWebAddress, WEB_ONLY, type Condition, type Target } from '../procedures/format.ts';
+import { isWebAddress, WEB_ONLY, type Anchor, type Condition, type Target } from '../procedures/format.ts';
 import type { Page } from './page.ts';
 
 export const PAGE_BATCH_MAX = 25;
@@ -41,6 +41,10 @@ export interface PageBatchOutcome {
   total: number;
   haltedAtOutward?: number;
   text: string;
+  /** 每个子步骤解析后的语义锚点（click/type），供自动蒸馏还原可回放步骤。 */
+  stepAnchors?: Array<Anchor | undefined>;
+  /** 每个子步骤是否真的走通（失败/跳过为 false），自动蒸馏据此只保留成功步骤。 */
+  stepOk?: boolean[];
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -112,9 +116,9 @@ function pause(ms: number, signal?: AbortSignal, isHalted?: () => boolean): Prom
   });
 }
 
-function haltOutcome(lines: string[], completed: number, total: number, atStep: number): PageBatchOutcome {
+function haltOutcome(lines: string[], completed: number, total: number, atStep: number, stepAnchors: Array<Anchor | undefined>, stepOk: boolean[]): PageBatchOutcome {
   lines.push(`第 ${atStep} 步前检测到急停（desktop-stopped），已立即中止剩余步骤（已完成 ${completed}/${total} 步）。`);
-  return { ok: false, completed, total, text: lines.join('\n') };
+  return { ok: false, completed, total, text: lines.join('\n'), stepAnchors, stepOk };
 }
 
 export async function runPageBatch(
@@ -127,10 +131,12 @@ export async function runPageBatch(
   const returnDelta = options.returnDelta !== false;
   const lines: string[] = [];
   let completed = 0;
+  const stepAnchors: Array<Anchor | undefined> = new Array(steps.length);
+  const stepOk: boolean[] = new Array(steps.length).fill(false);
 
   for (let i = 0; i < steps.length; i += 1) {
     options.signal?.throwIfAborted();
-    if (options.isHalted?.()) return haltOutcome(lines, completed, steps.length, i + 1);
+    if (options.isHalted?.()) return haltOutcome(lines, completed, steps.length, i + 1, stepAnchors, stepOk);
     const step = steps[i]!;
     if (step.outward && !confirm) {
       lines.push(`第 ${i + 1} 步 ${step.action}：已停在不可逆边界（outward:true），请确认后带 confirm:true 继续。`);
@@ -141,6 +147,8 @@ export async function runPageBatch(
         total: steps.length,
         haltedAtOutward: i + 1,
         text: lines.join('\n') + tail,
+        stepAnchors,
+        stepOk,
       };
     }
 
@@ -157,6 +165,7 @@ export async function runPageBatch(
           const target = resolveTarget(step);
           if (!target) throw new Error('click 缺少 target 或 ref');
           await page.click(target);
+          stepAnchors[i] = page.takeAnchor?.();
           lines.push(`第 ${i + 1} 步 click：ok`);
           break;
         }
@@ -164,6 +173,7 @@ export async function runPageBatch(
           const target = resolveTarget(step);
           if (!target) throw new Error('type 缺少 target 或 ref');
           await page.type(target, String(step.text ?? ''));
+          stepAnchors[i] = page.takeAnchor?.();
           lines.push(`第 ${i + 1} 步 type：已输入 ${String(step.text ?? '').length} 字`);
           break;
         }
@@ -187,7 +197,7 @@ export async function runPageBatch(
           } else {
             const secs = Math.max(0, Math.min(10, Number.isFinite(step.seconds) ? Number(step.seconds) : 0));
             const waited = await pause(secs * 1000, options.signal, options.isHalted);
-            if (waited === 'halted') return haltOutcome(lines, completed, steps.length, i + 1);
+            if (waited === 'halted') return haltOutcome(lines, completed, steps.length, i + 1, stepAnchors, stepOk);
             const tip = secs > 2 ? '（提示：建议改用 expect 或带 condition 的 wait，命中即返回）' : '';
             lines.push(`第 ${i + 1} 步 wait：${secs}s${tip}`);
           }
@@ -209,6 +219,7 @@ export async function runPageBatch(
         }
       }
       completed += 1;
+      stepOk[i] = true;
     } catch (error) {
       if (options.signal?.aborted) throw error;
       if (step.optional) {
@@ -216,16 +227,16 @@ export async function runPageBatch(
         continue;
       }
       lines.push(`第 ${i + 1} 步 ${step.action} 失败：${errorText(error)}`);
-      if (stopOnError) {
-        lines.push(`（已完成 ${completed}/${steps.length} 步，后面的没有做）`);
-        const tail = returnDelta && typeof page.delta === 'function' ? `\n${await page.delta()}` : '';
-        return { ok: false, completed, total: steps.length, text: lines.join('\n') + tail };
-      }
+        if (stopOnError) {
+          lines.push(`（已完成 ${completed}/${steps.length} 步，后面的没有做）`);
+          const tail = returnDelta && typeof page.delta === 'function' ? `\n${await page.delta()}` : '';
+          return { ok: false, completed, total: steps.length, text: lines.join('\n') + tail, stepAnchors, stepOk };
+        }
     }
   }
 
   const tail = returnDelta && typeof page.delta === 'function'
     ? `\n=== 最终页面状态增量（已包含本次变更，无需再调 page_read） ===\n${await page.delta()}`
     : '';
-  return { ok: true, completed, total: steps.length, text: lines.join('\n') + tail };
+  return { ok: true, completed, total: steps.length, text: lines.join('\n') + tail, stepAnchors, stepOk };
 }

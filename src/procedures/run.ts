@@ -2,7 +2,7 @@ import { errorText } from '../shared/faults.ts';
 import { describeAnchor, type Row } from '../browser/page.ts';
 import type { ProcedureLibrary } from './library.ts';
 import type { DesktopInput, DesktopResult } from '../desktop/desktop.ts';
-import { isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopAnchor, type DesktopHandoffSpec, type DesktopProcedure, type DesktopStep, type ExtractSpec, type HandoffSpec, type HandoffVerify, type MixedProcedure, type MixedStep, type Procedure, type Step, type Target } from './format.ts';
+import { hasOutwardStep, isOpenTooSoon, isWebAddress, procedurePath, substitute, WEB_ONLY, type Anchor, type Computer, type Condition, type DesktopActionStep, type DesktopAnchor, type DesktopCondition, type DesktopHandoffSpec, type DesktopProcedure, type DesktopStep, type ExtractSpec, type HandoffSpec, type HandoffVerify, type MixedProcedure, type MixedStep, type OnError, type Procedure, type Step, type Surface, type Target } from './format.ts';
 import { handoffId, type HandoffHook } from './handoff.ts';
 
 /** What replaying needs from a page; the browser's `Page` is one. */
@@ -65,14 +65,26 @@ export interface RunHooks { handoff?: HandoffHook }
 export interface MixedRuntime { page?: Driver; desktop?: Hands; session?: Hands; screen?: Hands }
 export type RunDriver = Driver | Hands | MixedRuntime;
 export type Args = Record<string, string | number | boolean>;
-export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string; delta?: string };
+export type Failure = { ok: false; step: number; action: string; error: string; outwardDone: boolean; page: string; wanted?: string; delta?: string;
+  /** 失败的精确位置：顶层是 step[i]，嵌套是 step[0].ifExists.then[1]、step[2].repeatUntil[iter=4].step[1]。 */
+  path?: string;
+  /** 失败发生在控制流里面（失败文案和修复包会带上 path）。 */
+  nested?: true;
+  /** 失败步骤本来要做什么（嵌套步骤的 expected 取自真正失败的那一步）。 */
+  expected?: string;
+  /** 失败步骤的 onError 策略（只有显式 repair 才写出来）。 */
+  onError?: OnError;
+};
 export interface RepairPack {
   step: number;
+  /** 精确嵌套路径，例如 step[2].repeatUntil[iter=4].step[1]。 */
+  path: string;
   action: string;
   error: string;
   expected?: string;
   wanted?: string;
   delta?: string;
+  onError?: OnError;
   snippet: {
     startStep: number;
     steps: Array<Step | DesktopStep | MixedStep>;
@@ -126,7 +138,18 @@ function emptyRows(spec: ExtractSpec, rows: Row[]): string | undefined {
 }
 
 const at = (point: { x?: number; y?: number }) => point.x === undefined ? '' : `（${point.x}, ${point.y}）`;
-export function describeStep(step: Step | DesktopStep): string {
+export type AnyStep = Step | DesktopStep | MixedStep;
+const isDesktopOnlyAnchor = (anchor: Anchor | DesktopAnchor): anchor is DesktopAnchor => 'automationId' in anchor || 'controlType' in anchor;
+const describeAnyAnchor = (anchor: Anchor | DesktopAnchor): string => isDesktopOnlyAnchor(anchor) ? describeDesktopAnchor(anchor) : describeAnchor(anchor);
+const describeAnyCondition = (condition: Condition | DesktopCondition): string => [
+  condition.text && `文字「${condition.text}」`,
+  'url' in condition && condition.url && `地址含 ${condition.url}`,
+  condition.anchor && describeAnyAnchor(condition.anchor),
+].filter(Boolean).join('、');
+const isOutwardStep = (step: object): boolean => 'outward' in step && (step as { outward?: boolean }).outward === true;
+export function describeStep(step: AnyStep): string {
+  if ('ifExists' in step) return `如果存在 ${describeAnyAnchor(step.ifExists.anchor)} 就执行`;
+  if ('repeatUntil' in step) return `最多重复 ${step.repeatUntil.maxIterations} 次${step.repeatUntil.stopWhen ? `直到${describeAnyCondition(step.repeatUntil.stopWhen)}` : ''}`;
   if ('open' in step) return `打开 ${step.open}`;
   if ('click' in step) return 'x' in step.click ? `点${at(step.click)}` : `点 ${describeAnchor(step.click)}`;
   if ('type' in step) return 'into' in step.type ? `在 ${describeAnchor(step.type.into)} 输入` : `输入${at(step.type)}`;
@@ -229,7 +252,7 @@ async function guardWindowState(hands: Hands, base: WindowState | undefined, ste
 }
 
 /** 桌面步骤的输入：有语义锚点时先按锚点找点（UIA/OCR），找不到才退回存档坐标并记 anchor-miss。 */
-async function desktopActionInput(step: Exclude<DesktopStep, { wait: unknown }>, hands: Hands, ctx: TemplateCtx): Promise<{ input: DesktopInput; miss?: string }> {
+async function desktopActionInput(step: Exclude<DesktopActionStep, { wait: unknown }>, hands: Hands, ctx: TemplateCtx): Promise<{ input: DesktopInput; miss?: string }> {
   const input = desktopInput(step, ctx);
   const clickStep = 'click' in step ? step : undefined;
   const typeStep = 'type' in step ? step : undefined;
@@ -248,7 +271,7 @@ async function desktopActionInput(step: Exclude<DesktopStep, { wait: unknown }>,
   return { input, miss: `anchor-miss：锚点 ${label} 没找到，用的存档坐标 (${fallbackX}, ${fallbackY})` };
 }
 
-export function stepWanted(step: Step | DesktopStep): string | undefined {
+export function stepWanted(step: AnyStep): string | undefined {
   let anchor: Anchor | undefined;
   if ('click' in step) anchor = 'x' in step.click ? undefined : step.click;
   else if ('type' in step) anchor = 'into' in step.type ? step.type.into : undefined;
@@ -256,6 +279,257 @@ export function stepWanted(step: Step | DesktopStep): string | undefined {
   else if ('wait' in step) anchor = ('anchor' in step.wait) ? (step.wait as Condition).anchor : undefined;
   else if ('check' in step) anchor = step.check.anchor;
   return anchor?.name?.trim() || undefined;
+}
+
+/** ifExists 等锚点默认等多久（毫秒）；超时还没出现就当不存在走 else。 */
+export const IF_EXISTS_TIMEOUT_MS = 1500;
+const POLL_INTERVAL_MS = 50;
+const HALT_TEXT = '检测到急停（desktop-stopped），已立即中止剩余步骤';
+
+/** 原子步骤抛出的错误，可带语义 delta 与页面兜底说明（混合流程用）。 */
+class StepError extends Error {
+  readonly delta?: string;
+  readonly pageHint?: string;
+  constructor(message: string, delta?: string, pageHint?: string) { super(message); this.delta = delta; this.pageHint = pageHint; }
+}
+/** 内部：某个（可能是嵌套的）步骤失败；rootStep 是顶层 1-based 步骤号。 */
+class StepFailure extends Error {
+  readonly rootStep: number;
+  readonly action: string;
+  readonly path: string;
+  readonly nested: boolean;
+  onError: OnError;
+  readonly outward: boolean;
+  readonly wanted?: string;
+  readonly expected?: string;
+  readonly surface?: Surface;
+  readonly delta?: string;
+  readonly pageHint?: string;
+  constructor(
+    rootStep: number,
+    action: string,
+    path: string,
+    nested: boolean,
+    message: string,
+    onError: OnError,
+    outward: boolean,
+    wanted?: string,
+    expected?: string,
+    surface?: Surface,
+    delta?: string,
+    pageHint?: string,
+  ) {
+    super(message);
+    this.rootStep = rootStep;
+    this.action = action;
+    this.path = path;
+    this.nested = nested;
+    this.onError = onError;
+    this.outward = outward;
+    this.wanted = wanted;
+    this.expected = expected;
+    this.surface = surface;
+    this.delta = delta;
+    this.pageHint = pageHint;
+  }
+}
+class HaltRun extends Error {
+  readonly rootStep: number;
+  readonly action: string;
+  readonly path: string;
+  readonly nested: boolean;
+  readonly surface?: Surface;
+  constructor(rootStep: number, action: string, path: string, nested: boolean, surface?: Surface) {
+    super(HALT_TEXT);
+    this.rootStep = rootStep;
+    this.action = action;
+    this.path = path;
+    this.nested = nested;
+    this.surface = surface;
+  }
+}
+/** 等待或轮询里检测到急停，交给所在步骤的列表包装成 HaltRun。 */
+class HaltSignal extends Error {}
+
+/** 轮询直到 check 为真或超时；signal 中止直接抛出，急停抛 HaltSignal。 */
+async function pollCondition(check: () => Promise<boolean>, timeoutMs: number, signal?: AbortSignal, isHalted?: () => boolean): Promise<boolean> {
+  const end = Date.now() + Math.max(0, timeoutMs);
+  let lastError: unknown;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (isHalted?.()) throw new HaltSignal();
+    try {
+      if (await check()) return true;
+      lastError = undefined;
+    } catch (error) {
+      lastError = error;
+    }
+    const left = end - Date.now();
+    if (left <= 0) {
+      if (lastError !== undefined) throw lastError;
+      return false;
+    }
+    const waited = await sleep(Math.min(POLL_INTERVAL_MS, left), signal, isHalted);
+    if (waited === 'halted') throw new HaltSignal();
+  }
+}
+
+/** 原子步骤执行时的位置信息。 */
+interface StepRunInfo<S> { rootIndex: number; stepPath: string; localIndex: number; list: S[] }
+/** 运行容器（网页 / 桌面 / 混合）提供的控制流能力。 */
+interface FlowContext<S extends AnyStep> {
+  notes: string[];
+  signal?: AbortSignal;
+  isHalted?: () => boolean;
+  surfaceOf?: (step: S) => Surface | undefined;
+  makeCtx(): TemplateCtx;
+  exists(step: S, anchor: unknown, ctx: TemplateCtx, info: { rootIndex: number }): Promise<boolean>;
+  stopHolds(step: S, condition: unknown, ctx: TemplateCtx, info: { rootIndex: number }): Promise<boolean>;
+  runAtomic(step: S, ctx: TemplateCtx, info: StepRunInfo<S>): Promise<{ rows?: Row[] }>;
+  onRows?: (rows: Row[]) => void;
+  markOutward?: () => void;
+}
+
+/**
+ * 顺序执行一组步骤（顶层的或控制流里的）：onError skip 跳过并记一条 note；stop/repair 变成带嵌套路径的失败。
+ * rootIndexOf 把列表下标映射到顶层步骤下标（嵌套列表固定为外层顶层步骤）。
+ */
+async function executeStepList<S extends AnyStep>(
+  steps: S[],
+  basePath: string,
+  rootIndexOf: (index: number) => number,
+  flow: FlowContext<S>,
+): Promise<void> {
+  for (let index = 0; index < steps.length; index++) {
+    const step = steps[index]!;
+    const stepPath = `${basePath}[${index}]`;
+    const rootIndex = rootIndexOf(index);
+    const nested = stepPath !== `step[${rootIndex}]`;
+    const surface = flow.surfaceOf?.(step);
+    flow.signal?.throwIfAborted();
+    try {
+      if (flow.isHalted?.()) throw new HaltRun(rootIndex + 1, describeStep(step), stepPath, nested, surface);
+      await executeOneStep(step, stepPath, rootIndex, index, steps, flow);
+    } catch (error) {
+      if (flow.signal?.aborted) throw error;
+      if (error instanceof HaltSignal) throw new HaltRun(rootIndex + 1, describeStep(step), stepPath, nested, surface);
+      if (error instanceof HaltRun) throw error;
+      if (error instanceof StepFailure) {
+        if (step.onError === 'skip') {
+          if (hasOutwardStep(step)) flow.markOutward?.();
+          const where = nested ? `第 ${rootIndex + 1} 步内的 ${error.path}` : `第 ${rootIndex + 1} 步`;
+          flow.notes.push(`${where}（${error.action}）出错已跳过（onError: "skip"）：${error.message}`);
+          continue;
+        }
+        if (step.onError === 'repair') error.onError = 'repair';
+        throw error;
+      }
+      const message = errorText(error);
+      const onError = step.onError ?? 'stop';
+      if (onError === 'skip') {
+        if (hasOutwardStep(step)) flow.markOutward?.();
+        const where = nested ? `第 ${rootIndex + 1} 步内的 ${stepPath}` : `第 ${rootIndex + 1} 步`;
+        flow.notes.push(`${where}（${describeStep(step)}）出错已跳过（onError: "skip"）：${message}`);
+        continue;
+      }
+      throw new StepFailure(
+        rootIndex + 1, describeStep(step), stepPath, nested, message, onError, isOutwardStep(step),
+        stepWanted(step), stepExpected(step), surface,
+        error instanceof StepError ? error.delta : undefined,
+        error instanceof StepError ? error.pageHint : undefined,
+      );
+    }
+  }
+}
+
+async function executeOneStep<S extends AnyStep>(
+  step: S,
+  stepPath: string,
+  rootIndex: number,
+  localIndex: number,
+  list: S[],
+  flow: FlowContext<S>,
+): Promise<void> {
+  if ('ifExists' in step) {
+    const spec = (step as unknown as { ifExists: { anchor: unknown; timeoutMs?: number; then: S[]; else?: S[] } }).ifExists;
+    const ctx = flow.makeCtx();
+    const timeoutMs = spec.timeoutMs ?? IF_EXISTS_TIMEOUT_MS;
+    const found = await pollCondition(() => flow.exists(step, spec.anchor, ctx, { rootIndex }), timeoutMs, flow.signal, flow.isHalted);
+    const branch = found ? spec.then : (spec.else ?? []);
+    if (!branch.length) return;
+    await executeStepList(branch, `${stepPath}.ifExists.${found ? 'then' : 'else'}`, () => rootIndex, flow);
+    return;
+  }
+  if ('repeatUntil' in step) {
+    const spec = (step as unknown as { repeatUntil: { maxIterations: number; stopWhen?: unknown; steps: S[] } }).repeatUntil;
+    for (let iter = 1; iter <= spec.maxIterations; iter++) {
+      flow.signal?.throwIfAborted();
+      if (flow.isHalted?.()) throw new HaltSignal();
+      const iterPath = `${stepPath}.repeatUntil[iter=${iter}]`;
+      await executeStepList(spec.steps, `${iterPath}.step`, () => rootIndex, flow);
+      if (spec.stopWhen !== undefined && await flow.stopHolds(step, spec.stopWhen, flow.makeCtx(), { rootIndex })) break;
+    }
+    return;
+  }
+  const ctx = flow.makeCtx();
+  const res = await flow.runAtomic(step, ctx, { rootIndex, stepPath, localIndex, list });
+  if (res.rows !== undefined) flow.onRows?.(res.rows);
+  if (isOutwardStep(step)) flow.markOutward?.();
+}
+
+function failureResult(error: StepFailure, page: string, outwardDone: boolean, delta?: string, suffix = ''): Failure {
+  const useDelta = error.delta ?? delta;
+  return {
+    ok: false, step: error.rootStep, action: error.action, error: error.message + suffix,
+    outwardDone: outwardDone || error.outward, page: error.pageHint ?? page,
+    ...(error.wanted === undefined ? {} : { wanted: error.wanted }),
+    ...(useDelta === undefined ? {} : { delta: useDelta }),
+    path: error.path,
+    ...(error.nested ? { nested: true as const } : {}),
+    ...(error.expected === undefined ? {} : { expected: error.expected }),
+    ...(error.onError === 'repair' ? { onError: error.onError } : {}),
+  };
+}
+
+function haltResult(halt: HaltRun, page: string, outwardDone: boolean): Failure {
+  return {
+    ok: false, step: halt.rootStep, action: halt.action, error: HALT_TEXT, outwardDone, page,
+    path: halt.path, ...(halt.nested ? { nested: true as const } : {}),
+  };
+}
+
+/** 控制流里（递归）有没有 open 步骤。 */
+function hasOpenStep(steps: readonly AnyStep[]): boolean {
+  return steps.some(step => {
+    if ('open' in step) return true;
+    if ('ifExists' in step) return hasOpenStep(step.ifExists.then as AnyStep[]) || hasOpenStep((step.ifExists.else ?? []) as AnyStep[]);
+    if ('repeatUntil' in step) return hasOpenStep(step.repeatUntil.steps as AnyStep[]);
+    return false;
+  });
+}
+function hasOpenOnSurface(steps: readonly MixedStep[], surface: Surface): boolean {
+  return steps.some(step => {
+    const inThis = step.surface === surface && 'open' in step;
+    if (inThis) return true;
+    if ('ifExists' in step) return hasOpenOnSurface(step.ifExists.then, surface) || hasOpenOnSurface(step.ifExists.else ?? [], surface);
+    if ('repeatUntil' in step) return hasOpenOnSurface(step.repeatUntil.steps, surface);
+    return false;
+  });
+}
+
+/** 桌面停止条件：text 看 UIA list 的控件文字，anchor 看 locate；都写时要求同时成立。 */
+async function desktopConditionHolds(condition: DesktopCondition, hands: Hands, ctx: TemplateCtx): Promise<boolean> {
+  if (condition.text !== undefined) {
+    const want = substitute(condition.text, ctx);
+    const result = await hands.act({ action: 'uia', op: 'list' });
+    if (!String(result?.text ?? '').includes(want)) return false;
+  }
+  if (condition.anchor) {
+    if (!hands.locate) throw new Error('当前桌面执行器不支持按锚点判断 stopWhen（缺少 locate）');
+    const point = await hands.locate(fillDesktopAnchor(condition.anchor, ctx)).catch(() => undefined);
+    if (!point) return false;
+  }
+  return true;
 }
 
 const isMixedRuntime = (driver: RunDriver): driver is MixedRuntime =>
@@ -268,6 +542,7 @@ async function executePageStep(
   vars: Record<string, unknown>,
   values: Record<string, unknown>,
   signal?: AbortSignal,
+  isHalted?: () => boolean,
 ): Promise<{ rows?: Row[] }> {
   if ('open' in step) {
     const url = substitute(step.open, ctx);
@@ -278,7 +553,17 @@ async function executePageStep(
   if ('click' in step) { await driver.click({ anchor: fill(step.click, ctx) }); return {}; }
   if ('type' in step) { await driver.type({ anchor: fill(step.type.into, ctx) }, substitute(step.type.text, ctx)); return {}; }
   if ('press' in step) { await driver.press(step.press); return {}; }
-  if ('wait' in step) { await driver.wait(fillCondition(step.wait, ctx), (step.wait.seconds ?? 10) * 1000, signal); return {}; }
+  if ('wait' in step) {
+    const wait = step.wait;
+    const hasCondition = 'text' in wait || 'url' in wait || 'anchor' in wait;
+    if (!hasCondition) {
+      const waited = await sleep((wait.seconds ?? 0) * 1000, signal, isHalted);
+      if (waited === 'halted') throw new HaltSignal();
+      return {};
+    }
+    await driver.wait(fillCondition(wait, ctx), (wait.seconds ?? 10) * 1000, signal);
+    return {};
+  }
   if ('check' in step) {
     const condition = fillCondition(step.check, ctx);
     try { await driver.wait(condition, CHECK_MS, signal); }
@@ -319,38 +604,45 @@ export async function runProcedure(procedure: Procedure, args: Args, driver: Run
   let rows: Row[] = [], outwardDone = false;
   const values: Record<string, unknown> = {};
   const vars: Record<string, unknown> = {};
-  for (const [index, step] of procedure.steps.entries()) {
-    signal?.throwIfAborted();
-    if (isHalted?.()) {
-      const page = await driver.brief().catch(() => '（读不到当前页面）');
-      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page };
-    }
-    const outward = 'outward' in step && step.outward === true;
-    const ctx = makeCtx(args, vars);
-    if ('handoff' in step) {
-      const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: 'page' }, () => verifyPageHandoff(step.handoff.verify, driver, ctx, signal), hooks, signal, isHalted);
-      if (!outcome.ok) {
-        const page = await driver.brief().catch(() => '（读不到当前页面）');
-        return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page };
+  const notes: string[] = [];
+  const flow: FlowContext<Step> = {
+    notes,
+    ...(signal === undefined ? {} : { signal }),
+    ...(isHalted === undefined ? {} : { isHalted }),
+    makeCtx: () => makeCtx(args, vars),
+    exists: async (_step, anchor, ctx) => driver.has({ anchor: fill(anchor as Anchor, ctx) }),
+    stopHolds: async (_step, condition, ctx) => driver.has(fillCondition(condition as Condition, ctx)),
+    runAtomic: async (step, ctx, info) => {
+      if ('handoff' in step) {
+        const handoff = step.handoff;
+        const outcome = await waitHandoff(handoff, { path: procedurePath(procedure), step: info.rootIndex + 1, surface: 'page' }, () => verifyPageHandoff(handoff.verify, driver, ctx, signal), hooks, signal, isHalted);
+        if (!outcome.ok) { if (outcome.halted) throw new HaltSignal(); throw new Error(outcome.error); }
+        return {};
       }
-      continue;
+      return executePageStep(step, ctx, driver, vars, values, signal, isHalted);
+    },
+    onRows: next => { rows = next; },
+    markOutward: () => { outwardDone = true; },
+  };
+  try {
+    await executeStepList(procedure.steps, 'step', index => index, flow);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof HaltRun) {
+      const page = await driver.brief().catch(() => '（读不到当前页面）');
+      return haltResult(error, page, outwardDone);
     }
-    try {
-      const res = await executePageStep(step, ctx, driver, vars, values, signal);
-      if (res.rows !== undefined) rows = res.rows;
-      if (outward) outwardDone = true;
-    } catch (error) {
-      if (signal?.aborted) throw error;
+    if (error instanceof StepFailure) {
       const page = await driver.brief().catch(() => '（读不到当前页面）');
       const delta = await driver.delta?.().catch(() => undefined);
-      // A failed outward step may still have gone out: it counts as done.
-      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}), ...(delta ? { delta } : {}) };
+      return failureResult(error, page, outwardDone, delta);
     }
+    throw error;
   }
-  return { ok: true, rows, values };
+  return { ok: true, rows, values, ...(notes.length ? { notes } : {}) };
 }
 
-function desktopInput(step: Exclude<DesktopStep, { wait: unknown }>, ctx: TemplateCtx): DesktopInput {
+function desktopInput(step: Exclude<DesktopActionStep, { wait: unknown }>, ctx: TemplateCtx): DesktopInput {
   // 为什么做这一步：写进审计给用户看；reason 里的 {{参数}} / {{vars.xxx}} 同样代入。
   const reason = step.reason === undefined ? {} : { reason: substitute(step.reason, ctx) };
   if ('open' in step) return { action: 'open', app: substitute(step.open, ctx), ...reason };
@@ -428,52 +720,61 @@ async function runDesktop(procedure: DesktopProcedure, args: Args, hands: Hands,
     if (isHalted?.()) return { ok: false, step: 1, action: describeStep(procedure.steps[0] ?? { wait: { seconds: 0 } }), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
     await hands.act({ action: 'shot' });
   }
-  const hasOpen = procedure.steps.some(step => 'open' in step);
-  for (const [index, step] of procedure.steps.entries()) {
-    signal?.throwIfAborted();
-    if (isHalted?.()) {
-      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
-    }
-    const outward = 'outward' in step && step.outward === true;
-    const ctx = makeCtx(args, vars);
-    if ('handoff' in step) {
+  const hasOpen = hasOpenStep(procedure.steps as AnyStep[]);
+  const flow: FlowContext<DesktopStep> = {
+    notes,
+    ...(signal === undefined ? {} : { signal }),
+    ...(isHalted === undefined ? {} : { isHalted }),
+    makeCtx: () => makeCtx(args, vars),
+    exists: async (_step, anchor, ctx) => {
+      if (!hands.locate) throw new Error('当前桌面执行器不支持按锚点判断 ifExists（缺少 locate）');
+      const point = await hands.locate(fillDesktopAnchor(anchor as DesktopAnchor, ctx)).catch(() => undefined);
+      return point !== undefined;
+    },
+    stopHolds: async (_step, condition, ctx) => desktopConditionHolds(condition as DesktopCondition, hands, ctx),
+    runAtomic: async (step, ctx, info) => {
+      if ('handoff' in step) {
+        const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: info.rootIndex + 1, surface: procedure.where }, () => verifyDesktopHandoff(step.handoff.verify, hands), hooks, signal, isHalted);
+        if (!outcome.ok) { if (outcome.halted) throw new HaltSignal(); throw new StepError(outcome.error); }
+        return {};
+      }
       try {
-        const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: procedure.where }, () => verifyDesktopHandoff(step.handoff.verify, hands), hooks, signal, isHalted);
-        if (!outcome.ok) return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page: '（最后一张截图附在结果里）' };
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（最后一张截图附在结果里）' };
-      }
-      continue;
-    }
-    try {
-      if ('wait' in step) {
-        const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
-        if (waited === 'halted') {
-          return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
+        if ('wait' in step) {
+          const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
+          if (waited === 'halted') throw new HaltSignal();
+          return {};
         }
-      }
-      else {
+        const action = step as unknown as Exclude<DesktopActionStep, { wait: unknown }>;
         if (!hasOpen && !windowChecked) { checkWindow(procedure.window, hands); windowChecked = true; }
         if (procedure.where === 'desktop' && hands.winState) {
           if (!guardReady) { guardBase = await hands.winState().catch(() => undefined); guardReady = true; }
           else {
-            const changed = await guardWindowState(hands, guardBase, index);
-            if (changed) return { ok: false, step: index + 1, action: describeStep(step), error: changed, outwardDone, page: '（最后一张截图附在结果里）' };
+            const changed = await guardWindowState(hands, guardBase, info.rootIndex);
+            if (changed) throw new StepError(changed);
           }
         }
-        const resolved = await desktopActionInput(step, hands, ctx);
+        const resolved = await desktopActionInput(action, hands, ctx);
         if (resolved.miss) notes.push(resolved.miss);
         const result = await hands.act(resolved.input);
-        if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
-        if ('open' in step) { checkWindow(procedure.window, hands); windowChecked = true; guardBase = undefined; guardReady = false; }
+        if ('uia' in action && action.saveAs) { vars[action.saveAs] = result.text; values[action.saveAs] = result.text; }
+        if ('open' in action) { checkWindow(procedure.window, hands); windowChecked = true; guardBase = undefined; guardReady = false; }
+        return {};
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (error instanceof HaltSignal || error instanceof StepError) throw error;
+        const early = isOpenTooSoon(info.list as unknown as readonly object[], info.localIndex) ? '（回放时步与步之间不停，可能是窗口还没出来；在这一步前面加 wait）' : '';
+        throw new StepError(errorText(error) + early);
       }
-      if (outward) outwardDone = true;
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      const early = isOpenTooSoon(procedure.steps, index) ? '（回放时步与步之间不停，可能是窗口还没出来；在这一步前面加 wait）' : '';
-      return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error) + early, outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };
-    }
+    },
+    markOutward: () => { outwardDone = true; },
+  };
+  try {
+    await executeStepList(procedure.steps, 'step', index => index, flow);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof HaltRun) return haltResult(error, '（最后一张截图附在结果里）', outwardDone);
+    if (error instanceof StepFailure) return failureResult(error, '（最后一张截图附在结果里）', outwardDone);
+    throw error;
   }
   return { ok: true, rows: [], values, ...(notes.length ? { notes } : {}) };
 }
@@ -488,92 +789,118 @@ async function runMixed(procedure: MixedProcedure, args: Args, runtime: MixedRun
   /** 过期状态拒绝：只对 desktop 表面启用；open 之后重建基线。 */
   let desktopGuardBase: WindowState | undefined;
   let desktopGuardReady = false;
-  for (const [index, step] of procedure.steps.entries()) {
-    signal?.throwIfAborted();
-    if (isHalted?.()) {
-      const page = step.surface === 'page' && runtime.page
-        ? await runtime.page.brief().catch(() => '（读不到当前页面）')
-        : '（最后一张截图附在结果里）';
-      return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page };
-    }
-    const outward = 'outward' in step && step.outward === true;
-    const ctx = makeCtx(args, vars);
-    if ('handoff' in step) {
+  const missingExecutor = (surface: Surface, rootIndex: number): StepError => surface === 'page'
+    ? new StepError(`${procedurePath(procedure)} 第 ${rootIndex + 1} 步需要 page 执行器，但当前未连接专用浏览器`, undefined, '（没有可用页面）')
+    : new StepError(`${procedurePath(procedure)} 第 ${rootIndex + 1} 步需要 ${surface} 执行器，但当前未打开/未就绪`, undefined, '（没有可用画面）');
+  const flow: FlowContext<MixedStep> = {
+    notes,
+    ...(signal === undefined ? {} : { signal }),
+    ...(isHalted === undefined ? {} : { isHalted }),
+    surfaceOf: step => step.surface,
+    makeCtx: () => makeCtx(args, vars),
+    exists: async (step, anchor, ctx, info) => {
       if (step.surface === 'page') {
         const pageDriver = runtime.page;
-        if (!pageDriver) return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 page 执行器，但当前未连接专用浏览器`, outwardDone, page: '（没有可用页面）' };
-        try {
-          const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: 'page' }, () => verifyPageHandoff((step as { handoff: HandoffSpec }).handoff.verify, pageDriver, ctx, signal), hooks, signal, isHalted);
-          if (!outcome.ok) { const page = await pageDriver.brief().catch(() => '（读不到当前页面）'); return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page }; }
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（读不到当前页面）' };
-        }
-      } else {
-        const hands = runtime[step.surface];
-        if (!hands) return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 ${step.surface} 执行器，但当前未打开/未就绪`, outwardDone, page: '（没有可用画面）' };
-        try {
-          const outcome = await waitHandoff(step.handoff, { path: procedurePath(procedure), step: index + 1, surface: step.surface }, () => verifyDesktopHandoff((step as { handoff: DesktopHandoffSpec }).handoff.verify, hands), hooks, signal, isHalted);
-          if (!outcome.ok) return { ok: false, step: index + 1, action: describeStep(step), error: outcome.error, outwardDone, page: '（最后一张截图附在结果里）' };
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone, page: '（最后一张截图附在结果里）' };
-        }
+        if (!pageDriver) throw missingExecutor('page', info.rootIndex);
+        return pageDriver.has({ anchor: fill(anchor as Anchor, ctx) });
       }
-      continue;
-    }
-    if (step.surface === 'page') {
-      const pageDriver = runtime.page;
-      if (!pageDriver) {
-        return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 page 执行器，但当前未连接专用浏览器`, outwardDone, page: '（没有可用页面）' };
-      }
-      try {
-        const res = await executePageStep(step, ctx, pageDriver, vars, values, signal);
-        if (res.rows !== undefined) rows = res.rows;
-        if (outward) outwardDone = true;
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        const page = await pageDriver.brief().catch(() => '（读不到当前页面）');
-        const delta = await pageDriver.delta?.().catch(() => undefined);
-        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page, ...(stepWanted(step) ? { wanted: stepWanted(step) } : {}), ...(delta ? { delta } : {}) };
-      }
-    } else {
       const hands = runtime[step.surface];
-      if (!hands) {
-        return { ok: false, step: index + 1, action: describeStep(step), error: `${procedurePath(procedure)} 第 ${index + 1} 步需要 ${step.surface} 执行器，但当前未打开/未就绪`, outwardDone, page: '（没有可用画面）' };
+      if (!hands) throw missingExecutor(step.surface, info.rootIndex);
+      if (!hands.locate) throw new Error('当前桌面执行器不支持按锚点判断 ifExists（缺少 locate）');
+      const point = await hands.locate(fillDesktopAnchor(anchor as DesktopAnchor, ctx)).catch(() => undefined);
+      return point !== undefined;
+    },
+    stopHolds: async (step, condition, ctx, info) => {
+      if (step.surface === 'page') {
+        const pageDriver = runtime.page;
+        if (!pageDriver) throw missingExecutor('page', info.rootIndex);
+        return pageDriver.has(fillCondition(condition as Condition, ctx));
+      }
+      const hands = runtime[step.surface];
+      if (!hands) throw missingExecutor(step.surface, info.rootIndex);
+      return desktopConditionHolds(condition as DesktopCondition, hands, ctx);
+    },
+    runAtomic: async (step, ctx, info) => {
+      if (step.surface === 'page') {
+        const pageDriver = runtime.page;
+        if (!pageDriver) throw missingExecutor('page', info.rootIndex);
+        if ('handoff' in step) {
+          const handoff = (step as unknown as { handoff: HandoffSpec }).handoff;
+          const outcome = await waitHandoff(handoff, { path: procedurePath(procedure), step: info.rootIndex + 1, surface: 'page' }, () => verifyPageHandoff(handoff.verify, pageDriver, ctx, signal), hooks, signal, isHalted);
+          if (!outcome.ok) { if (outcome.halted) throw new HaltSignal(); throw new StepError(outcome.error); }
+          return {};
+        }
+        try {
+          return await executePageStep(step as unknown as Step, ctx, pageDriver, vars, values, signal, isHalted);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (error instanceof HaltSignal || error instanceof StepError) throw error;
+          const delta = await pageDriver.delta?.().catch(() => undefined);
+          throw new StepError(errorText(error), delta);
+        }
+      }
+      const surface = step.surface;
+      const hands = runtime[surface];
+      if (!hands) throw missingExecutor(surface, info.rootIndex);
+      if ('handoff' in step) {
+        const handoff = (step as unknown as { handoff: DesktopHandoffSpec }).handoff;
+        const outcome = await waitHandoff(handoff, { path: procedurePath(procedure), step: info.rootIndex + 1, surface }, () => verifyDesktopHandoff(handoff.verify, hands), hooks, signal, isHalted);
+        if (!outcome.ok) { if (outcome.halted) throw new HaltSignal(); throw new StepError(outcome.error); }
+        return {};
       }
       try {
-        if ((step.surface === 'screen' || step.surface === 'session') && !shotTaken.has(step.surface)) {
+        if ((surface === 'screen' || surface === 'session') && !shotTaken.has(surface)) {
           await hands.act({ action: 'shot' });
-          shotTaken.add(step.surface);
+          shotTaken.add(surface);
         }
         if ('wait' in step) {
-          const waited = await sleep(step.wait.seconds * 1000, signal, isHalted);
-          if (waited === 'halted') {
-            return { ok: false, step: index + 1, action: describeStep(step), error: '检测到急停（desktop-stopped），已立即中止剩余步骤', outwardDone, page: '（最后一张截图附在结果里）' };
-          }
-        } else {
-          const hasOpenOnSurface = procedure.steps.some(s => s.surface === step.surface && 'open' in s);
-          if (!hasOpenOnSurface && !windowChecked.has(step.surface)) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); }
-          if (step.surface === 'desktop' && hands.winState) {
-            if (!desktopGuardReady) { desktopGuardBase = await hands.winState().catch(() => undefined); desktopGuardReady = true; }
-            else {
-              const changed = await guardWindowState(hands, desktopGuardBase, index);
-              if (changed) return { ok: false, step: index + 1, action: describeStep(step), error: changed, outwardDone, page: '（最后一张截图附在结果里）' };
-            }
-          }
-          const resolved = await desktopActionInput(step, hands, ctx);
-          if (resolved.miss) notes.push(resolved.miss);
-          const result = await hands.act(resolved.input);
-          if ('uia' in step && step.saveAs) { vars[step.saveAs] = result.text; values[step.saveAs] = result.text; }
-          if ('open' in step) { checkWindow(procedure.window, hands); windowChecked.add(step.surface); if (step.surface === 'desktop') { desktopGuardBase = undefined; desktopGuardReady = false; } }
+          const seconds = (step as unknown as { wait: { seconds: number } }).wait.seconds;
+          const waited = await sleep(seconds * 1000, signal, isHalted);
+          if (waited === 'halted') throw new HaltSignal();
+          return {};
         }
-        if (outward) outwardDone = true;
+        const action = step as unknown as Exclude<DesktopActionStep, { wait: unknown }>;
+        const surfaceHasOpen = hasOpenOnSurface(procedure.steps, surface);
+        if (!surfaceHasOpen && !windowChecked.has(surface)) { checkWindow(procedure.window, hands); windowChecked.add(surface); }
+        if (surface === 'desktop' && hands.winState) {
+          if (!desktopGuardReady) { desktopGuardBase = await hands.winState().catch(() => undefined); desktopGuardReady = true; }
+          else {
+            const changed = await guardWindowState(hands, desktopGuardBase, info.rootIndex);
+            if (changed) throw new StepError(changed);
+          }
+        }
+        const resolved = await desktopActionInput(action, hands, ctx);
+        if (resolved.miss) notes.push(resolved.miss);
+        const result = await hands.act(resolved.input);
+        if ('uia' in action && action.saveAs) { vars[action.saveAs] = result.text; values[action.saveAs] = result.text; }
+        if ('open' in action) { checkWindow(procedure.window, hands); windowChecked.add(surface); if (surface === 'desktop') { desktopGuardBase = undefined; desktopGuardReady = false; } }
+        return {};
       } catch (error) {
         if (signal?.aborted) throw error;
-        return { ok: false, step: index + 1, action: describeStep(step), error: errorText(error), outwardDone: outwardDone || outward, page: '（最后一张截图附在结果里）' };
+        if (error instanceof HaltSignal || error instanceof StepError) throw error;
+        throw new StepError(errorText(error));
       }
+    },
+    onRows: next => { rows = next; },
+    markOutward: () => { outwardDone = true; },
+  };
+  try {
+    await executeStepList(procedure.steps, 'step', index => index, flow);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof HaltRun) {
+      const page = error.surface === 'page' && runtime.page ? await runtime.page.brief().catch(() => '（读不到当前页面）') : '（最后一张截图附在结果里）';
+      return haltResult(error, page, outwardDone);
     }
+    if (error instanceof StepFailure) {
+      if (error.surface === 'page' && runtime.page) {
+        const page = await runtime.page.brief().catch(() => '（读不到当前页面）');
+        const delta = error.delta ?? await runtime.page.delta?.().catch(() => undefined);
+        return failureResult(error, page, outwardDone, delta);
+      }
+      return failureResult(error, error.pageHint ?? '（最后一张截图附在结果里）', outwardDone);
+    }
+    throw error;
   }
   return { ok: true, rows, values, ...(notes.length ? { notes } : {}) };
 }
@@ -605,7 +932,8 @@ export const fallbackText = ({ version, newest }: NonNullable<VersionedRun['fall
 export const REPAIR_NOW = '现在就修：先用 page_* 或 desktop 把这件事做完，再把走通的步骤用原来的名字 procedure_save 成新版（不另起一个新的），存完跑一次确认。';
 
 export function failureText(path: string, result: Failure): string {
-  return `${path} 没跑通：第 ${result.step} 步（${result.action}）${result.error}。`
+  const where = result.nested && result.path ? `，位置 ${result.path}` : '';
+  return `${path} 没跑通：第 ${result.step} 步（${result.action}${where}）${result.error}。`
     + (result.outwardDone ? `这一步或之前有向外的动作，可能已经发出，先看页面确认，不要直接重跑；确认之后再把它修好存成新版。` : `还没有任何向外的动作。${REPAIR_NOW}`)
     + `\n当前页面：\n${result.page}`;
 }
@@ -638,7 +966,9 @@ export function nearestControl(page: string, wanted: string): { ref: string; rol
 }
 
 /** Summarizes what a failed step expected (anchor, condition, ref, URL or key) for structured repair packs. */
-export function stepExpected(step: Step | DesktopStep | MixedStep): string | undefined {
+export function stepExpected(step: AnyStep): string | undefined {
+  if ('ifExists' in step) return JSON.stringify(step.ifExists.anchor);
+  if ('repeatUntil' in step) return step.repeatUntil.stopWhen === undefined ? undefined : JSON.stringify(step.repeatUntil.stopWhen);
   if ('open' in step) return step.open;
   if ('click' in step) return JSON.stringify(step.click);
   if ('type' in step) return JSON.stringify('into' in step.type ? step.type.into : { x: step.type.x, y: step.type.y });
@@ -656,14 +986,16 @@ export function buildRepairPack(procedure: Procedure, result: Failure): RepairPa
   const startIndex = Math.max(0, result.step - 2);
   const endIndex = Math.min(procedure.steps.length, result.step + 1);
   const failedStep = procedure.steps[result.step - 1];
-  const expected = failedStep ? stepExpected(failedStep) : undefined;
+  const expected = result.expected ?? (failedStep ? stepExpected(failedStep) : undefined);
   return {
     step: result.step,
+    path: result.path ?? ('step[' + (result.step - 1) + ']'),
     action: result.action,
     error: result.error,
     ...(expected !== undefined ? { expected } : {}),
     ...(result.wanted ? { wanted: result.wanted } : {}),
     ...(result.delta ? { delta: cut(result.delta, 800) } : {}),
+    ...(result.onError ? { onError: result.onError } : {}),
     snippet: {
       startStep: startIndex + 1,
       steps: procedure.steps.slice(startIndex, endIndex),

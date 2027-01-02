@@ -15,8 +15,9 @@
 - **高速低 Token 管线**：`page_delta` / `page_batch`、`MutationObserver` 快环内存缓存、语义增量与新增文字 diff、感知哈希脏区裁剪、桌面 `observe: "delta" | "none"` 与 UIA `batch`。
 - **Prompt Cache 友好**：`--lazy-tools`（DSH 插件默认开启）展开后冻结 `tools/list`；在线修补与蒸馏复用 `procedure_save`，不膨胀工具列表。
 - **自进化操作库与混合编排**：操作为可读 JSON 文件（保留 `.v<n>.json` 历史），支持 `computer_use` BM25 召回、`saveAs` / `{{vars.*}}`、`where: "mixed"` 浏览器+桌面混合流程，以及失败现场包 + 局部 `patch` / `fromTrace` 在线自愈。
+- **视觉定位 2.0 与自动蒸馏（v0.9.0）**：多屏 / Per-Monitor DPI 与 `monitor` 截图；网页与桌面 `overlay: "som" | "grid"` 标框/网格（桌面 `click(mark)`、`zoom(cell)`，UIA+OCR 合并去重）；Procedure `ifExists` / `repeatUntil` / `onError` 控制流；走通的轨迹自动蒸馏为待审阅草稿（`procedures/_drafts/`），在设置页「操作审阅」批准入库。
 - **实时可视化与零 LLM 审计**：顶部操作胶囊（含无头浏览器提示）、双击 `Esc` / 按钮急停、思考与审计浮窗、可选画中画缩略窗（`DwmRegisterThumbnail` + `IsIconic` 最新帧回退与点击落点淡出）、全屏截屏原子隐藏防套娃；所有护栏走 0ms 确定性规则，不引入额外审计模型。
- - **自动化验证**：1,271 个 `node:test` 测试用例（1,269 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
+ - **自动化验证**：1,341 个 `node:test` 测试用例（1,339 通过 / 0 失败 / 2 个需真实环境的 live 用例默认 skip），CI 覆盖 `typecheck` 与全量测试。
 
 > **演示占位**：后续可在此补入实测动图（如 `![高速网页批处理](docs/demo-web-batch.gif)`、`![纯后台操作桌面软件](docs/demo-desktop-bg.gif)`）。
 
@@ -35,10 +36,10 @@
 
 ```powershell
 # GitHub 简短命令安装（锁定已发布版本）
-dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.8.1
+dsh plugin --profile desktop add thefreedoomdoor/evolution-computer-use-win#v0.9.0
 
 # 或安装 Release 包（免 git、免构建；npm 包不含 Chromium，首次启动自动下载）
-dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.8.1/evolution-computer-use-win-0.8.1.tgz"
+dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-computer-use-win/releases/download/v0.9.0/evolution-computer-use-win-0.9.0.tgz"
 ```
 
 安装完成后**完整重启 DSH**。npm 包不含 Chromium 二进制（解压后运行时约 230MB）：插件加载时若内置 Chromium 未安装且自动下载为开（默认开），会在后台自动下载并安装；完成后即可使用 `page_*`。
@@ -61,8 +62,9 @@ dsh plugin --profile desktop add "https://github.com/thefreedoomdoor/evolution-c
 - **网页（14 个）**：`page_open`、`page_read`、`page_delta`、`page_batch`、`page_click`、`page_type`、`page_press`、`page_scroll`、`page_wait`、`page_eval`、`page_shot`、`page_tabs`、`page_switch`、`page_close`。
   - `page_batch` 单轮连跑多步、默认末尾附控件与新增文字增量，优先使用 `expect` / 条件 `wait`。
   - `page_eval` 按 async 函数体执行，需显式写 `return`。
-- **操作库与检索（5 个）**：`computer_use`（BM25 召回分类与操作，分数接近返回 Top 3）、`procedure_run`（含回退最近 2 版与非外发失败修复现场包）、`procedure_save`（支持 `json` / `patch` / `fromTrace` 三选一，保留 `.v<n>.json` 历史）、`procedure_note`、`procedure_routines`。
-- **桌面控制（4 个）**：`desktop`（支持 `observe: "none" | "delta" | "crop" | "full"` 及 `uia`/`clipboard`/`paste`/`displays`/`registry`/`prockill`/`notify`/`waitfor`）、`batch`（支持 UIA 组合、`expect`/`optional`/`outward`/`abortOnPopup`/`verify:false`）、`inspect_window`、`desktop_mode`。
+  - `page_shot` 支持 `overlay: "som" | "grid"`（`grid` 可选 `8x6` / `12x8`）瞬时标框/网格，返回编号索引。
+- **操作库与检索（5 个）**：`computer_use`（BM25 召回分类与操作，分数接近返回 Top 3）、`procedure_run`（含回退最近 2 版与非外发失败修复现场包）、`procedure_save`（支持 `json` / `patch` / `fromTrace` 三选一，保留 `.v<n>.json` 历史）、`procedure_note`、`procedure_routines`；流程步骤支持 `ifExists` / `repeatUntil`（显式 `maxIterations`，内禁 `outward`）/ `onError`（`stop` / `skip` / `repair`）控制流，走通轨迹自动蒸馏到 `procedures/_drafts/` 供「操作审阅」批准。
+- **桌面控制（4 个）**：`desktop`（支持 `observe: "none" | "delta" | "crop" | "full"`、`overlay: "som" | "grid"` + `grid`/`monitor`、`click(mark)`、`zoom(cell)` 及 `uia`/`clipboard`/`paste`/`displays`/`registry`/`prockill`/`notify`/`waitfor`）、`batch`（支持 UIA 组合、`expect`/`optional`/`outward`/`abortOnPopup`/`verify:false`）、`inspect_window`、`desktop_mode`。
 - **辅助（2 个）**：`init`（扫描软件并加密写入 `apps-index.enc` + 运行首次自测）、`inbox_read`。
 
 <details>
@@ -131,12 +133,13 @@ git diff --check
 npm run bench    # 等价于 node --experimental-strip-types --disable-warning=ExperimentalWarning bench/evocu-bench/run.ts
 ```
 
-最近一次 Windows 宿主实测（2026-12-30，Node v24.21.0）：**9/9 PASS**，合计耗时 15.5s，工具返回负载 24,850 字符 / 估算 6,216 tokens（`Math.ceil(字符/4)`，确定性估算，不是真实模型 tokenizer 计数）；改版自愈（T7 双坑串行修复 + `.v1/.v2` 备份）通过；零焦点抢占 / 零剪贴板变更 / 审计金丝雀零泄露。逐题表、口径与四模式矩阵见 [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md)；真实 LLM 的轮次/Token 对照见 [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md)。手动 CI：`.github/workflows/bench.yml`（`workflow_dispatch`）。
+最近一次 Windows 宿主实测（2027-01-01，Node v24.21.0，v0.9.0）：**9/9 PASS**，合计耗时 12.7s，工具返回负载 24,873 字符 / 估算 6,222 tokens（`Math.ceil(字符/4)`，确定性估算，不是真实模型 tokenizer 计数）；T1 100/100（11 轮、0 图）、T5 mixed 回放 1,179ms、T6 回放 61ms vs 基线 788ms（-92%）、T7 双坑串行修复 + `.v1/.v2` 备份通过；零焦点抢占 / 零剪贴板变更 / 审计金丝雀零泄露。逐题表、口径与四模式矩阵见 [`bench/evocu-bench/RESULTS.md`](bench/evocu-bench/RESULTS.md)；真实 LLM 的轮次/Token 对照见 [`bench/evocu-bench/AGENT_TASKS.md`](bench/evocu-bench/AGENT_TASKS.md)。手动 CI：`.github/workflows/bench.yml`（`workflow_dispatch`）。
 ## 更新记录
 
 完整发布历史与实测基准见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **当前版本（`v0.8.1`）**：修复 L3 前台模式启动失败（提权助手连上命名管道后被误判为“已停止”，`desktop_mode foreground` 必失败）；启动失败明确区分用户停止 / 提权助手启动崩溃 / 命名管道握手超时并补诊断日志；L3 授权框按实际字体与文本自适应尺寸，按钮不再被裁；顺带修复跨年失效的审计清理测试。
+- **当前版本（`v0.9.0`）**：视觉定位 2.0（多屏 Per-Monitor DPI 与 `monitor` 截图；网页/桌面 `overlay: "som" | "grid"` 标框与网格，桌面 `click(mark)` / `zoom(cell)`，UIA+OCR 合并去重）；Procedure 控制流 `ifExists` / `repeatUntil` / `onError`；后台自动蒸馏与「操作审阅」待批准草稿（`procedures/_drafts/`）；修复 Windows 上 headless 浏览器启动弹出可见控制台窗口（改由隐藏 PowerShell 助手 `Start-Process -WindowStyle Hidden` 启动，宿主退出后仍存活可接管）。
+- **上一版本（`v0.8.1`）**：修复 L3 前台模式启动失败（提权助手连上命名管道后被误判为“已停止”，`desktop_mode foreground` 必失败）；启动失败明确区分用户停止 / 提权助手启动崩溃 / 命名管道握手超时并补诊断日志；L3 授权框按实际字体与文本自适应尺寸，按钮不再被裁；顺带修复跨年失效的审计清理测试。
 - **上一版本（`v0.8.0`）**：自进化引擎 2.0（脏会话保存桌面/outward/script 操作先落**草稿**，设置页「操作审阅」看 diff 批准/拒绝；保存时选择器体检 + `testId` 锚点；`handoff` 人工盲接管步骤与隐私态）；桌面感知补齐（零依赖 **WinRT OCR**：`desktop` 新增 `locate_text` / `click_text` / `shot ocr:true` 文字布局，`inspect_window` 给 OCR 指引；桌面步骤语义锚点 `automationId/controlType+name/OCR 文本` 优先、坐标兜底，`DESKTOP_STATE_CHANGED` 过期状态拒绝）；**浏览器来源**设置页可选「专用浏览器」或「系统默认浏览器（只读单标签桥接，切换时弹仿 DSH 完全权限风险确认框）」，专用浏览器下可勾选临时借用本机 Edge/Chrome；下载器支持镜像源与 HTTP Range 断点续传；DSH 冲突检测与一键停用本插件；EvoCU-Bench 增加工具返回负载字符/估算 tokens 与公开 `RESULTS.md`。
 - **更早版本（`v0.7.0`）**：桌面互斥锁与子步骤急停、`fs.watch` 浮窗刷新与整屏隐藏兜底、画中画缩略窗（PiP）、思考框/审计框/顶部胶囊三框同进退、BM25 检索与 `saveAs` / `{{vars.*}}` / `mixed` 流程、失败修复现场包与 `procedure_save(patch/fromTrace)`、全工具审计耗时/错误码与 UIA/`procedure_run` 脱敏、`desktop(open, path/file, observe="delta"|"none")` 及文档重构。
 - **更早版本（`v0.6.4`）**：精简版 Win11 子会话环境诊断与一键修复、`child-session-host.ps1` 动态 `RDPPort` / `Reset-RdpClientState` / `ID=1026` 快速失败、设置页预览防连点。

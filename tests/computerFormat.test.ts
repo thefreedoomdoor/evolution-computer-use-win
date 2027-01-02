@@ -53,6 +53,14 @@ test('unknown keys are refused wherever they appear, so a typo cannot widen an a
   bad({ params: { a: { type: 'string', requried: true } } }, /^params\.a：.*requried/);
 });
 
+test('page wait accepts a plain seconds sleep as well as a condition', () => {
+  const base = { name: 'sleep_test', description: '等一会', params: {} };
+  const procedure = parseProcedure({ ...base, steps: [{ wait: { seconds: 2 } }, { wait: { text: '好了', seconds: 5 } }] });
+  assert.deepEqual(procedure.steps, [{ wait: { seconds: 2 } }, { wait: { text: '好了', seconds: 5 } }]);
+  const bad = (patch: object, pattern: RegExp) => assert.throws(() => parseProcedure({ ...base, ...patch }), (error: Error) => error instanceof ProcedureError && pattern.test(error.message));
+  bad({ steps: [{ wait: {} }] }, /至少要有 text、url、anchor 或 seconds/);
+});
+
 test('names that would reach the prototype are refused', () => {
   const bad = (patch: object) => assert.throws(() => parseProcedure({ ...unread, ...patch }), ProcedureError);
   bad({ params: JSON.parse('{"__proto__":{"type":"string"}}') });

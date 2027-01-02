@@ -2789,6 +2789,241 @@ window.__ModuleLoader__.load({
 
     // --- 操作审阅（v0.8 操作草稿：批准后生效 / 拒绝后恢复旧版） -----------------
 
+    // --- 待批准流程草稿（v0.9 自动蒸馏：_drafts 里的草稿，人工编辑后批准入库或丢弃） ---
+    const DISTILL_RISK_LABELS = { tainted: '污点', outward: '外发', 'pixel-only': '纯坐标', foreground: '前台' };
+    const DISTILL_RISK_ORDER = ['tainted', 'outward', 'pixel-only', 'foreground'];
+    function distillRiskBadges(draft) {
+      const flags = [];
+      const seen = new Set();
+      const push = (flag) => {
+        if (typeof flag === 'string' && flag && !seen.has(flag)) {
+          seen.add(flag);
+          flags.push(flag);
+        }
+      };
+      const riskFlags = draft && Array.isArray(draft.riskFlags) ? draft.riskFlags : [];
+      if (draft && draft.tainted === true) push('tainted');
+      for (const flag of DISTILL_RISK_ORDER) if (riskFlags.includes(flag)) push(flag);
+      for (const flag of riskFlags) push(flag);
+      return flags;
+    }
+    function riskBadgeStyle(flag) {
+      const danger = flag === 'tainted' || flag === 'outward';
+      return {
+        fontSize: '10px',
+        lineHeight: '16px',
+        padding: '0 6px',
+        borderRadius: '999px',
+        border: '1px solid ' + (danger ? 'var(--dsw-alias-state-error-primary, #e5484d)' : 'var(--dsw-alias-border-l2, rgba(128,128,128,.45))'),
+        color: danger ? 'var(--dsw-alias-state-error-primary, #e5484d)' : 'inherit',
+        background: 'transparent',
+        whiteSpace: 'nowrap',
+      };
+    }
+    function formatDistillParams(params) {
+      const entries = params && typeof params === 'object' && !Array.isArray(params) ? Object.entries(params) : [];
+      if (!entries.length) return '无参数';
+      return entries.map(([key, raw]) => {
+        const param = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const bits = [];
+        if (typeof param.type === 'string') bits.push(param.type);
+        if (param.required === true) bits.push('必填');
+        const detail = bits.length ? '（' + bits.join('，') + '）' : '';
+        const note = typeof param.description === 'string' && param.description ? ' ' + param.description : '';
+        return '{{' + key + '}}' + detail + note;
+      }).join('；');
+    }
+    function DistilledDraftCard(props) {
+      const draft = props.draft || {};
+      const edit = props.edit || {};
+      const name = typeof edit.name === 'string' ? edit.name : (typeof draft.name === 'string' ? draft.name : '');
+      const category = typeof edit.category === 'string' ? edit.category : (typeof draft.category === 'string' ? draft.category : '');
+      const description = typeof edit.description === 'string' ? edit.description : (typeof draft.description === 'string' ? draft.description : '');
+      const busy = Boolean(props.busy);
+      const badges = distillRiskBadges(draft);
+      const where = typeof draft.where === 'string' ? draft.where : 'page';
+      const createdAt = typeof draft.createdAt === 'string' ? draft.createdAt : '';
+      const stepCount = Number.isFinite(Number(draft.stepCount)) ? Number(draft.stepCount) : 0;
+      const exampleEntries = draft.examples && typeof draft.examples === 'object' && !Array.isArray(draft.examples) ? Object.entries(draft.examples) : [];
+      const editRow = (label, value, setter, placeholder) => h(
+        'label',
+        { style: { ...rowStyle, gap: '6px', flexWrap: 'nowrap' } },
+        h('span', { style: { ...miniLabelStyle, minWidth: '28px' } }, label),
+        h('input', {
+          type: 'text',
+          value,
+          placeholder,
+          disabled: busy,
+          style: { ...boxStyle, flex: '1 1 140px' },
+          onChange: (event) => setter(event && event.target ? event.target.value : ''),
+        })
+      );
+      return h(
+        'div',
+        {
+          style: {
+            border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+            borderRadius: '6px',
+            padding: '8px 10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+            minWidth: 0,
+          },
+        },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: '12px', fontWeight: 600, wordBreak: 'break-all' } }, String(draft.id || '')),
+          ...badges.map((flag) => h('span', { key: 'risk:' + flag, style: riskBadgeStyle(flag) }, DISTILL_RISK_LABELS[flag] || flag))
+        ),
+        h('div', { style: hintStyle }, `${stepCount} 步 · 来源 ${where}${createdAt ? ' · ' + createdAt : ''}`),
+        editRow('名称', name, (value) => props.onChange('name', value), '流程名称（入库文件名）'),
+        editRow('分类', category, (value) => props.onChange('category', value), '分类文件夹名'),
+        editRow('描述', description, (value) => props.onChange('description', value), '流程说明（可选）'),
+        h('div', { style: { fontSize: '11px', lineHeight: '16px', opacity: 0.82 } }, '参数：' + formatDistillParams(draft.params)),
+        exampleEntries.length
+          ? h('div', { style: { fontSize: '11px', lineHeight: '16px', opacity: 0.82 } }, '示例值：' + exampleEntries.map(([key, value]) => key + '=' + String(value)).join('；'))
+          : null,
+        badges.includes('tainted')
+          ? h('div', { style: { fontSize: '11px', lineHeight: '16px', color: 'var(--dsw-alias-state-error-primary, #e5484d)' } }, '污点会话蒸馏出的草稿不会自动生效，只能经你手动批准入库。')
+          : null,
+        h(
+          'div',
+          { style: rowStyle },
+          h('button', {
+            type: 'button',
+            style: buttonStyle,
+            disabled: busy,
+            onClick: () => props.onDecision('approve'),
+          }, props.working ? '处理中…' : '批准入库'),
+          h('button', {
+            type: 'button',
+            style: { ...buttonStyle, borderColor: 'var(--dsw-alias-state-error-primary, #e5484d)' },
+            disabled: busy,
+            onClick: () => props.onDecision('discard'),
+          }, '丢弃')
+        )
+      );
+    }
+    function DistilledDraftsPanel() {
+      const [drafts, setDrafts] = react.useState(null);
+      const [loading, setLoading] = react.useState(false);
+      const [working, setWorking] = react.useState('');
+      const [message, setMessage] = react.useState('');
+      const [error, setError] = react.useState('');
+      const [edits, setEdits] = react.useState({});
+      const alive = react.useRef(true);
+
+      const loadDrafts = (silent) => {
+        if (!silent) setLoading(true);
+        fetchJson(API + '/procedure-drafts', { cache: 'no-store' })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setDrafts(Array.isArray(data.drafts) ? data.drafts : []);
+              setError('');
+            } else {
+              setError(data.message || '读取待批准流程草稿失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('读取待批准流程草稿失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setLoading(false); });
+      };
+
+      react.useEffect(() => {
+        alive.current = true;
+        setLoading(true);
+        loadDrafts(true);
+        return () => { alive.current = false; };
+      }, []);
+
+      const editOf = (draft) => {
+        const saved = (edits && edits[draft.id]) || {};
+        return {
+          name: typeof saved.name === 'string' ? saved.name : (typeof draft.name === 'string' ? draft.name : ''),
+          category: typeof saved.category === 'string' ? saved.category : (typeof draft.category === 'string' ? draft.category : ''),
+          description: typeof saved.description === 'string' ? saved.description : (typeof draft.description === 'string' ? draft.description : ''),
+        };
+      };
+      const changeEdit = (draft, field, value) => {
+        const current = editOf(draft);
+        setEdits((prev) => ({ ...prev, [draft.id]: { ...current, [field]: value } }));
+      };
+
+      const act = (draft, action) => {
+        if (working) return;
+        const edit = editOf(draft);
+        setWorking(action + ':' + draft.id);
+        setMessage('');
+        setError('');
+        const url = action === 'approve' ? API + '/procedure-drafts/approve' : API + '/procedure-drafts/discard';
+        const payload = action === 'approve'
+          ? { id: draft.id, name: edit.name, category: edit.category, description: edit.description }
+          : { id: draft.id };
+        fetchJson(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              setMessage(data.message || (action === 'approve' ? '已批准入库。' : '已丢弃。'));
+              setEdits((prev) => {
+                if (!prev || !prev[draft.id]) return prev;
+                const next = { ...prev };
+                delete next[draft.id];
+                return next;
+              });
+              if (Array.isArray(data.drafts)) setDrafts(data.drafts);
+              loadDrafts(true);
+            } else {
+              setError(data.message || (action === 'approve' ? '批准流程草稿失败' : '丢弃流程草稿失败') + '（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const busy = loading || Boolean(working);
+      return h(
+        Card,
+        null,
+        h(CardTitle, null, '待批准流程草稿（自动蒸馏）'),
+        h('div', { style: hintStyle }, '任务跑通后确定性蒸馏出的流程草稿只放在 _drafts 里，不会自动生效，也不会被 procedure_run 召回；核对或改好名称、分类、描述后点「批准入库」，才会写进正常操作目录。'),
+        h(
+          'div',
+          { style: rowStyle },
+          h('button', {
+            type: 'button',
+            style: buttonStyle,
+            disabled: busy,
+            onClick: () => loadDrafts(false),
+          }, loading ? '刷新中…' : '刷新流程草稿')
+        ),
+        message ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-success, #3ba55d)' } }, message) : null,
+        h(ErrorLine, { text: error }),
+        drafts === null
+          ? h('div', { style: hintStyle }, loading ? '正在读取待批准流程草稿…' : '')
+          : drafts.length === 0
+            ? h('div', { style: hintStyle }, '没有待批准的流程草稿')
+            : drafts.map((draft) => h(DistilledDraftCard, {
+                key: draft.id,
+                draft,
+                edit: editOf(draft),
+                busy,
+                working: working.endsWith(':' + draft.id),
+                onChange: (field, value) => changeEdit(draft, field, value),
+                onDecision: (action) => act(draft, action),
+              }))
+      );
+    }
+
+
     function ProcedureReviewPanel() {
       const [drafts, setDrafts] = react.useState(null);
       const [loading, setLoading] = react.useState(false);
@@ -2923,7 +3158,8 @@ window.__ModuleLoader__.load({
                     )
                   );
                 })
-        )
+        ),
+        h(DistilledDraftsPanel, null)
       );
     }
 
@@ -3811,6 +4047,7 @@ window.__ModuleLoader__.load({
     exports.ForegroundSoundPanel = ForegroundSoundPanel;
     exports.PluginStatusPanel = PluginStatusPanel;
     exports.ProcedureReviewPanel = ProcedureReviewPanel;
+    exports.DistilledDraftsPanel = DistilledDraftsPanel;
     exports.SelectField = SelectField;
     // 兼容旧导出名：以前只有浮窗设置，现在并入了完整外观设置。
     exports.OverlaySettings = AppearanceSettings;

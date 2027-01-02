@@ -77,6 +77,12 @@ test('typing says when the element cannot take input', async () => {
   assert.equal(sent.some(item => item.method === 'Input.insertText'), false);
 });
 
+test('typing into a select says to set its value with a script instead', async () => {
+  const { cdp, sent } = fakeCdp(() => value('select'));
+  await assert.rejects(createPage(cdp).type({ ref: 2 }, '紧急采购'), /是下拉框，不能直接输入文字；用 page_eval 设置值并触发 change/);
+  assert.equal(sent.some(item => item.method === 'Input.insertText'), false);
+});
+
 test('a ref that is not a number never reaches the page', async () => {
   const { cdp, sent } = fakeCdp(() => value({}));
   await assert.rejects(createPage(cdp).read({ ref: '1;alert(1)' as never }));

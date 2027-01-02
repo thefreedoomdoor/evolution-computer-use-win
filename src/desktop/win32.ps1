@@ -27,6 +27,10 @@ using Accessibility;
 
 public class DeskWindow { public long hwnd { get; set; } public long owner { get; set; } public uint pid { get; set; } public string exe { get; set; } public string title { get; set; } public bool minimized { get; set; } public int width { get; set; } public int height { get; set; } }
 public class DeskShot { public int width { get; set; } public int height { get; set; } public int clientWidth { get; set; } public int clientHeight { get; set; } public string print { get; set; } public int left { get; set; } public int top { get; set; } public bool covered { get; set; } public bool foreground { get; set; } }
+public class DeskMark { public int id { get; set; } public double x { get; set; } public double y { get; set; } public double w { get; set; } public double h { get; set; } public string label { get; set; } }
+public class DeskMonitorInfo { public int id { get; set; } public string deviceName { get; set; } public bool primary { get; set; } public int x { get; set; } public int y { get; set; } public int w { get; set; } public int h { get; set; } public int dpiX { get; set; } public int dpiY { get; set; } public double scale { get; set; } }
+public class DeskVirtualRect { public int x { get; set; } public int y { get; set; } public int w { get; set; } public int h { get; set; } }
+public class DeskMonitors { public DeskMonitorInfo[] monitors { get; set; } public int primary { get; set; } public DeskVirtualRect @virtual { get; set; } }
 
 public static class Desk {
   /** Set by the PowerShell side for one input: where the drawn DSH cursor goes, and which window it follows. */
@@ -36,8 +40,14 @@ public static class Desk {
   [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO { public int cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
   delegate bool EnumProc(IntPtr h, IntPtr l);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct MONITORINFOEX { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice; }
+  delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data);
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+  [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int value);
+  [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+  [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFOEX info);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
@@ -173,8 +183,18 @@ public static class Desk {
   [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
 
   // Per-monitor aware, so window sizes, screenshots and posted coordinates are all real pixels on a scaled screen.
+  // Per-Monitor V2 where Windows has it (10 1703+); SetProcessDpiAwareness(2) (8.1+) is the documented fallback.
   static readonly IntPtr PER_MONITOR = new IntPtr(-4);
-  public static void Aware() { SetProcessDpiAwarenessContext(PER_MONITOR); SetThreadDpiAwarenessContext(PER_MONITOR); }
+  static bool dpiReady;
+  public static void Aware() {
+    if (!dpiReady) {
+      dpiReady = true;
+      bool set = false;
+      try { set = SetProcessDpiAwarenessContext(PER_MONITOR); } catch (Exception) { set = false; }
+      if (!set) { try { SetProcessDpiAwareness(2); } catch (Exception) { } }
+    }
+    try { SetThreadDpiAwarenessContext(PER_MONITOR); } catch (Exception) { }
+  }
 
   public static long Foreground() { return GetForegroundWindow().ToInt64(); }
   /** Keyboard focus of the foreground thread, without touching it. */
@@ -217,6 +237,47 @@ public static class Desk {
     } catch (Exception) { return false; }
   }
   public static int[] DisplaySize() { return new int[] { GetSystemMetrics(0), GetSystemMetrics(1) }; }
+  /**
+   * Every monitor in physical pixels on the virtual desktop (a monitor left of or above the primary has negative x/y),
+   * with its effective DPI from shcore (96 when unavailable). The primary is always id 1; the rest are ordered by
+   * position and named 2..N. `virtual` is the whole virtual desktop rectangle in the same coordinates.
+   */
+  public static DeskMonitors Monitors() {
+    Aware();
+    var found = new List<DeskMonitorInfo>();
+    bool enumerated = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data) {
+      var info = new MONITORINFOEX();
+      info.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+      int x = rect.L, y = rect.T, w = rect.R - rect.L, h = rect.B - rect.T;
+      bool primary = false; string name = "";
+      if (GetMonitorInfoW(monitor, ref info)) {
+        x = info.rcMonitor.L; y = info.rcMonitor.T; w = info.rcMonitor.R - info.rcMonitor.L; h = info.rcMonitor.B - info.rcMonitor.T;
+        primary = (info.dwFlags & 1) != 0;
+        name = info.szDevice ?? "";
+      }
+      int dx = 96, dy = 96;
+      try { uint gx, gy; if (GetDpiForMonitor(monitor, 0, out gx, out gy) == 0) { dx = (int)gx; dy = (int)gy; } } catch (Exception) { dx = 96; dy = 96; }
+      if (dx <= 0) dx = 96; if (dy <= 0) dy = 96;
+      found.Add(new DeskMonitorInfo { deviceName = name, primary = primary, x = x, y = y, w = w, h = h, dpiX = dx, dpiY = dy, scale = Math.Round(dx / 96.0, 4) });
+      return true;
+    }, IntPtr.Zero);
+    if (!enumerated || found.Count == 0) throw new Exception("EnumDisplayMonitors returned no monitors");
+    found.Sort(delegate(DeskMonitorInfo a, DeskMonitorInfo b) {
+      if (a.primary != b.primary) return a.primary ? -1 : 1;
+      int c = a.x.CompareTo(b.x); if (c != 0) return c;
+      c = a.y.CompareTo(b.y); if (c != 0) return c;
+      return string.CompareOrdinal(a.deviceName ?? "", b.deviceName ?? "");
+    });
+    int primaryId = 1;
+    for (int i = 0; i < found.Count; i++) { found[i].id = i + 1; if (found[i].primary) primaryId = found[i].id; }
+    int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+    if (vw <= 0 || vh <= 0) {
+      int l = int.MaxValue, t = int.MaxValue, r = int.MinValue, b = int.MinValue;
+      foreach (var m in found) { l = Math.Min(l, m.x); t = Math.Min(t, m.y); r = Math.Max(r, m.x + m.w); b = Math.Max(b, m.y + m.h); }
+      vx = l; vy = t; vw = r - l; vh = b - t;
+    }
+    return new DeskMonitors { monitors = found.ToArray(), primary = primaryId, @virtual = new DeskVirtualRect { x = vx, y = vy, w = vw, h = vh } };
+  }
   public static uint DisplayAffinity(long hwnd) {
     uint affinity;
     return GetWindowDisplayAffinity(new IntPtr(hwnd), out affinity) ? affinity : 0;
@@ -287,13 +348,17 @@ public static class Desk {
    * The client area as the window itself draws it, covered or not; a part of it when w > 0. The picture is shrunk to
    * fit `edge` and enlarged at most `grow` times, so a small part can be looked at closely.
    */
-  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Shot(long hwnd, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, string overlay, DeskMark[] marks, string grid) {
     Aware();
     var window = Live(hwnd);
     bool covered = Covered(window);
     RECT c;
     GetClientRect(window, out c);
     if (c.R <= 0 || c.B <= 0) throw new Exception("the window has no client area");
+    // The client area's top-left in virtual-desktop physical pixels, so screen-pixel anchors map into this picture.
+    var origin = new POINT();
+    bool mapped = ClientToScreen(window, ref origin);
+    int clientLeft = mapped ? origin.X : 0, clientTop = mapped ? origin.Y : 0;
     using (var full = new Bitmap(c.R, c.B, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) {
         var dc = g.GetHdc();
@@ -305,7 +370,7 @@ public static class Desk {
           throw new Exception(Elevated(pid) ? "ELEVATED: the window belongs to a program running as administrator" : "PrintWindow failed");
         }
       }
-      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, 0, 0);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, clientLeft, clientTop, overlay, marks, grid);
       picture.covered = covered;
       picture.foreground = GetForegroundWindow() == window;
       return picture;
@@ -328,12 +393,29 @@ public static class Desk {
     return GetAncestor(at, 2) != window;
   }
   /** The whole screen (every monitor), as foreground mode sees it; positions on it are screen positions from left, top. */
-  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY) {
+  public static DeskShot Screen(string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, string overlay, DeskMark[] marks, string grid, string monitor) {
     Aware();
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+    // monitor: "all" (default, whole virtual desktop), "primary", or a monitor id from Monitors(). A single monitor
+    // captures its own rectangle; left/top stay its virtual-desktop origin and x/y/w/h are relative to that bitmap.
+    string pick = string.IsNullOrEmpty(monitor) ? "all" : monitor.Trim().ToLowerInvariant();
+    if (pick != "all") {
+      DeskMonitors all = Monitors();
+      DeskMonitorInfo target = null;
+      if (pick == "primary") {
+        foreach (var m in all.monitors) if (m.id == all.primary) target = m;
+      } else {
+        int id;
+        if (!int.TryParse(pick, out id)) throw new Exception("monitor must be all, primary or a monitor id");
+        foreach (var m in all.monitors) if (m.id == id) target = m;
+        if (target == null) throw new Exception("unknown monitor " + monitor);
+      }
+      if (target == null) throw new Exception("no monitor matched " + monitor);
+      left = target.x; top = target.y; width = target.w; height = target.h;
+    }
     using (var full = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(left, top, 0, 0, full.Size);
-      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top);
+      var picture = Render(full, file, edge, grow, x, y, w, h, markX, markY, left, top, overlay, marks, grid);
       // The whole screen is what is on it at this instant: nothing covers it and it is always live.
       picture.foreground = true;
       return picture;
@@ -347,7 +429,7 @@ public static class Desk {
     finally { CloseHandle(process); }
   }
   /** A part of `full` (all of it when w is 0), fitted to `edge` and enlarged at most `grow` times, with the last click marked. */
-  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top) {
+  static DeskShot Render(Bitmap full, string file, int edge, double grow, int x, int y, int w, int h, int markX, int markY, int left, int top, string overlay, DeskMark[] marks, string grid) {
     var whole = new Rectangle(0, 0, full.Width, full.Height);
     var part = w > 0 ? Rectangle.Intersect(new Rectangle(x, y, w, h), whole) : whole;
     if (part.Width <= 0 || part.Height <= 0) throw new Exception("the region is outside the picture");
@@ -357,6 +439,7 @@ public static class Desk {
       using (var g = Graphics.FromImage(picture)) {
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.DrawImage(full, new Rectangle(0, 0, ow, oh), part, GraphicsUnit.Pixel);
+        Overlay(g, ow, oh, overlay, marks, grid);
         // Where the last click landed, so a miss of a few pixels is seen and corrected rather than repeated.
         if (markX >= 0 && markY >= 0) {
           float cx = (float)((markX - part.X) * k), cy = (float)((markY - part.Y) * k);
@@ -374,6 +457,109 @@ public static class Desk {
     }
   }
 
+  // Overlay palette: dark tag fill, near-white ink and a bright frame read on both light and dark screenshots.
+  static readonly Color OverlayFrame = Color.FromArgb(215, 255, 45, 85);
+  static readonly Color OverlayShade = Color.FromArgb(130, 0, 0, 0);
+  static readonly Color OverlayGrid = Color.FromArgb(170, 255, 255, 255);
+  static readonly Color OverlayTag = Color.FromArgb(232, 16, 16, 16);
+  static readonly Color OverlayInk = Color.FromArgb(255, 250, 250, 250);
+
+  /** Draws the requested overlay on the finished (already cropped and scaled) picture; marks are in its own pixels. */
+  static void Overlay(Graphics g, int width, int height, string overlay, DeskMark[] marks, string grid) {
+    string kind = string.IsNullOrEmpty(overlay) ? "none" : overlay.Trim().ToLowerInvariant();
+    if (kind == "none") return;
+    if (kind != "som" && kind != "grid") throw new Exception("unknown overlay \"" + overlay + "\": use none, som or grid");
+    g.SmoothingMode = SmoothingMode.AntiAlias;
+    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    using (var font = new Font("Segoe UI", TagFontSize(width, height), FontStyle.Bold, GraphicsUnit.Pixel)) {
+      if (kind == "grid") {
+        string spec = string.IsNullOrEmpty(grid) ? "12x8" : grid.Trim().ToLowerInvariant();
+        string letters;
+        int cols, rows;
+        if (spec == "12x8") { cols = 12; rows = 8; letters = "ABCDEFGHIJKL"; }
+        else if (spec == "8x6") { cols = 8; rows = 6; letters = "ABCDEFGH"; }
+        else if (spec == "6x6") { cols = 6; rows = 6; letters = "abcdef"; }
+        else throw new Exception("grid must be 12x8, 8x6 or 6x6");
+        DrawGrid(g, width, height, cols, rows, letters, font);
+        return;
+      }
+      if (marks == null) return;
+      for (int i = 0; i < marks.Length; i++) DrawMark(g, width, height, marks[i], font);
+    }
+  }
+
+  static float TagFontSize(int width, int height) {
+    float size = Math.Min(width, height) / 50f;
+    if (size < 11f) size = 11f;
+    if (size > 16f) size = 16f;
+    return size;
+  }
+
+  static SizeF TagSize(Graphics g, Font font, string text) {
+    SizeF raw = g.MeasureString(text, font);
+    return new SizeF((float)Math.Ceiling(raw.Width) + 8f, (float)Math.Ceiling(raw.Height) + 4f);
+  }
+
+  static float ClampF(float value, float lo, float hi) { return value < lo ? lo : (value > hi ? hi : value); }
+
+  /** One high-contrast tag (dark fill, light ink, accent frame) kept fully inside the picture. */
+  static void DrawTag(Graphics g, int width, int height, Font font, float x, float y, string text) {
+    SizeF size = TagSize(g, font, text);
+    x = ClampF(x, 0f, Math.Max(0f, width - size.Width));
+    y = ClampF(y, 0f, Math.Max(0f, height - size.Height));
+    var tag = new RectangleF(x, y, size.Width, size.Height);
+    using (var fill = new SolidBrush(OverlayTag)) g.FillRectangle(fill, tag);
+    using (var ink = new SolidBrush(OverlayInk)) g.DrawString(text, font, ink, x + 4f, y + 2f);
+    using (var frame = new Pen(OverlayFrame, 1f)) g.DrawRectangle(frame, x, y, Math.Max(1f, size.Width - 1f), Math.Max(1f, size.Height - 1f));
+  }
+
+  /** Semi-transparent frame plus a high-contrast tag: `[id]`, or label when the caller supplied one. */
+  static void DrawMark(Graphics g, int width, int height, DeskMark m, Font font) {
+    if (m == null) return;
+    double x = Math.Min(m.x, m.x + m.w), y = Math.Min(m.y, m.y + m.h);
+    double w = Math.Abs(m.w), h = Math.Abs(m.h);
+    if (w <= 0 || h <= 0) return;
+    if (x >= width || y >= height || x + w <= 0 || y + h <= 0) return;
+    var box = new RectangleF((float)x, (float)y, (float)w, (float)h);
+    using (var shade = new Pen(OverlayShade, 4f)) g.DrawRectangle(shade, box.X, box.Y, box.Width, box.Height);
+    using (var frame = new Pen(OverlayFrame, 2f)) g.DrawRectangle(frame, box.X, box.Y, box.Width, box.Height);
+    string text = string.IsNullOrEmpty(m.label) ? ("[" + m.id + "]") : m.label;
+    SizeF size = TagSize(g, font, text);
+    float tx = box.X + 2f, ty = box.Y + 2f;
+    // At the picture's right or bottom edge the tag flips to the box's other corner instead of leaving the frame.
+    if (tx + size.Width > width) tx = box.Right - size.Width - 2f;
+    if (ty + size.Height > height) ty = box.Bottom - size.Height - 2f;
+    DrawTag(g, width, height, font, tx, ty, text);
+  }
+
+  /** Lettered columns and numbered rows over the picture, with labels inside the top and left edges. */
+  static void DrawGrid(Graphics g, int width, int height, int cols, int rows, string letters, Font font) {
+    using (var shade = new Pen(OverlayShade, 1f))
+    using (var line = new Pen(OverlayGrid, 1f)) {
+      for (int i = 1; i < cols; i++) {
+        float x = (float)Math.Round(width * (double)i / cols) - 0.5f;
+        g.DrawLine(shade, x + 1f, 0f, x + 1f, height);
+        g.DrawLine(line, x, 0f, x, height);
+      }
+      for (int j = 1; j < rows; j++) {
+        float y = (float)Math.Round(height * (double)j / rows) - 0.5f;
+        g.DrawLine(shade, 0f, y + 1f, width, y + 1f);
+        g.DrawLine(line, 0f, y, width, y);
+      }
+    }
+    for (int i = 0; i < cols; i++) {
+      string text = letters.Substring(i, 1);
+      SizeF size = TagSize(g, font, text);
+      float cx = (float)(width * (i + 0.5) / cols);
+      DrawTag(g, width, height, font, cx - size.Width / 2f, 2f, text);
+    }
+    for (int j = 0; j < rows; j++) {
+      string text = (j + 1).ToString();
+      SizeF size = TagSize(g, font, text);
+      float cy = (float)(height * (j + 0.5) / rows);
+      DrawTag(g, width, height, font, 2f, cy - size.Height / 2f, text);
+    }
+  }
   /**
    * The picture shrunk to 16 by 16 greys, as hex: two pictures of the same window compare by it, so "did anything
    * move" is answered without looking at either. File sizes do not answer it: a paused video still differs by a spinner.
@@ -661,6 +847,9 @@ public static class Desk {
   }
 
   static void Send(INPUT input) { SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))); }
+  // MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK maps 0..65535 over SM_XVIRTUALSCREEN/Y and SM_CXVIRTUALSCREEN/Y.
+  // Under Per-Monitor V2 the virtual desktop is physical pixels and may start at a negative left/top; subtracting
+  // left/top before normalizing keeps a click on a monitor left of or above the primary exact.
   static void MouseAt(int x, int y) {
     int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
     var move = new INPUT { type = 0 };
@@ -2512,6 +2701,29 @@ function Open-IsolatedSessionUrl([string]$Url) {
   } catch { return @{} }
 }
 
+# Marks for a shot overlay: accepts the JSON array the caller sends (or marks already parsed by ConvertFrom-Json) and
+# builds the DeskMark objects [Desk]::Shot and [Desk]::Screen draw on the finished picture in output image pixels.
+function ShotMarks($raw) {
+  $empty = [DeskMark[]]@()
+  if ($null -eq $raw) { return ,$empty }
+  if ($raw -is [string]) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { return ,$empty }
+    $raw = $raw | ConvertFrom-Json
+  }
+  $list = New-Object System.Collections.Generic.List[DeskMark]
+  foreach ($m in @($raw)) {
+    if ($null -eq $m) { continue }
+    $mark = New-Object DeskMark
+    $mark.id = [int]$m.id
+    $mark.x = [double]$m.x
+    $mark.y = [double]$m.y
+    $mark.w = [double]$m.w
+    $mark.h = [double]$m.h
+    $mark.label = if ($null -ne $m.label) { [string]$m.label } else { '' }
+    $list.Add($mark)
+  }
+  return ,$list.ToArray()
+}
 function Assert-ForegroundInput([string]$op) {
   # Real mouse/keyboard ops use SendInput and belong to the foreground/session helper only. The background helper has
   # neither -Pipe nor -Key; refuse before any input so a background call can never move the user's mouse or keyboard.
@@ -2546,7 +2758,13 @@ function Run($op, $a) {
       }
       Start-Process -FilePath $url; return @{}
     }
-    'shot' { return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+    # shot: overlay ('', none, som, grid) and marks (JSON string or array) are drawn on the saved picture.
+    'shot' {
+      $marks = ShotMarks $a.marks
+      return [Desk]::Shot([long]$a.hwnd, [string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [string]$a.overlay, $marks, [string]$a.grid)
+    }
+    # Multi-monitor topology in virtual-desktop physical pixels; a monitor left of or above the primary has negative x/y.
+    'monitors' { return [Desk]::Monitors() }
     'click' { UseCursor([long]$a.hwnd); [Desk]::Click([long]$a.hwnd, [int]$a.x, [int]$a.y, [bool]$a.right, [int]$a.count, [int]$a.hold); return @{} }
     'scroll' { UseCursor([long]$a.hwnd); [Desk]::Scroll([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.up, [int]$a.right); return @{} }
     'move' { UseCursor([long]$a.hwnd); [Desk]::Move([long]$a.hwnd, [int]$a.x, [int]$a.y); return @{} }
@@ -2653,13 +2871,14 @@ function Run($op, $a) {
     'tray' { return @{ result = [Desk]::Tray([string]$a.name); cursor = [Desk]::Cursor() } }
     'cursor' { return @{ cursor = [Desk]::Cursor() } }
     'screen' {
+      $marks = ShotMarks $a.marks
       $hideFallback = ($env:EVOCU_FORCE_HIDE_OVERLAYS -eq '1') -or ($script:signLoaded -and -not [Sign]::IsCaptureExcluded())
       if ($hideFallback) {
         if ($script:signLoaded) { [Sign]::HideForCapture() }
-        try { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY) }
+        try { return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [string]$a.overlay, $marks, [string]$a.grid, [string]$a.monitor) }
         finally { if ($script:signLoaded) { [Sign]::RestoreAfterCapture() } }
       }
-      return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY)
+      return [Desk]::Screen([string]$a.file, [int]$a.edge, [double]$a.grow, [int]$a.x, [int]$a.y, [int]$a.w, [int]$a.h, [int]$a.markX, [int]$a.markY, [string]$a.overlay, $marks, [string]$a.grid, [string]$a.monitor)
     }
     'drag' { UseCursor([long]$a.hwnd); [Desk]::Drag([long]$a.hwnd, [int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }
     'rdrag' { [Desk]::RealDrag([int]$a.x, [int]$a.y, [int]$a.x2, [int]$a.y2, [bool]$a.right, [int]$a.hold); return @{} }

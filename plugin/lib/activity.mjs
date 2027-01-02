@@ -412,6 +412,8 @@ export function installActivity(ctx, file, options) {
       try { publish(); } catch (error) { console.error('[evolution-desktop-mode] 浮窗定时写入失败：', error); }
     }
   }, 1000);
+  // 仅周期写浮窗文本，不该拖住进程退出（headless/一次性 CLI 会话用完即退）。
+  if (typeof timer.unref === 'function') timer.unref();
 
   ctx.on('dispose', () => {
     closed = true;

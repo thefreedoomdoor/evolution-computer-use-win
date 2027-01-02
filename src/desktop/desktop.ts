@@ -15,6 +15,7 @@ import { policyPerception } from '../policies.ts';
 import { diffControls, formatControlDelta, parseUiaElements, type ControlNode } from '../shared/delta.ts';
 import { errorText } from '../shared/faults.ts';
 import { watching } from './watching.ts';
+import { drawnMarks, formatGridHint, formatMarkIndex, formatMonitor, formatSomHint, formatVirtual, markCenter, mergeMarks, monitorForRect, ocrMarks, parseGrid, parseMonitors, parseOverlay, resolveCell, uiaMarks, type DrawnMark, type GridKind, type GridState, type Mark, type MarkInput, type MonitorInfo, type MonitorsAnswer, type Rect } from './marks.ts';
 
 export { STOPPED, type DesktopAction, type DesktopResult } from './turns.ts';
 
@@ -68,8 +69,8 @@ export const DESKTOP_KEYS = 'return、tab、escape、space、backspace、delete�
 /** `owner` is the window it belongs to (0 for a main window): dialogs and panels such as WeChat's Moments composer. */
 export interface Listed { hwnd: number; owner: number; pid: number; exe: string; title: string; minimized: boolean; width: number; height: number; elevated?: boolean }
 interface Window { hwnd: number; pid: number; app: string; exe?: string; title?: string }
-/** The last picture of the current window: how many window pixels one picture pixel is, and its size. */
-interface View { scale: number; width: number; height: number }
+/** The last picture of the current window: how many window pixels one picture pixel is, its size, and the client origin. */
+interface View { scale: number; width: number; height: number; left: number; top: number; clientWidth: number; clientHeight: number }
 /** One OCR word or line box, in the picture's pixels (the same space desktop click takes). */
 export interface OcrBox { text: string; x: number; y: number; w: number; h: number }
 export interface OcrLine extends OcrBox { words: OcrBox[] }
@@ -306,6 +307,12 @@ export function createDesktop(deps: {
    * only a mapping for reading; `click`/`type` always take FULL-image pixels, so the frame never shifts their target.
    */
   let zoomCursor: { Fx: number; Fy: number; Fw: number; Fh: number; width: number; height: number; level: number } | undefined;
+  /** Last SoM numbered marks, keyed by the window they were measured on (`window:<hwnd>`). */
+  let lastMarks: { target: string; marks: Mark[] } | undefined;
+  /** Last grid overlay, keyed to its frame in full-image pixels, for desktop(zoom, cell). */
+  let lastGrid: GridState | undefined;
+  /** The monitor the bound window was last seen on (recorded on visual overlay shots). */
+  let windowMonitor: { hwnd: number; monitor: MonitorInfo } | undefined;
   /** 报过 ELEVATED 的窗口（管理员权限）；inspect_window 据此给 session 路由建议。 */
   const elevatedWindows = new Set<number>();
 
@@ -373,6 +380,17 @@ export function createDesktop(deps: {
     if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw new Error(`x、y 要在截图里面（${view.width}×${view.height}）`);
     return { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
   }
+  /** Resolve desktop(click, mark: N) against the last SoM marks of this window: the mark's centre in full-image pixels. */
+  function markPoint(value: unknown): { x: number; y: number } {
+    const target = `window:${current().hwnd}`;
+    if (!lastMarks || lastMarks.target !== target) throw new Error('还没有编号标注：先 desktop shot overlay:"som" 看带编号的截图，再 click mark');
+    const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : NaN;
+    if (Number.isNaN(n)) throw new Error('mark 要给编号（数字，从 1 开始）');
+    const hit = lastMarks.marks.find(mark => mark.id === n);
+    if (!lastMarks.marks.length) throw new Error('这次 som 标注没有可点的编号（画面里没有可标注的控件或文字）；先 desktop shot overlay:"som" 重新标注，或直接按坐标点');
+    if (!hit) throw new Error(`没有编号 ${n} 的标注（这次标注共 ${lastMarks.marks.length} 个，编号 1..${lastMarks.marks.length}）；先 desktop shot overlay:"som" 重新标注`);
+    return markCenter(hit);
+  }
 
   /** A window that went away (closed, minimized, into the tray) is never pictured; the agent is told and opens it again. */
   async function visible(): Promise<{ open: Window; windows: Listed[] }> {
@@ -402,19 +420,31 @@ export function createDesktop(deps: {
     const what = [appeared.length ? `出现了${appeared.join('、')}` : '', gone.length ? `关掉了${gone.join('、')}` : ''].filter(Boolean).join('，');
     return `\n窗口变了：${what}（在上一次${acted.what}之后 ${((Date.now() - acted.at) / 1000).toFixed(1)} 秒内）。窗口是过一会儿才变的；存成操作时，用到它的那一步前面要加 wait，回放时步与步之间不停。`;
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }): Promise<{ data: Buffer; width: number; height: number; clientWidth: number; also: string; covered: boolean; foreground: boolean }> {
+  interface PictureExtra { overlay?: 'som' | 'grid'; marks?: DrawnMark[]; grid?: GridKind }
+  type Taken = { data: Buffer; width: number; height: number; clientWidth: number; clientHeight: number; left: number; top: number; also: string; covered: boolean; foreground: boolean };
+  const viewFrom = (taken: Pick<Taken, 'width' | 'height' | 'clientWidth' | 'clientHeight' | 'left' | 'top'>): View => ({
+    scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height,
+    left: taken.left, top: taken.top, clientWidth: taken.clientWidth, clientHeight: taken.clientHeight,
+  });
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }, extra?: PictureExtra): Promise<Taken> {
     const seen = await visible(), { hwnd } = seen.open;
     const file = join(tmpdir(), `evolution-cu-desktop-${process.pid}-${++shots}.png`);
     try {
-      const shot = await call('shot', { hwnd, file, edge: region ? ZOOM_EDGE : IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), also: changes(seen) + others(seen), covered: shot.covered === true, foreground: shot.foreground === true };
+      const shot = await call('shot', { hwnd, file, edge: region ? ZOOM_EDGE : IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1, ...(extra?.overlay ? { overlay: extra.overlay } : {}), ...(extra?.marks ? { marks: extra.marks } : {}), ...(extra?.grid ? { grid: extra.grid } : {}) });
+      const clientWidth = Number(shot.clientWidth), clientHeight = Number(shot.clientHeight ?? shot.clientWidth);
+      return {
+        data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth, clientHeight,
+        left: Number(shot.left ?? 0), top: Number(shot.top ?? 0), also: changes(seen) + others(seen), covered: shot.covered === true, foreground: shot.foreground === true,
+      };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
     const taken = await picture(undefined, mark);
-    view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height };
+    view = viewFrom(taken);
     // A fresh full shot is level 0: any progressive zoom the agent had goes back to the whole window.
     zoomCursor = undefined;
+    // A fresh plain shot has no grid drawn on it: an older grid's cell cannot be zoomed from this frame.
+    lastGrid = undefined;
     // Picture-diff: when the previous picture was taken after an action and this one is byte-identical, the action left
     // the window looking the same. That is a hint, not a failure — a click on a no-op or a slow repaint also does this.
     const hash = createHash('sha1').update(taken.data).digest('hex');
@@ -435,6 +465,82 @@ export function createDesktop(deps: {
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
     return { text: `${said}${current().app} 的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。${tiny}${doubt}${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
   }
+  /** Monitor topology and which monitor the bound window mostly sits on (visual overlay shots only; never on the default path). */
+  async function monitorSnapshot(hwnd: number): Promise<{ monitors?: MonitorsAnswer; monitor?: MonitorInfo }> {
+    let monitors: MonitorsAnswer | undefined;
+    try { monitors = parseMonitors(await call('monitors', {})); } catch { monitors = undefined; }
+    if (!monitors) return {};
+    let rect: Rect | undefined;
+    try {
+      const state = await call('winstate', { hwnd });
+      const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+      const w = num(state.width), h = num(state.height);
+      if (w > 0 && h > 0) rect = { x: num(state.left), y: num(state.top), w, h };
+    } catch { rect = undefined; }
+    return { monitors, monitor: rect ? monitorForRect(monitors, rect) : undefined };
+  }
+  /** window: visual overlay path (som/grid): mark the window's own picture and say what the overlay means. */
+  async function visualShot(overlay: 'som' | 'grid', grid: '12x8' | '8x6'): Promise<DesktopResult> {
+    const open = current();
+    const target = `window:${open.hwnd}`;
+    const snapshot = await monitorSnapshot(open.hwnd);
+    let monitorNote = '';
+    if (snapshot.monitor) {
+      windowMonitor = { hwnd: open.hwnd, monitor: snapshot.monitor };
+      monitorNote = `窗口所在${formatMonitor(snapshot.monitor)}${snapshot.monitors ? `（${formatVirtual(snapshot.monitors.virtual)}）` : ''}`;
+    }
+    if (overlay === 'grid') {
+      const taken = await picture(undefined, undefined, { overlay: 'grid', grid });
+      view = viewFrom(taken);
+      zoomCursor = undefined;
+      lastMarks = undefined;
+      lastGrid = { target, kind: grid, frame: { Fx: 0, Fy: 0, Fw: taken.width, Fh: taken.height, width: taken.width, height: taken.height } };
+      const lines = ['已叠加网格。', formatGridHint(grid)];
+      if (monitorNote) lines.push(monitorNote);
+      return { text: `${lines.join('\n')}\n${open.app} 的截图附在结果里（${taken.width}×${taken.height}）。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+    }
+    let page: OcrPage | undefined, ocrNote = '';
+    try { page = await ocrCapture(); }
+    catch (error) { ocrNote = `（OCR 不可用：${errorText(error)}；只标注了 UIA 控件）`; }
+    const base = await picture();
+    const baseView = viewFrom(base);
+    let uiaRaw: unknown;
+    try { uiaRaw = (await call('uia', { hwnd: open.hwnd, op: 'list', max: 500 })).uia; } catch { uiaRaw = undefined; }
+    const mapRect = (rect: Rect): Rect => {
+      const sx = baseView.clientWidth > 0 ? baseView.width / baseView.clientWidth : 1;
+      const sy = baseView.clientHeight > 0 ? baseView.height / baseView.clientHeight : 1;
+      return { x: (rect.x - baseView.left) * sx, y: (rect.y - baseView.top) * sy, w: rect.w * sx, h: rect.h * sy };
+    };
+    const uiaList: MarkInput[] = uiaRaw === undefined ? [] : uiaMarks(uiaRaw, mapRect, base.width, base.height);
+    const ocrList: MarkInput[] = page ? ocrMarks(page.lines, page.width, page.height, base.width, base.height) : [];
+    const marks = mergeMarks(uiaList, ocrList);
+    const taken = await picture(undefined, undefined, { overlay: 'som', marks: drawnMarks(marks) });
+    view = viewFrom(taken);
+    zoomCursor = undefined;
+    lastGrid = undefined;
+    lastMarks = { target, marks };
+    const lines = [`已叠加编号标注：${marks.length} 个。`, '标记索引（整图像素；括号里是框中心）：', formatMarkIndex(marks), formatSomHint(marks.length)];
+    if (monitorNote) lines.push(monitorNote);
+    if (ocrNote) lines.push(ocrNote);
+    return { text: `${lines.join('\n')}\n${open.app} 的截图附在结果里（${taken.width}×${taken.height}）。${taken.also}`, image: { data: taken.data, mediaType: 'image/png' } };
+  }
+  /** The shared zoom crop: a region already in full-image pixels, optionally with the 6x6 subgrid. */
+  async function zoomRegion(full: View, Fx: number, Fy: number, Fw: number, Fh: number, extra?: { grid?: GridKind; note?: string }): Promise<DesktopResult> {
+    if (Fw < MIN_REGION_PX || Fh < MIN_REGION_PX) throw new Error(`这块太小了（在整图上只有 ${Math.round(Fw)}×${Math.round(Fh)} 像素），看不清；给大一点的区域，或直接在整图上点。`);
+    const clientW = Math.round(full.width * full.scale), clientH = Math.round(full.height * full.scale);
+    const wx = Math.max(0, Math.min(clientW - 1, Math.round(Fx * full.scale)));
+    const wy = Math.max(0, Math.min(clientH - 1, Math.round(Fy * full.scale)));
+    const ww = Math.max(1, Math.min(clientW - wx, Math.round(Fw * full.scale)));
+    const wh = Math.max(1, Math.min(clientH - wy, Math.round(Fh * full.scale)));
+    const part = await picture({ x: wx, y: wy, w: ww, h: wh }, undefined, extra?.grid ? { overlay: 'grid', grid: extra.grid } : undefined);
+    if (part.width < MIN_ZOOM_IMAGE || part.height < MIN_ZOOM_IMAGE) throw new Error(`这块放大后只有 ${part.width}×${part.height} 像素，太糊了；给大一点的区域，或直接回整图点。`);
+    const level = (zoomCursor ? zoomCursor.level : 0) + 1;
+    zoomCursor = { Fx, Fy, Fw, Fh, width: part.width, height: part.height, level };
+    const fxi = Math.round(Fx), fyi = Math.round(Fy), fwi = Math.round(Fw), fhi = Math.round(Fh);
+    let text = `第 ${level} 级放大（整图 ${full.width}×${full.height}）。这块在整图上的左上角是 (${fxi},${fyi})，大小 ${fwi}×${fhi}；这张局部图 ${part.width}×${part.height}。要看这块里第 (px,py) 点对应整图哪里：整图 x = ${fxi} + px×${fwi}/${part.width}，整图 y = ${fyi} + py×${fhi}/${part.height}；再用 desktop click 传整图坐标。`;
+    if (extra?.note) text += `\n${extra.note}`;
+    return { text, image: { data: part.data, mediaType: 'image/png' } };
+  }
   /**
    * Fresh full-window picture for OCR: the same picture path as `shot` (same edge and scaling), then the helper's OCR
    * on that file. The file is removed after the helper answers; coordinates are in this picture's pixels.
@@ -452,11 +558,11 @@ export function createDesktop(deps: {
       }
       const answer = parseOcrAnswer(raw);
       if (answer.available !== true) throw ocrFailure(answer);
-      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth);
+      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth), clientHeight = Number(taken.clientHeight ?? taken.clientWidth);
       const width = answer.width > 0 ? answer.width : shotWidth;
       const height = answer.height > 0 ? answer.height : shotHeight;
       if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 && Number.isFinite(clientWidth)) {
-        view = { scale: clientWidth / width, width, height };
+        view = { scale: clientWidth / width, width, height, left: Number(taken.left ?? 0), top: Number(taken.top ?? 0), clientWidth, clientHeight };
         zoomCursor = undefined;
       }
       return { ...answer, width, height };
@@ -787,10 +893,16 @@ export function createDesktop(deps: {
         expectChange = false;
         return { text: ocrLayoutText(page.width, page.height, page.lines) };
       }
+      if (input.monitor !== undefined && input.monitor !== null && input.monitor !== '') {
+        throw new Error('monitor 只能用于 screen（全屏/前台/子会话）模式选择显示器；窗口模式用 desktop open 绑定窗口，截图永远是那个窗口的客户区，不能选显示器。');
+      }
+      const overlay = parseOverlay(input.overlay);
+      if (overlay !== 'none') return visualShot(overlay, overlay === 'grid' ? parseGrid(input.grid) : '12x8');
       return shot();
     },
     click: async input => {
-      const at = onWindow(input.x, input.y);
+      const target = input.mark !== undefined && input.mark !== null ? markPoint(input.mark) : { x: input.x, y: input.y };
+      const at = onWindow(target.x, target.y);
       await refuseRealInputOnly(current().hwnd, '点击');
       await call('click', { hwnd: current().hwnd, ...at, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at, input.quiet === true, input.observe);
@@ -996,6 +1108,14 @@ export function createDesktop(deps: {
     zoom: async input => {
       if (!view) throw new Error('还没看过这个窗口：先 desktop shot');
       const full = view, cur = zoomCursor;
+      if (input.cell !== undefined && input.cell !== null && input.cell !== '') {
+        const target = `window:${current().hwnd}`;
+        const resolved = resolveCell(input.cell, lastGrid, target);
+        if ((cur ? cur.level : 0) >= MAX_ZOOM_LEVEL) throw new Error(`已经放大到第 ${MAX_ZOOM_LEVEL} 级，再放大会糊；先 desktop shot 重新看整窗，或直接在整图上点。`);
+        const part = await zoomRegion(full, resolved.full.x, resolved.full.y, resolved.full.w, resolved.full.h, { grid: '6x6', note: resolved.hint });
+        if (zoomCursor) lastGrid = { target, kind: '6x6', frame: { Fx: zoomCursor.Fx, Fy: zoomCursor.Fy, Fw: zoomCursor.Fw, Fh: zoomCursor.Fh, width: zoomCursor.width, height: zoomCursor.height } };
+        return part;
+      }
       const imgW = cur ? cur.width : full.width, imgH = cur ? cur.height : full.height;
       const fx0 = cur ? cur.Fx : 0, fy0 = cur ? cur.Fy : 0;
       const fw0 = cur ? cur.Fw : full.width, fh0 = cur ? cur.Fh : full.height;
@@ -1009,21 +1129,7 @@ export function createDesktop(deps: {
       // Current frame pixels → full-image pixels.
       const perX = fw0 / imgW, perY = fh0 / imgH;
       const Fx = fx0 + x * perX, Fy = fy0 + y * perY, Fw = (x2 - x) * perX, Fh = (y2 - y) * perY;
-      if (Fw < MIN_REGION_PX || Fh < MIN_REGION_PX) throw new Error(`这块太小了（在整图上只有 ${Math.round(Fw)}×${Math.round(Fh)} 像素），看不清；给大一点的区域，或直接在整图上点。`);
-      // Full-image pixels → window (client) pixels, clamped to the window; that is the crop the helper enlarges.
-      const clientW = Math.round(full.width * full.scale), clientH = Math.round(full.height * full.scale);
-      const wx = Math.max(0, Math.min(clientW - 1, Math.round(Fx * full.scale)));
-      const wy = Math.max(0, Math.min(clientH - 1, Math.round(Fy * full.scale)));
-      const ww = Math.max(1, Math.min(clientW - wx, Math.round(Fw * full.scale)));
-      const wh = Math.max(1, Math.min(clientH - wy, Math.round(Fh * full.scale)));
-      const part = await picture({ x: wx, y: wy, w: ww, h: wh });
-      // 防过大：一帧太小就是更糊，不是更清楚——如实说明，不塞一张没用的图。
-      if (part.width < MIN_ZOOM_IMAGE || part.height < MIN_ZOOM_IMAGE) throw new Error(`这块放大后只有 ${part.width}×${part.height} 像素，太糊了；给大一点的区域，或直接回整图点。`);
-      const level = level0 + 1;
-      zoomCursor = { Fx, Fy, Fw, Fh, width: part.width, height: part.height, level };
-      const fxi = Math.round(Fx), fyi = Math.round(Fy), fwi = Math.round(Fw), fhi = Math.round(Fh);
-      const text = `第 ${level} 级放大（整图 ${full.width}×${full.height}）。这块在整图上的左上角是 (${fxi},${fyi})，大小 ${fwi}×${fhi}；这张局部图 ${part.width}×${part.height}。要看这块里第 (px,py) 点对应整图哪里：整图 x = ${fxi} + px×${fwi}/${part.width}，整图 y = ${fyi} + py×${fhi}/${part.height}；再用 desktop click 传整图坐标。`;
-      return { text, image: { data: part.data, mediaType: 'image/png' } };
+      return zoomRegion(full, Fx, Fy, Fw, Fh);
     },
     // Monitors: geometry, so the agent can reason about multi-screen layouts.
     displays: async () => {
@@ -1188,7 +1294,7 @@ export function createDesktop(deps: {
     /** 绑定窗口的实时几何（winstate）；没有绑定窗口或窗口失效时 undefined。 */
     winState,
     /** When the switch goes off: nothing the agent opened stays "current" for a later turn, and what the agent recorded is deleted. */
-    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; lastUia = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; recording.clear(); turns.reset(); },
+    reset(): void { window = undefined; view = undefined; known = undefined; acted = undefined; lastHash = undefined; lastUia = undefined; expectChange = false; baseline = undefined; openedThisTask.clear(); zoomCursor = undefined; lastMarks = undefined; lastGrid = undefined; windowMonitor = undefined; recording.clear(); turns.reset(); },
   };
 }
 export interface DesktopInput {
@@ -1217,6 +1323,16 @@ export interface DesktopInput {
   ocr?: boolean;
   /** 给 `click_text`：点第几个匹配（从 1 起，默认 1）。 */
   match?: number;
+  /** 仅 shot：叠加层 none（默认）｜som（可交互控件与 OCR 文字编号标注）｜grid（字母-数字网格）。 */
+  overlay?: string;
+  /** 仅 shot overlay=grid：网格规格 12x8（默认）或 8x6。 */
+  grid?: string;
+  /** 仅 click：点上一次 som 标注里的编号（1..N），代替 x、y。 */
+  mark?: number;
+  /** 仅 zoom：按上一次 grid 叠加的格子名（如 D4）放大该格。 */
+  cell?: string;
+  /** 仅 screen：选显示器 primary｜all｜显示器编号。 */
+  monitor?: string | number;
   /** For an action: skip the after-shot (and settle wait) for a burst of sure steps; take one desktop shot at the end. */
   quiet?: boolean;
   /** Observation mode hint (`none` skips waiting/shots; `delta`/`crop`/`full` select verbosity). Defaults to existing shot behavior. */

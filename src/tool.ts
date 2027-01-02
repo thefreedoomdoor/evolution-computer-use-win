@@ -1,7 +1,7 @@
 import type { Image } from './shared/image.ts';
 
-/** What a tool hands back: short text, and pictures in the order the agent should see them. */
-export interface ToolResult { text: string; images?: Image[] }
+/** What a tool hands back: short text, and pictures in the order the agent should see them; `trace` carries internal metadata for the audit/auto-distill hook (never shown to the model). */
+export interface ToolResult { text: string; images?: Image[]; trace?: Record<string, unknown> }
 export interface ToolContext { signal: AbortSignal }
 type ParamType = 'string' | 'number' | 'integer' | 'boolean' | 'object';
 export interface ParamSpec { type: ParamType; required?: boolean; description?: string }

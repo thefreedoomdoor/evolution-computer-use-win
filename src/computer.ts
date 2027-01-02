@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
@@ -8,6 +8,8 @@ import { createBrowser, type Browser } from './browser/browser.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
+import { distillAutoDraft, shouldAutoDistill, writeAutoDraftTo } from './procedures/distill.ts';
+import type { AuditRecord } from './trace/codec.ts';
 import { computerTools } from './tools.ts';
 import { taintTrackerFromEnv, type TaintTracker } from './procedures/taint.ts';
 import { HandoffController } from './procedures/handoff.ts';
@@ -1173,6 +1175,53 @@ export function createComputerUse(options: ComputerUseOptions) {
     } catch { /* 审计坏了也不能弄坏一次工具调用 */ }
   }
 
+  /**
+   * 自动蒸馏（v0.9.0）：按工具调用累积一条轻量轨迹，一次任务走通（≥3 个状态变更动作且最后一步成功）后
+   * 生成待审阅草稿落到 <dataDir>/procedures/_drafts/。只写草稿，绝不直接入库；任何失败都不影响工具调用。
+   */
+  const autoDistillTrace: AuditRecord[] = [];
+  const AUTO_DISTILL_TRACE_LIMIT = 200;
+  const AUTO_DISTILL_TOOLS = new Set(['page_open', 'page_click', 'page_type', 'page_press', 'page_scroll', 'page_eval', 'page_wait', 'page_batch', 'desktop', 'batch']);
+  /** 当前任务的那份草稿：任务进行中每多走通一步就原地更新，批准/丢弃或重新打开页面后新开轨迹。 */
+  let autoDistillDraftId: string | undefined;
+  let autoDistillDraftAt: Date | undefined;
+  function autoDistillRecord(name: string, args: Record<string, unknown>, ok: boolean, trace?: Record<string, unknown>): AuditRecord {
+    const action = name === 'desktop' && typeof args.action === 'string' ? args.action : toolPhrase(name, args);
+    const base: Record<string, unknown> = {
+      at: new Date().toISOString(), session: '', turn: 0,
+      tool: name, action,
+      app: '', exe: '', title: '',
+      x: null, y: null, x2: null, y2: null, double: false, right: false, key: '', modifiers: [], text: '', direction: '', seconds: 0,
+      ok, result: '', reason: '', shot: '',
+    };
+    const mode = name === 'desktop' || name === 'batch' ? (userForeground ? 'foreground' : desktopMode()) : undefined;
+    return { ...base, ...(mode && mode !== 'off' ? { mode } : {}), ...args, ...(trace ?? {}) } as unknown as AuditRecord;
+  }
+  function autoDistillAfterCall(name: string, args: Record<string, unknown>, ok: boolean, trace?: Record<string, unknown>): void {
+    if (!AUTO_DISTILL_TOOLS.has(name)) return;
+    try {
+      if (autoDistillDraftId) {
+        const draftPath = join(library.dir, '_drafts', autoDistillDraftId + '.json');
+        const reopened = name === 'page_open' || (name === 'desktop' && args.action === 'open');
+        if (!existsSync(draftPath) || reopened) {
+          autoDistillTrace.length = 0;
+          autoDistillDraftId = undefined;
+          autoDistillDraftAt = undefined;
+        }
+      }
+      autoDistillTrace.push(autoDistillRecord(name, args, ok, trace));
+      if (autoDistillTrace.length > AUTO_DISTILL_TRACE_LIMIT) autoDistillTrace.splice(0, autoDistillTrace.length - AUTO_DISTILL_TRACE_LIMIT);
+      const tainted = taint.dirty();
+      if (!shouldAutoDistill(autoDistillTrace, { tainted })) return;
+      const at = autoDistillDraftAt ?? new Date();
+      const draft = distillAutoDraft(autoDistillTrace, { tainted, now: at, ...(autoDistillDraftId ? { id: autoDistillDraftId } : {}) });
+      const file = writeAutoDraftTo(library.dir, draft);
+      autoDistillDraftId = draft.id;
+      autoDistillDraftAt = at;
+      options.log?.(`自动蒸馏：已生成/更新待审阅草稿 ${draft.id}（${file}）`);
+    } catch { /* 自动蒸馏坏了不能弄坏一次工具调用 */ }
+  }
+
   /** 用户主动 init：临时把桌面控制打开（不启动助手），这样桌面自测也有东西可测。 */
   async function init(opts: { full?: boolean; selftest?: boolean; allowNetwork?: boolean; sessionEnv?: boolean; scan?: InitOptions['scan']; selftestRun?: InitOptions['selftestRun'] } = {}): Promise<InitReport> {
     const was = desktopUse !== undefined;
@@ -1243,14 +1292,18 @@ export function createComputerUse(options: ComputerUseOptions) {
       let result: ToolResult;
       const startedAt = Date.now();
       try { result = isPageTool ? await runPageSerialized(runTool) : await runTool(); }
-      catch (error) {
-        const msg = errorText(error);
-        auditedTool(name, asked, false, msg, Date.now() - startedAt, error);
-        throw new Error(msg + asides(), { cause: error });
-      }
+     catch (error) {
+       const msg = errorText(error);
+       auditedTool(name, asked, false, msg, Date.now() - startedAt, error);
+        const failureTrace = (error as { trace?: unknown } | null)?.trace;
+        autoDistillAfterCall(name, asked, false, failureTrace && typeof failureTrace === 'object' && !Array.isArray(failureTrace) ? failureTrace as Record<string, unknown> : undefined);
+       throw new Error(msg + asides(), { cause: error });
+     }
       auditedTool(name, asked, true, result.text, Date.now() - startedAt);
+      autoDistillAfterCall(name, asked, true, result.trace);
       pushPipFromResult(name, asked, result);
-      return { ...result, text: result.text + asides() };
+      const { trace: _trace, ...clean } = result;
+      return { ...clean, text: result.text + asides() };
     },
     desktopOn: () => desktopUse !== undefined || sessionUse !== undefined,
     foregroundOn: () => userForeground,

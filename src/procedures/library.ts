@@ -15,7 +15,7 @@ const OWN_FILE = /^([^.]+)\.json$/;
 const MAX_GUIDE = 1000;
 const GUIDE_FILE = `${GUIDE_NAME}.md`;
 /** A folder counts as a category only if its name could have been saved as one. */
-const ENTRY_OK = (name: string) => name !== GUIDE_NAME && ENTRY_NAME.test(name);
+const ENTRY_OK = (name: string) => name !== GUIDE_NAME && name !== '_drafts' && ENTRY_NAME.test(name);
 /** Where run outcomes live, so "this operation keeps failing" survives a restart. Hidden, never a category. */
 const RUNS_FILE = '.runs.json';
 const MAX_RUN_NOTES = 500;

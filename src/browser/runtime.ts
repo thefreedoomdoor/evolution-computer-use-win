@@ -280,6 +280,12 @@ export function bundledLaunchArgs(profileDir: string, policy: BrowserRuntimePoli
   return args;
 }
 
+/** Windows CommandLineToArgvW quoting for the hidden helper's -ArgumentList string. */
+export function quoteWindowsArg(arg: string): string {
+  if (arg === '' || /[\s"]/.test(arg)) return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+  return arg;
+}
+
 function portFile(profileDir: string): string { return join(profileDir, 'DevToolsActivePort'); }
 function readPort(profileDir: string): number {
   try {
@@ -354,23 +360,66 @@ export async function launchBundledBrowser(binary: string, profileDir: string, o
   const headless = options.headless ?? policy.headless;
   const args = bundledLaunchArgs(profileDir, policy, { headless });
   let childError: Error | undefined;
-  const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: headless });
-  child.once('error', error => { childError = error; });
-  child.unref();
-  if (child.pid) { try { writeFileSync(join(profileDir, RUNTIME_PID_FILE), String(child.pid), 'utf8'); } catch { /* best effort */ } }
+  const pidPath = join(profileDir, RUNTIME_PID_FILE);
+  let directPid: number | undefined;
+  let helperExited = false;
+  let helperErrorFile = '';
+  // chrome-headless-shell.exe is a console-subsystem binary. On Windows 11 a detached spawn gives it its own
+  // *visible* console window even with `windowsHide: true` (libuv's hide flag does not suppress the new console),
+  // while a non-detached spawn avoids the window but dies with the host process. Headless launches therefore go
+  // through a hidden PowerShell helper: Start-Process -WindowStyle Hidden starts the browser detached with no
+  // console window at all. Headed chrome.exe is a GUI-subsystem binary and needs no helper.
+  if (process.platform === 'win32' && headless) {
+    const argline = args.map(quoteWindowsArg).join(' ');
+    helperErrorFile = join(profileDir, '.spawn-error.txt');
+    rmSync(pidPath, { force: true });
+    rmSync(helperErrorFile, { force: true });
+    const helper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(PACKAGE_ROOT, 'scripts', 'spawn-hidden.ps1')], {
+      stdio: 'ignore', windowsHide: true,
+      env: {
+        ...process.env,
+        EVOCU_SPAWN_BIN: binary,
+        EVOCU_SPAWN_ARG_LINE_B64: Buffer.from(argline, 'utf8').toString('base64'),
+        EVOCU_SPAWN_HIDDEN: '1',
+        EVOCU_SPAWN_PIDFILE: pidPath,
+        EVOCU_SPAWN_ERRFILE: helperErrorFile,
+      },
+    });
+    helper.once('error', error => { childError = error; });
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, Math.min(10_000, timeoutMs));
+      helper.once('exit', () => { clearTimeout(timer); helperExited = true; resolve(); });
+      helper.once('error', () => { clearTimeout(timer); resolve(); });
+    });
+  } else {
+    // chrome.exe / msedge.exe are GUI-subsystem binaries: detached + windowsHide keeps their own window visible
+    // and creates no console window.
+    const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', error => { childError = error; });
+    child.unref();
+    directPid = child.pid;
+    if (child.pid) { try { writeFileSync(pidPath, String(child.pid), 'utf8'); } catch { /* best effort */ } }
+  }
   const deadline = Date.now() + timeoutMs;
   let port = 0;
+  const readPid = (): number => { try { return Number(readFileSync(pidPath, 'utf8').trim()) || 0; } catch { return 0; } };
   const killSpawned = () => {
     killOwnedRuntime(profileDir);
-    if (child.pid && child.exitCode === null) {
-      try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 10_000 }); } catch { /* best effort */ }
+    const pid = readPid() || directPid || 0;
+    if (pid > 0) {
+      try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 10_000 }); } catch { /* best effort */ }
     }
   };
   while (Date.now() < deadline) {
     if (childError) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 启动失败：${childError.message}；修复：检查杀毒软件是否拦截，或运行 node scripts/fetch-chromium.mjs --verify。`); }
     port = readPort(profileDir);
     if (port) break;
-    if (child.exitCode !== null) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 提前退出（退出码 ${child.exitCode}）；修复：检查代理环境变量或杀毒软件拦截，必要时到设置页重装专用浏览器。`); }
+    if (helperExited && readPid() === 0) {
+      let detail = '';
+      try { detail = readFileSync(helperErrorFile, 'utf8').trim(); } catch { /* no helper error recorded */ }
+      killSpawned();
+      throw new BrowserRuntimeError('BROWSER_RUNTIME_START_FAILED', `内置 Chromium 启动失败：${detail || '启动助手没有交出浏览器进程号'}；修复：检查杀毒软件是否拦截，或运行 node scripts/fetch-chromium.mjs --verify。`);
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   if (!port) { killSpawned(); throw new BrowserRuntimeError('BROWSER_RUNTIME_START_TIMEOUT', `内置 Chromium 在 ${timeoutMs}ms 内没有打开调试端口；修复：检查本机端口/安全软件拦截，或关闭残留 chrome-headless-shell 进程后重试。`); }

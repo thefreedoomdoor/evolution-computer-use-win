@@ -10,11 +10,12 @@ import { createTurns, type DesktopResult } from './turns.ts';
 import { inspectWindow } from './inspect.ts';
 import { watching } from './watching.ts';
 import type { L3Authorizer, L3Target } from './l3.ts';
+import { drawnMarks, formatGridHint, formatMarkIndex, formatMonitor, formatSomHint, formatVirtual, markCenter, mergeMarks, ocrMarks, parseGrid, parseMonitors, parseOverlay, parseMonitorSpec, resolveCell, resolveMonitor, uiaMarks, type DrawnMark, type GridKind, type GridState, type Mark, type MarkInput, type MonitorsAnswer, type MonitorSpec, type Rect } from './marks.ts';
 
 export type Screen = ReturnType<typeof createScreen>;
 const SETTLE_MS = 400, APPEAR_MS = 10_000, WINDOWS_SHOWN = 30;
 /** The last picture of the screen: how many screen pixels one picture pixel is, its size, and where the screen starts. */
-interface View { scale: number; width: number; height: number; left: number; top: number }
+interface View { scale: number; width: number; height: number; left: number; top: number; clientWidth: number; clientHeight: number }
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** OCR failure/not-found wording shared with desktop.ts (same contract). */
 const OCR_NO_LANGUAGE_PACK_TEXT = 'OCR_NO_LANGUAGE_PACK：系统没有安装 OCR 语言包，读不了画面上的文字（装系统 OCR 语言包）：在 Windows「设置 → 时间和语言 → 语言」里添加中文或英文语言后重试。';
@@ -74,6 +75,12 @@ export function createScreen(deps: {
 }) {
   const settleMs = deps.settleMs ?? SETTLE_MS, appearMs = deps.appearMs ?? APPEAR_MS;
   let view: View | undefined, shots = 0, front: string | undefined, frontInfo: { exe?: string; title?: string } | undefined, frontHwnd: number | undefined;
+  /** Selected monitor (persisted until changed): undefined keeps the helper's whole-virtual-desktop default. */
+  let monitorSpec: MonitorSpec | undefined;
+  /** Stable key of the current screen view for lastMarks / lastGrid (`all` or `monitor:<id>`). */
+  let monitorKey = 'all';
+  let lastMarks: { target: string; marks: Mark[] } | undefined;
+  let lastGrid: GridState | undefined;
   const wrap = (driver: Pick<DesktopDriver, 'call'>) => (op: string, args: Record<string, unknown> = {}) => driver.call(op, args).catch((error: unknown) => {
     throw new Error(`没做成：${error instanceof Error ? error.message : String(error)}`);
   });
@@ -89,18 +96,71 @@ export function createScreen(deps: {
     const local = { x: Math.round(x * view.scale), y: Math.round(y * view.scale) };
     return { x: local.x + view.left, y: local.y + view.top, local };
   }
-  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }) {
+  /** Resolve desktop(click, mark: N) against the last SoM marks of this screen view: the mark's centre in full-image pixels. */
+  function markPoint(value: unknown): { x: number; y: number } {
+    const target = `screen:${monitorKey}`;
+    if (!lastMarks || lastMarks.target !== target) throw new Error('还没有编号标注：先 desktop shot overlay:"som" 看带编号的截图，再 click mark');
+    const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : NaN;
+    if (Number.isNaN(n)) throw new Error('mark 要给编号（数字，从 1 开始）');
+    const hit = lastMarks.marks.find(mark => mark.id === n);
+    if (!lastMarks.marks.length) throw new Error('这次 som 标注没有可点的编号（画面里没有可标注的控件或文字）；先 desktop shot overlay:"som" 重新标注，或直接按坐标点');
+    if (!hit) throw new Error(`没有编号 ${n} 的标注（这次标注共 ${lastMarks.marks.length} 个，编号 1..${lastMarks.marks.length}）；先 desktop shot overlay:"som" 重新标注`);
+    return markCenter(hit);
+  }
+  const monitorArg = (): string | undefined => {
+    if (monitorSpec === undefined) return undefined;
+    if (monitorSpec === 'all') return 'all';
+    if (monitorSpec === 'primary') return 'primary';
+    return String(monitorSpec);
+  };
+  interface MonitorContext { key: string; helperArg?: string; note: string }
+  /** Resolve the selected monitor against the helper's topology; undefined selection keeps the default (no extra call). */
+  async function monitorContext(): Promise<MonitorContext> {
+    if (monitorSpec === undefined) { monitorKey = 'all'; return { key: 'all', note: '' }; }
+    let answer: MonitorsAnswer | undefined;
+    try { answer = parseMonitors(await hands('monitors', {})); } catch { answer = undefined; }
+    const resolved = resolveMonitor(answer, monitorSpec);
+    monitorKey = resolved.key;
+    const helperArg = resolved.helperArg;
+    let note = '';
+    if (answer) {
+      if (monitorSpec === 'all') {
+        note = `显示器 ${answer.monitors.length} 块：${answer.monitors.map(formatMonitor).join('；')}；${formatVirtual(answer.virtual)}`;
+      } else {
+        const chosen = resolved.monitor ?? answer.monitors.find(entry => entry.primary);
+        note = `${chosen ? formatMonitor(chosen) : `显示器 ${helperArg ?? ''}`}；${formatVirtual(answer.virtual)}`;
+      }
+    }
+    return { key: resolved.key, ...(helperArg ? { helperArg } : {}), note };
+  }
+  async function picture(region?: { x: number; y: number; w: number; h: number }, mark?: { x: number; y: number }, extra?: { overlay?: 'som' | 'grid'; marks?: DrawnMark[]; grid?: GridKind; monitor?: string }) {
     const file = join(tmpdir(), `evolution-cu-screen-${process.pid}-${++shots}.png`);
+    const monitor = extra?.monitor ?? monitorArg();
     try {
-      const shot = await hands('screen', { file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1 });
-      return { data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth: Number(shot.clientWidth), left: Number(shot.left ?? 0), top: Number(shot.top ?? 0) };
+      const shot = await hands('screen', {
+        file, edge: IMAGE_EDGE, grow: region ? ZOOM_GROW : 1, ...(region ?? { x: 0, y: 0, w: 0, h: 0 }), markX: mark?.x ?? -1, markY: mark?.y ?? -1,
+        ...(monitor ? { monitor } : {}),
+        ...(extra?.overlay ? { overlay: extra.overlay } : {}),
+        ...(extra?.marks ? { marks: extra.marks } : {}),
+        ...(extra?.grid ? { grid: extra.grid } : {}),
+      });
+      const clientWidth = Number(shot.clientWidth);
+      return {
+        data: readFileSync(file), width: Number(shot.width), height: Number(shot.height), clientWidth,
+        clientHeight: Number(shot.clientHeight ?? shot.clientWidth), left: Number(shot.left ?? 0), top: Number(shot.top ?? 0),
+      };
     } finally { rmSync(file, { force: true }); }
   }
+  const viewFrom = (taken: { width: number; height: number; clientWidth: number; clientHeight: number; left: number; top: number }): View => ({
+    scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height,
+    left: taken.left, top: taken.top, clientWidth: taken.clientWidth, clientHeight: taken.clientHeight,
+  });
   /** Fresh whole-screen picture for OCR: the screenshot file stays until the helper answers, then is always removed. */
   async function ocrCapture(): Promise<OcrPage> {
     const file = join(tmpdir(), `evolution-cu-screen-${process.pid}-${++shots}.png`);
     try {
-      const taken = await hands('screen', { file, edge: IMAGE_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1 });
+      const monitor = monitorArg();
+      const taken = await hands('screen', { file, edge: IMAGE_EDGE, grow: 1, x: 0, y: 0, w: 0, h: 0, markX: -1, markY: -1, ...(monitor ? { monitor } : {}) });
       let raw: Record<string, unknown>;
       try { raw = await hands('ocr', { file }); }
       catch (error) {
@@ -109,20 +169,62 @@ export function createScreen(deps: {
       }
       const answer = parseOcrAnswer(raw);
       if (answer.available !== true) throw ocrFailure(answer);
-      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth);
+      const shotWidth = Number(taken.width), shotHeight = Number(taken.height), clientWidth = Number(taken.clientWidth), clientHeight = Number(taken.clientHeight ?? taken.clientWidth);
       const width = answer.width > 0 ? answer.width : shotWidth;
       const height = answer.height > 0 ? answer.height : shotHeight;
       if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 && Number.isFinite(clientWidth)) {
-        view = { scale: clientWidth / width, width, height, left: Number(taken.left ?? 0), top: Number(taken.top ?? 0) };
+        view = { scale: clientWidth / width, width, height, left: Number(taken.left ?? 0), top: Number(taken.top ?? 0), clientWidth, clientHeight };
       }
       return { ...answer, width, height };
     } finally { rmSync(file, { force: true }); }
   }
   async function shot(said = '', mark?: { x: number; y: number }): Promise<DesktopResult> {
-    const taken = await picture(undefined, mark);
+    const context = await monitorContext();
+    const taken = await picture(undefined, mark, context.helperArg ? { monitor: context.helperArg } : undefined);
     if (mark) said += '图上的红圈是刚才点到的地方，没点中就看偏了多少，改了再点。';
-    view = { scale: taken.clientWidth / taken.width, width: taken.width, height: taken.height, left: taken.left, top: taken.top };
-    return { text: `${said}整个屏幕的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。`, image: { data: taken.data, mediaType: 'image/png' } };
+    view = viewFrom(taken);
+    lastGrid = undefined;
+    const note = context.note ? `${context.note}\n` : '';
+    return { text: `${said}${note}整个屏幕的截图附在结果里（${taken.width}×${taken.height}）。按图上的像素用 desktop click 带 x、y；字太小就 desktop zoom。`, image: { data: taken.data, mediaType: 'image/png' } };
+  }
+  /** The screen's SoM/grid overlay path: a fresh capture drawn by the helper, plus the index or grid hint. */
+  async function visualShot(overlay: 'som' | 'grid', grid: '12x8' | '8x6'): Promise<DesktopResult> {
+    const context = await monitorContext();
+    const monitor = context.helperArg ? { monitor: context.helperArg } : {};
+    const target = `screen:${context.key}`;
+    if (overlay === 'grid') {
+      const taken = await picture(undefined, undefined, { ...monitor, overlay: 'grid', grid });
+      view = viewFrom(taken);
+      lastMarks = undefined;
+      lastGrid = { target, kind: grid, frame: { Fx: 0, Fy: 0, Fw: taken.width, Fh: taken.height, width: taken.width, height: taken.height } };
+      const lines = ['已叠加网格。', formatGridHint(grid)];
+      if (context.note) lines.push(context.note);
+      return { text: `${lines.join('\n')}\n整个屏幕的截图附在结果里（${taken.width}×${taken.height}）。`, image: { data: taken.data, mediaType: 'image/png' } };
+    }
+    let page: OcrPage | undefined, ocrNote = '';
+    try { page = await ocrCapture(); }
+    catch (error) { ocrNote = `（OCR 不可用：${(error instanceof Error ? error.message : String(error)).replace(/^没做成：/, '')}；只标注了 UIA 控件）`; }
+    const base = await picture(undefined, undefined, monitor);
+    let uiaRaw: unknown;
+    try {
+      const data = await eyes('windows');
+      const fg = Number(data.foreground ?? 0);
+      if (fg) uiaRaw = ((await eyes('uia', { hwnd: fg, op: 'list', max: 500 })) as Record<string, unknown>).uia;
+    } catch { uiaRaw = undefined; }
+    const sx = base.clientWidth > 0 ? base.width / base.clientWidth : 1;
+    const sy = base.clientHeight > 0 ? base.height / base.clientHeight : 1;
+    const mapRect = (rect: Rect): Rect => ({ x: (rect.x - base.left) * sx, y: (rect.y - base.top) * sy, w: rect.w * sx, h: rect.h * sy });
+    const uiaList: MarkInput[] = uiaRaw === undefined ? [] : uiaMarks(uiaRaw, mapRect, base.width, base.height);
+    const ocrList: MarkInput[] = page ? ocrMarks(page.lines, page.width, page.height, base.width, base.height) : [];
+    const marks = mergeMarks(uiaList, ocrList);
+    const taken = await picture(undefined, undefined, { ...monitor, overlay: 'som', marks: drawnMarks(marks) });
+    view = viewFrom(taken);
+    lastGrid = undefined;
+    lastMarks = { target, marks };
+    const lines = [`已叠加编号标注：${marks.length} 个。`, '标记索引（整图像素；括号里是框中心）：', formatMarkIndex(marks), formatSomHint(marks.length)];
+    if (context.note) lines.push(context.note);
+    if (ocrNote) lines.push(ocrNote);
+    return { text: `${lines.join('\n')}\n整个屏幕的截图附在结果里（${taken.width}×${taken.height}）。`, image: { data: taken.data, mediaType: 'image/png' } };
   }
   async function after(done: string, clicked?: { x: number; y: number }): Promise<DesktopResult> {
     await pause(settleMs);
@@ -245,6 +347,12 @@ export function createScreen(deps: {
         const page = await ocrCapture();
         return { text: ocrLayoutText(page.width, page.height, page.lines) };
       }
+      if (input.monitor !== undefined && input.monitor !== null && input.monitor !== '') {
+        monitorSpec = parseMonitorSpec(input.monitor);
+        lastMarks = undefined; lastGrid = undefined;
+      }
+      const overlay = parseOverlay(input.overlay);
+      if (overlay !== 'none') return visualShot(overlay, overlay === 'grid' ? parseGrid(input.grid) : '12x8');
       return shot();
     },
     close: () => closeWindow(),
@@ -280,7 +388,8 @@ export function createScreen(deps: {
       return after(`${note}${pressed('点击', input.hold)}`, at.local);
     },
     click: async input => {
-      const at = onScreen(input.x, input.y);
+      const target = input.mark !== undefined && input.mark !== null ? markPoint(input.mark) : { x: input.x, y: input.y };
+      const at = onScreen(target.x, target.y);
       await hands('rclick', { x: at.x, y: at.y, right: input.right === true, count: input.double ? 2 : 1, hold: holdMs(input.hold) });
       return after(pressed('点击', input.hold), at.local);
     },
@@ -315,6 +424,22 @@ export function createScreen(deps: {
       return after('已滚动。');
     },
     zoom: async input => {
+      if (input.cell !== undefined && input.cell !== null && input.cell !== '') {
+        if (!view) throw new Error('还没看过屏幕：先 desktop shot');
+        const target = `screen:${monitorKey}`;
+        const resolved = resolveCell(input.cell, lastGrid, target);
+        const fullView = view;
+        const bx = Math.max(0, Math.round(resolved.full.x * fullView.scale));
+        const by = Math.max(0, Math.round(resolved.full.y * fullView.scale));
+        const bw = Math.max(1, Math.round(resolved.full.w * fullView.scale));
+        const bh = Math.max(1, Math.round(resolved.full.h * fullView.scale));
+        const part = await picture({ x: bx, y: by, w: bw, h: bh }, undefined, { overlay: 'grid', grid: '6x6' });
+        lastMarks = undefined;
+        lastGrid = { target, kind: '6x6', frame: { Fx: resolved.full.x, Fy: resolved.full.y, Fw: resolved.full.w, Fh: resolved.full.h, width: part.width, height: part.height } };
+        const fxi = Math.round(resolved.full.x), fyi = Math.round(resolved.full.y), fwi = Math.round(resolved.full.w), fhi = Math.round(resolved.full.h);
+        const text = `格 ${resolved.ref.cell}：这块在整图上的左上角是 (${fxi},${fyi})，大小 ${fwi}×${fhi}；这张局部图 ${part.width}×${part.height}。要看这块里第 (px,py) 点对应整图哪里：整图 x = ${fxi} + px×${fwi}/${part.width}，整图 y = ${fyi} + py×${fhi}/${part.height}；再用 desktop click 传整图坐标。\n${resolved.hint}`;
+        return { text, image: { data: part.data, mediaType: 'image/png' } };
+      }
       const from = onScreen(input.x, input.y).local, to = onScreen(input.x2, input.y2).local;
       if (!(to.x > from.x && to.y > from.y)) throw new Error('zoom 要给左上角 x、y 和右下角 x2、y2（截图上的像素）');
       const part = await picture({ x: from.x, y: from.y, w: to.x - from.x, h: to.y - from.y });
@@ -350,6 +475,6 @@ export function createScreen(deps: {
     /** Every window on the desktop, so a policy can name one by its executable. */
     windows: async () => windows(),
     /** When foreground mode is turned off: what the agent saw and recorded goes with it. */
-    reset(): void { view = undefined; front = undefined; frontInfo = undefined; frontHwnd = undefined; recording.clear(); turns.reset(); },
+    reset(): void { view = undefined; front = undefined; frontInfo = undefined; frontHwnd = undefined; monitorSpec = undefined; monitorKey = 'all'; lastMarks = undefined; lastGrid = undefined; recording.clear(); turns.reset(); },
   };
 }

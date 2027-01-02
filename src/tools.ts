@@ -186,9 +186,20 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         return run(async p => { const text = await p.read(options); await markPageRead(p, 'page_read'); return text; }, true);
       } }),
     defineTool({ name: 'page_click', description: '点 page_read 给出的编号。', parameters: { ref: { type: 'integer', required: true }, reason: REASON },
-      execute: async args => { const target = ref(args.ref); return run(async p => { await p.click(target); return `已点击 [${args.ref}]，现在：${await where(p)}${dialogNote(p)}`; }); } }),
+      execute: async args => { const target = ref(args.ref); return run(async p => {
+        await p.click(target);
+        const text = `已点击 [${args.ref}]，现在：${await where(p)}${dialogNote(p)}`;
+        const anchor = p.takeAnchor?.();
+        return anchor ? { text, trace: { anchor } } : text;
+      }); } }),
     defineTool({ name: 'page_type', description: '在编号对应的输入框里输入文字（整段输入，中文也行），框里原有的内容会被替换；submit 为 true 时再按回车。', parameters: { ref: { type: 'integer', required: true }, text: { type: 'string', required: true }, submit: { type: 'boolean' }, reason: REASON },
-      execute: async args => { const target = ref(args.ref); return run(async p => { await p.type(target, args.text); if (args.submit) await p.press('Enter'); return `已输入，现在：${await where(p)}${dialogNote(p)}`; }); } }),
+      execute: async args => { const target = ref(args.ref); return run(async p => {
+        await p.type(target, args.text);
+        if (args.submit) await p.press('Enter');
+        const text = `已输入，现在：${await where(p)}${dialogNote(p)}`;
+        const anchor = p.takeAnchor?.();
+        return anchor ? { text, trace: { anchor } } : text;
+      }); } }),
     defineTool({ name: 'page_press', description: `按一个键：${PAGE_KEYS.join('、')}。`, parameters: { key: { type: 'string', required: true }, reason: REASON },
       execute: async ({ key }) => run(async p => { await p.press(key); return `已按 ${key}，现在：${await where(p)}${dialogNote(p)}`; }) }),
     defineTool({ name: 'page_scroll', description: '滚动一屏左右：direction 为 up 或 down；给 ref 就在那个元素上滚。', parameters: { direction: { type: 'string', required: true }, ref: { type: 'integer' }, reason: REASON },
@@ -208,8 +219,20 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           await p.wait({ text: text! }, seconds * 1000, signal); return `等到了「${text}」。`;
         }, true);
       } }),
-    defineTool({ name: 'page_shot', description: '截当前页面一张图；只在读文字看不明白时用，图片很占地方。', parameters: { reason: REASON },
-      execute: async () => { const data = await run(async p => { const shot = await p.shot(); await markPageRead(p, 'page_shot'); return shot; }, true); return { text: '这是专用浏览器当前页面的截图。', images: [{ data, mediaType: 'image/png' }] }; } }),
+    defineTool({ name: 'page_shot', description: '截当前页面一张图；只在读文字看不明白时用，图片很占地方。可选 overlay：none（默认）｜som（给可交互元素加 [ref] 编号标注，配合 page_click(ref)）｜grid（叠加 12×8 网格 A–L × 1–8，方便描述位置）。', parameters: { overlay: { type: 'string', description: '可选叠加层：none（默认）｜som（[ref] 编号，配合 page_click(ref)）｜grid（12×8 网格）' }, reason: REASON },
+      execute: async ({ overlay }) => {
+        const mode = typeof overlay === 'string' ? overlay.trim().toLowerCase() : 'none';
+        if (mode !== 'none' && mode !== 'som' && mode !== 'grid') throw new Error(`overlay 只能是 none、som 或 grid，收到：${overlay}`);
+        const out = await run(async p => {
+          if (mode !== 'none' && typeof p.shotOverlay === 'function') { const over = await p.shotOverlay({ overlay: mode }); await markPageRead(p, 'page_shot'); return { ...over, applied: true }; }
+          const shot = await p.shot(); await markPageRead(p, 'page_shot'); return { png: shot, text: '', applied: false };
+        }, true);
+        const base = out.applied && mode === 'som' ? '这是专用浏览器当前页面的截图（[] 内是编号，直接用 page_read 的 ref 或 page_click(ref)）。'
+          : out.applied && mode === 'grid' ? '这是专用浏览器当前页面的截图（叠加 12×8 网格：列 A–L，行 1–8）。'
+          : mode !== 'none' ? `这是专用浏览器当前页面的截图（当前页面来源不支持 ${mode} 叠加，已按原图返回；编号/网格未叠加）。`
+          : '这是专用浏览器当前页面的截图。';
+        return { text: out.text ? `${base}\n${out.text}` : base, images: [{ data: out.png, mediaType: 'image/png' }] };
+      } }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS 函数体（必须写 return 返回能转成 JSON 的值，不要传未调用的 () => ...），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },
       execute: async ({ script }) => {
         try { return await run(async p => { const text = cut(JSON.stringify(await p.evaluate(script, {})) ?? 'null', 2000); await markPageRead(p, 'page_eval'); return text; }); }
@@ -239,9 +262,14 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
         confirm: input.confirm === true,
         returnDelta: input.returnDelta !== false,
       });
-      if (!outcome.ok) throw new Error(outcome.text);
+      const trace = { batchAnchors: outcome.stepAnchors ?? [], batchStepOk: outcome.stepOk ?? [] };
+      if (!outcome.ok) {
+        const failure = new Error(outcome.text) as Error & { trace?: Record<string, unknown> };
+        failure.trace = trace;
+        throw failure;
+      }
       await markPageRead(p, 'page_batch');
-      return outcome.text;
+      return { text: outcome.text, trace };
     }) }),
   ];
   /** Best-effort fingerprint: when a desktop/screen operation's first step opens the program bound right now, record its exe/title. */
@@ -366,6 +394,11 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
       double: { type: 'boolean' }, right: { type: 'boolean' }, hold: { type: 'number' }, text: { type: 'string' }, stream: { type: 'boolean' }, submit: { type: 'boolean' }, key: { type: 'string' }, direction: { type: 'string' }, op: { type: 'string' }, ref: { type: 'string' }, value: { type: 'string' }, max: { type: 'number' }, quiet: { type: 'boolean' }, observe: { type: 'string', description: '观察模式：none（0 图仅返回结果）、delta（0 图返回控件/文字增量，open 时返回 UIA 列表并建基线）、crop、full' }, shot: { type: 'boolean' },
       hive: { type: 'string' }, name: { type: 'string' }, pid: { type: 'number' }, title: { type: 'string' },
       ocr: { type: 'boolean', description: '仅 shot：返回纯文本文字布局（OCR）而不是截图' }, match: { type: 'number', description: 'click_text：用第几个匹配（从 1 起，默认 1）' },
+      overlay: { type: 'string', description: '仅 shot：叠加层 none（默认）｜som（把可交互控件与 OCR 文字编号标注在截图上，配合 click 的 mark）｜grid（12×8 网格 A–L × 1–8，配合 zoom 的 cell）' },
+      grid: { type: 'string', description: '仅 shot + overlay grid：网格规格 12x8（默认，A–L × 1–8）或 8x6（A–H × 1–6）' },
+      mark: { type: 'number', description: '仅 click：点击上次 overlay:"som" 截图里编号为 N 的标记中心（替代 x、y）' },
+      cell: { type: 'string', description: '仅 zoom：放大上次 overlay:"grid" 截图里的格子（如 "D4"）到 4×，并叠加细分网格' },
+      monitor: { type: 'string', description: '仅整屏 shot（前台/子会话）：primary｜all（默认）｜显示器 id，选择要截的显示器' },
       seconds: { type: 'number' }, every: { type: 'number' }, from: { type: 'number' }, to: { type: 'number' }, at: { type: 'number' }, pause: { type: 'boolean' }, reason: REASON,
     }, execute: async (input, context) => {
       context.signal.throwIfAborted();

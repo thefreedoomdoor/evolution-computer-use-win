@@ -105,7 +105,9 @@ export async function launchBrowser(binary: string, profileDir: string, options:
   mkdirSync(profileDir, { recursive: true });
   rmSync(portFile(profileDir), { force: true });
   let failed: Error | undefined;
-  const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: policy.headless });
+  // Hide the console window even for a visible (headed) browser: Edge/Chrome is a console-subsystem binary too, and
+  // windowsHide only hides the console, never the browser's own windows.
+  const child = spawn(binary, args, { detached: true, stdio: 'ignore', windowsHide: true });
   let exitedAt = 0;
   child.once('error', error => { failed = error; });
   // Edge may hand the window to another process and exit, so an early exit only starts a short grace period.

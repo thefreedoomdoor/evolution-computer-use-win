@@ -5,7 +5,7 @@
  * from dsh-inner-browser-use's read.js (MIT, see NOTICE.md).
  */
 export const PAGE_LIB = String.raw`(() => {
-  const VERSION = 3;
+  const VERSION = 5;
   if (window.__evolutionCU && window.__evolutionCU.version === VERSION) return;
   const SELECTOR = 'a[href],button,input:not([type="hidden"]),select,textarea,summary,label[for],[contenteditable="true"],[tabindex]:not([tabindex="-1"]),[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="menuitem"],[role="option"],[role="textbox"],[role="searchbox"]';
   const refs = new Map(); const ids = new WeakMap(); let seq = Number(window.__evolutionCUBase) || 0;
@@ -108,6 +108,41 @@ export const PAGE_LIB = String.raw`(() => {
     }
     return parts.join('\n');
   };
+  const SOM_ATTR = 'data-evocu-som';
+  const GRID_ATTR = 'data-evocu-grid';
+  // The screenshot overlay is temporary: elements carrying these attributes are removed right after capture, and the
+  // fast-loop MutationObserver state is rolled back so the injected boxes neither dirty the cache nor bump its version.
+  const clearOverlay = () => {
+    for (const node of document.querySelectorAll('[' + SOM_ATTR + '],[' + GRID_ATTR + ']')) {
+      if (node.parentNode && node.parentNode.removeChild) node.parentNode.removeChild(node);
+      else if (node.remove) node.remove();
+    }
+    const fast = window.__evocuFast;
+    if (fast && fast.__evocuOverlayBackup) {
+      const backup = fast.__evocuOverlayBackup;
+      try { if (fast.observer && fast.observer.takeRecords) fast.observer.takeRecords(); } catch (e) { /* observer is best-effort */ }
+      fast.dirty = backup.dirty; fast.version = backup.version; fast.mutations = backup.mutations; fast.lastAt = backup.lastAt;
+      delete fast.__evocuOverlayBackup;
+    }
+  };
+  const stashObserver = () => {
+    const fast = window.__evocuFast;
+    if (fast && !fast.__evocuOverlayBackup) {
+      fast.__evocuOverlayBackup = { dirty: fast.dirty, version: fast.version, mutations: fast.mutations, lastAt: fast.lastAt };
+    }
+  };
+  const overlayHost = (attr) => {
+    const host = document.createElement('div');
+    host.setAttribute(attr, '');
+    host.setAttribute('aria-hidden', 'true');
+    const s = host.style;
+    s.position = 'fixed'; s.left = '0'; s.top = '0'; s.width = '100vw'; s.height = '100vh';
+    s.margin = '0'; s.padding = '0'; s.border = '0'; s.overflow = 'hidden';
+    s.zIndex = '2147483647'; s.pointerEvents = 'none'; s.boxSizing = 'border-box';
+    const parent = document.body || document.documentElement;
+    if (parent && parent.appendChild) parent.appendChild(host);
+    return host;
+  };
   window.__evolutionCU = {
     version: VERSION,
     snapshot(ref, budget) {
@@ -127,6 +162,12 @@ export const PAGE_LIB = String.raw`(() => {
     },
     focus(t) {
       const el = target(t, roots()); if (!el) return 'missing';
+      const tag = el.tagName;
+      if (tag === 'SELECT') return 'select';
+      const inputType = tag === 'INPUT' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+      const TEXT_INPUTS = ['text', 'search', 'email', 'url', 'tel', 'password', 'number', 'date', 'datetime-local', 'month', 'week', 'time'];
+      const canType = tag === 'TEXTAREA' || el.isContentEditable === true || (tag === 'INPUT' && TEXT_INPUTS.includes(inputType));
+      if (!canType) return 'unfocusable';
       el.scrollIntoView({ block: 'center', behavior: 'instant' }); el.focus();
       // An element inside a frame is the active element of that frame's document, not the top one.
       const active = el.ownerDocument.activeElement;
@@ -154,5 +195,76 @@ export const PAGE_LIB = String.raw`(() => {
         return row;
       });
     },
+    somOverlay() {
+      clearOverlay();
+      stashObserver();
+      const dpr = Number(window.devicePixelRatio) > 0 ? Number(window.devicePixelRatio) : 1;
+      const vw = Number(window.innerWidth) || document.documentElement.clientWidth || 0;
+      const vh = Number(window.innerHeight) || document.documentElement.clientHeight || 0;
+      const host = overlayHost(SOM_ATTR);
+      const marks = [];
+      for (const c of controls(null, roots())) {
+        if (!c.view) continue;
+        const el = refs.get(c.ref);
+        if (!el) continue;
+        let b;
+        try { b = el.getBoundingClientRect(); } catch (e) { continue; }
+        const o = viewportOffset(el);
+        const left = Math.max(0, b.left + o.x), top = Math.max(0, b.top + o.y);
+        const right = Math.min(vw, b.right + o.x), bottom = Math.min(vh, b.bottom + o.y);
+        const width = right - left, height = bottom - top;
+        if (!(width > 1 && height > 1)) continue;
+        const box = document.createElement('div');
+        box.setAttribute('data-evocu-som-box', String(c.ref));
+        const bs = box.style;
+        bs.position = 'fixed'; bs.left = left + 'px'; bs.top = top + 'px'; bs.width = width + 'px'; bs.height = height + 'px';
+        bs.border = '2px solid #e11d48'; bs.borderRadius = '2px'; bs.boxSizing = 'border-box'; bs.background = 'transparent'; bs.pointerEvents = 'none';
+        const tag = document.createElement('div');
+        tag.setAttribute('data-evocu-som-label', String(c.ref));
+        tag.textContent = '[' + c.ref + ']';
+        const ts = tag.style;
+        ts.position = 'absolute'; ts.left = '0'; ts.top = '0'; ts.padding = '1px 4px'; ts.background = '#e11d48'; ts.color = '#ffffff';
+        ts.font = 'bold 12px/14px sans-serif'; ts.whiteSpace = 'nowrap'; ts.pointerEvents = 'none';
+        box.appendChild(tag); host.appendChild(box);
+        marks.push({ ref: c.ref, role: c.role, name: c.name, x: left, y: top, w: width, h: height });
+      }
+      return { dpr, marks };
+    },
+    gridOverlay(cols, rows) {
+      clearOverlay();
+      stashObserver();
+      const nCols = Math.max(1, Math.trunc(Number(cols) || 0));
+      const nRows = Math.max(1, Math.trunc(Number(rows) || 0));
+      const host = overlayHost(GRID_ATTR);
+      const line = (left, top, width, height) => {
+        const d = document.createElement('div');
+        d.setAttribute('data-evocu-grid-line', '');
+        const s = d.style;
+        s.position = 'absolute'; s.left = left; s.top = top; s.width = width; s.height = height;
+        s.background = 'rgba(225,29,72,0.75)'; s.pointerEvents = 'none';
+        host.appendChild(d);
+      };
+      for (let i = 1; i < nCols; i++) line((i * 100 / nCols) + '%', '0', '2px', '100%');
+      for (let j = 1; j < nRows; j++) line('0', (j * 100 / nRows) + '%', '100%', '2px');
+      const label = (text, left, top, transform) => {
+        const d = document.createElement('div');
+        d.setAttribute('data-evocu-grid-label', text);
+        d.textContent = text;
+        const s = d.style;
+        s.position = 'absolute'; s.left = left; s.top = top; s.transform = transform;
+        s.padding = '1px 4px'; s.background = 'rgba(17,24,39,0.9)'; s.color = '#ffffff';
+        s.font = 'bold 12px/14px sans-serif'; s.pointerEvents = 'none'; s.whiteSpace = 'nowrap';
+        host.appendChild(d);
+      };
+      const columns = [];
+      for (let i = 0; i < nCols; i++) {
+        const ch = String.fromCharCode(65 + i);
+        columns.push(ch);
+        label(ch, ((i + 0.5) * 100 / nCols) + '%', '0', 'translateX(-50%)');
+      }
+      for (let j = 0; j < nRows; j++) label(String(j + 1), '0', ((j + 0.5) * 100 / nRows) + '%', 'translateY(-50%)');
+      return { cols: nCols, rows: nRows, columns };
+    },
+    clearOverlay,
   };
 })()`;

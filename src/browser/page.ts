@@ -7,8 +7,28 @@ import { isWebAddress, WEB_ONLY, type Anchor, type Condition, type ExtractSpec, 
 export interface Control { ref: number; role: string; name: string; view: boolean; value: string }
 interface Snapshot { url: string; title: string; controls: Control[]; text: string }
 export type Row = Record<string, string>;
+export type OverlayMode = 'none' | 'som' | 'grid';
+export type GridPreset = '12x8' | '8x6';
+export interface ShotOverlayOptions { overlay: OverlayMode; grid?: GridPreset }
+/** One element marked on a SoM screenshot; x/y/w/h are screenshot pixels (CSS rect × devicePixelRatio). */
+export interface OverlayMark { ref: number; role: string; name: string; x: number; y: number; w: number; h: number }
+export interface ShotOverlayResult { png: Buffer; text: string; marks?: OverlayMark[] }
 /** A JavaScript dialog (alert/confirm/prompt/beforeunload) that opened; the tool dismisses it so the page keeps working. */
 export interface DialogNote { type: string; message: string; accepted: boolean; prompt?: string }
+
+const GRID_PRESETS: Record<GridPreset, { cols: number; rows: number; text: string }> = {
+  '12x8': { cols: 12, rows: 8, text: '已叠加 12×8 网格（列 A–L，行 1–8）；用格子编号（如 D4）指出位置。' },
+  '8x6': { cols: 8, rows: 6, text: '已叠加 8×6 网格（列 A–H，行 1–6）；用格子编号（如 C3）指出位置。' },
+};
+
+/** The compact index that goes with a SoM screenshot: one `[ref] role name` line per mark. */
+export function formatSomIndex(marks: OverlayMark[]): string {
+  if (!marks.length) return '画面中没有可标注的可点元素；可先 page_read 查看页面。';
+  return [
+    `画面标注了 ${marks.length} 个可点元素；看编号用 page_click(ref) 点击（ref 即图中的 [编号]）：`,
+    ...marks.map(mark => `[${mark.ref}] ${mark.role} ${mark.name}`.trimEnd()),
+  ].join('\n');
+}
 
 /** Everything one tab can do; the procedure engine's `Driver` is the anchor-only part of it. */
 export interface Page {
@@ -28,9 +48,13 @@ export interface Page {
   extract(spec: ExtractSpec): Promise<Row[]>;
   evaluate(script: string, args: Record<string, unknown>): Promise<unknown>;
   shot(): Promise<Buffer>;
+  /** Screenshot plus a temporary SoM or coordinate-grid overlay; it is removed before this resolves, even on failure. */
+  shotOverlay?(options: ShotOverlayOptions): Promise<ShotOverlayResult>;
   bringToFront(): Promise<void>;
   /** JavaScript dialogs that opened since the last call; each was already dismissed so the page does not hang. */
   takeDialogs(): DialogNote[];
+  /** Semantic anchor of the element the last click/type targeted (from the last snapshot); consumed by the audit hook. */
+  takeAnchor?(): Anchor | undefined;
 }
 
 const UNINVOKED_FUNCTION_RE = /^(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/;
@@ -72,6 +96,8 @@ export function createPage(cdp: Cdp): Page {
   let highest = 0;
   /** The last full snapshot taken on the current page, used to compute compact semantic deltas. */
   let lastSnapshot: Snapshot | undefined;
+  /** Anchor of the element the last click/type targeted; the tool layer hands it to the audit/auto-distill hook. */
+  let lastAnchor: Anchor | undefined;
   /** Event-driven fast-loop cache keyed by document URL + MutationObserver version. */
   const fastState = new PageFastState<Snapshot>();
   /** The last brief() and the URL it was taken at: a step that did not navigate reuses it instead of re-walking the DOM. */
@@ -105,6 +131,19 @@ export function createPage(cdp: Cdp): Page {
     if ('missing' in data) throw missing({ ref: ref! });
     highest = data.controls.reduce((top, control) => Number.isSafeInteger(control.ref) && control.ref > top ? control.ref : top, highest);
     return data;
+  }
+  /** Anchor of a click/type target: the anchor itself, or role+name from the snapshot that numbered its ref. */
+  async function anchorFor(target: Target): Promise<Anchor | undefined> {
+    if ('anchor' in target) return { ...target.anchor };
+    let control = lastSnapshot?.controls.find(control => control.ref === target.ref);
+    if (!control) {
+      try { const fresh = await snapshot(); lastSnapshot = fresh; control = fresh.controls.find(control => control.ref === target.ref); } catch { return undefined; }
+    }
+    if (!control) return undefined;
+    const anchor: Anchor = {};
+    if (control.role) anchor.role = control.role;
+    if (control.name) anchor.name = control.name;
+    return anchor.role || anchor.name ? anchor : undefined;
   }
   async function pointOf(target: Target): Promise<{ x: number; y: number }> {
     const point = await call<{ x: number; y: number } | { covered: true; by: string } | null>(`window.__evolutionCU.point(${JSON.stringify(target)})`);
@@ -190,6 +229,7 @@ export function createPage(cdp: Cdp): Page {
     async location() { return await locationText(); },
     async click(target) {
       briefCache = undefined;
+      lastAnchor = await anchorFor(target);
       const { x, y } = await pointOf(target);
       await mouse('mouseMoved', x, y, { button: 'none', clickCount: 0 });
       await mouse('mousePressed', x, y, { buttons: 1 });
@@ -197,8 +237,10 @@ export function createPage(cdp: Cdp): Page {
     },
     async type(target, text) {
       briefCache = undefined;
-      const focused = await call<'ok' | 'missing' | 'unfocusable'>(`window.__evolutionCU.focus(${JSON.stringify(target)})`);
+      lastAnchor = await anchorFor(target);
+      const focused = await call<'ok' | 'missing' | 'unfocusable' | 'select'>(`window.__evolutionCU.focus(${JSON.stringify(target)})`);
       if (focused === 'missing') throw missing(target);
+      if (focused === 'select') throw new Error(`${describeTarget(target)} 是下拉框，不能直接输入文字；用 page_eval 设置值并触发 change（或先 page_click 再选择）`);
       if (focused === 'unfocusable') throw new Error(`${describeTarget(target)} 这个元素不能输入`);
       await cdp.send('Input.insertText', { text });
     },
@@ -239,7 +281,42 @@ export function createPage(cdp: Cdp): Page {
       return result.result.value ?? null;
     },
     async shot() { return Buffer.from((await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' })).data, 'base64'); },
+    async shotOverlay(options) {
+      const overlay = options?.overlay;
+      if (overlay !== 'none' && overlay !== 'som' && overlay !== 'grid') {
+        throw new Error(`不认识的叠加层 ${String(overlay)}，可用：none、som、grid`);
+      }
+      const capture = async () => Buffer.from((await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' })).data, 'base64');
+      if (overlay === 'none') return { png: await capture(), text: '' };
+
+      const presetName = options.grid ?? '12x8';
+      const preset = overlay === 'grid' && Object.hasOwn(GRID_PRESETS, presetName) ? GRID_PRESETS[presetName] : undefined;
+      if (overlay === 'grid' && !preset) throw new Error(`不认识的网格 ${String(presetName)}，可用：12x8、8x6`);
+
+      let marks: OverlayMark[] | undefined;
+      let text: string;
+      try {
+        if (overlay === 'som') {
+          const drawn = await call<{ dpr?: number; marks?: Array<{ ref: number; role: string; name: string; x: number; y: number; w: number; h: number }> }>('window.__evolutionCU.somOverlay()');
+          const dpr = Number(drawn?.dpr) > 0 ? Number(drawn.dpr) : 1;
+          marks = (Array.isArray(drawn?.marks) ? drawn.marks : []).map(mark => ({
+            ref: Number(mark.ref), role: String(mark.role ?? ''), name: String(mark.name ?? ''),
+            x: Math.round(Number(mark.x) * dpr), y: Math.round(Number(mark.y) * dpr),
+            w: Math.max(1, Math.round(Number(mark.w) * dpr)), h: Math.max(1, Math.round(Number(mark.h) * dpr)),
+          }));
+          text = formatSomIndex(marks);
+        } else {
+          await call(`window.__evolutionCU.gridOverlay(${preset!.cols}, ${preset!.rows})`);
+          text = preset!.text;
+        }
+        const png = await capture();
+        return marks ? { png, text, marks } : { png, text };
+      } finally {
+        try { await call('window.__evolutionCU.clearOverlay()'); } catch { /* the page navigated or closed during capture */ }
+      }
+    },
     async bringToFront() { await cdp.send('Page.bringToFront'); },
     takeDialogs() { return dialogs.splice(0, dialogs.length); },
+    takeAnchor() { const anchor = lastAnchor; lastAnchor = undefined; return anchor; },
   };
 }

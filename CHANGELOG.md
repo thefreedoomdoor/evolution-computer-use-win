@@ -2,6 +2,34 @@
 
 All notable changes to `evolution-computer-use-win` are documented in this file.
 
+## 0.9.0 (2027-01-01)
+
+### Added — 视觉定位 2.0（多屏 DPI + 本地 SoM/网格）
+- **多屏与 Per-Monitor DPI**（`src/desktop/win32.ps1`、`src/desktop/desktop.ts`、`src/desktop/screen.ts`、`src/tools.ts`）：helper 新增 `monitors` 动作，返回物理虚拟桌面拓扑（含负坐标副屏、主屏 ID 与每屏 DPI）；桌面/整屏 `shot` 支持 `monitor`（`primary` / `all` / 显示器 id）并透传虚拟桌面原点；`scripts/native/wcu-win32-netfx.dll` 与 manifest 同步重建。
+- **网页 SoM 标框与网格**（`src/browser/page.ts`、`src/browser/pageLib.ts`、`src/tools.ts`、`tests/pageOverlay.test.ts`）：`page_shot` 新增 `overlay: "none" | "som" | "grid"`（`grid` 支持 `8x6` / `12x8`）；截图前瞬时注入标注层并返回编号索引（`formatSomIndex`），截后清理并回滚 `MutationObserver` 快环状态，不污染缓存。
+- **桌面 SoM 标框、点击编号与格子放大**（`src/desktop/marks.ts`、`src/desktop/desktop.ts`、`src/desktop/screen.ts`、`src/desktop/win32.ps1`、`tests/desktopOverlay.test.ts`、`tests/desktopHelperOverlay.test.ts`、`tests/nativeLoader.test.ts`）：`desktop shot` 新增 `overlay: "som" | "grid"`、`grid: "12x8" | "8x6"`（整屏另有 `6x6` 细分）与 `monitor`；`click` 支持 `mark`（点 SoM 编号，走窗口缩放换算，未命中报明确错误）；`zoom` 支持 `cell`（如 `D4`，放大 4× 并叠加细分网格）；UIA 控件与 OCR 文本合并去重（UIA 优先）、按阅读顺序编号（上限 80）；整屏 `click`/`right click` 仍受 L3 授权门禁。
+
+### Added — Procedure 轻量控制流原语
+- **`ifExists` / `repeatUntil` / `onError`**（`src/procedures/format.ts`、`src/procedures/run.ts`、`tests/procedureControlFlow.test.ts`）：网页/桌面/mixed 流程均支持；`ifExists` 支持 `anchor` + 可选 `timeoutMs` + `then`/`else`；`repeatUntil` 必须显式 `maxIterations`（1..20）并在每轮后按 `stopWhen` 提前结束；`onError: "stop" | "skip" | "repair"`（默认 `stop`）。
+- **硬安全边界**：`repeatUntil` 内部禁止 `outward: true`；`outward: true` 步骤禁止 `skip`/`repair`；控制流嵌套最多 2 层；失败返回精确嵌套路径（如 `step[1].repeatUntil[iter=2].step[0]`）与修复现场包；仍参与 `.v<n>.json` 自动回退。
+
+### Added — 后台自动蒸馏与「操作审阅」草稿审批
+- **确定性蒸馏核心**（`src/procedures/distill.ts`、`tests/procedureDistill.test.ts`）：零 LLM 调用；`shouldAutoDistill` / `distillAutoDraft` / 草稿读写。一次任务包含 ≥3 个成功状态变更动作且最后一步成功时触发 5 步清洗：剔除失败重试与纯观测、折叠重复点击/被覆盖输入、锚点升级（网页 role/name/css 并过滤动态哈希 class；桌面 UIA/OCR 锚点，否则保留像素坐标与相对坐标/分辨率说明）、自动参数化（`{{arg_N}}` / `{{query}}`，保留 `examples` 实测值）、安全继承（`tainted` / `outward` / `pixel-only` / `foreground` / `script`）。
+- **自动触发钩子**（`src/computer.ts`、`src/tool.ts`、`src/browser/page.ts`、`src/tools.ts`、`tests/computerAutoDistill.test.ts`）：`call()` 按工具调用累积轻量轨迹（`ToolResult.trace` 内部元数据；`page_click` / `page_type` 的语义锚点取自 `Page.takeAnchor`），第 3 个成功状态动作后或每次走通时把草稿写入 `<proceduresDir>/_drafts/<id>.json`，清空已消费轨迹避免重复；最后一步失败或动作不足不触发；任何蒸馏失败都不影响工具调用；草稿绝不进入操作库或 `computer_use` 召回（`src/procedures/library.ts` 排除 `_drafts`）。
+- **审阅页草稿审批**（`plugin/lib/routes.js`、`plugin/lib/client.js`、`tests/pluginDistillReview.test.ts`）：新增 `GET /procedure-drafts`、`POST /procedure-drafts/approve`、`POST /procedure-drafts/discard`（路径穿越与 409 冲突防护）；设置页「操作审阅」新增「待批准流程草稿（自动蒸馏）」区块，展示步骤摘要、参数列表与风险标签，支持编辑名称/分类后批准入库或丢弃。
+
+### Fixed
+- **Windows 控制台窗口不再弹出**（`src/browser/runtime.ts`、`scripts/spawn-hidden.ps1`、`src/browser/edge.ts`、`tests/browserHeaded.test.ts`）：`chrome-headless-shell.exe` 是控制台子系统程序，Windows 11 上 `spawn(..., { detached: true, windowsHide: true })` 仍会为它创建**可见**控制台窗口；不加 `detached` 又会在宿主退出后被杀。headless 启动改由隐藏 PowerShell 助手 `scripts/spawn-hidden.ps1` 执行 `Start-Process -WindowStyle Hidden`（参数经 `quoteWindowsArg` 转义后 base64 传入命令行，PID 写回 `RUNTIME_PID_FILE`），实测无 `ConsoleWindowClass` 窗口、浏览器在父进程退出后仍存活且 `DevToolsActivePort` 正常；有头 `chrome.exe` / 系统浏览器（GUI 子系统）保持 `detached + windowsHide: true`，窗口可见且无控制台。
+- **真实 LLM 自动蒸馏修复**（2027-01-02；`src/browser/pageBatch.ts`、`src/tools.ts`、`src/procedures/distill.ts`、`src/computer.ts`、`src/browser/pageLib.ts`、`src/browser/page.ts`、`src/procedures/format.ts`、`src/procedures/run.ts`、`tests/computerAutoDistill.test.ts`、`tests/procedureDistill.test.ts`、`tests/computerPage.test.ts`、`tests/computerFormat.test.ts`）：`page_batch` 为每个子步骤回传解析后的语义锚点与成功标记（失败批次里的部分成功子步骤经错误 trace 进入轨迹），修复模型按 `ref` 数字操作时草稿丢步骤；`page_eval`/批内 `eval` 保留为可回放 `script` 步骤并强制 `script` 风险标记；`page_wait` 与批内 `wait/expect` 蒸馏为 Procedure `wait`（条件等待），页面 `wait` 扩展支持纯秒数盲等且批内盲等不再误当条件等待；同一任务内滚动更新同一份草稿直到批准/丢弃或重新 `open`，触发判定看最后一个状态变更动作成功；`page_type` 对 `<select>` 明确报错「是下拉框，不能直接输入文字；用 page_eval 设置值并触发 change」（此前会静默把文字灌进上一个输入框），蒸馏防御性丢弃 select 上的 type 步骤；新增 8 项回归测试。
+- **headless DSH CLI 轮次结束不退出**（`plugin/lib/activity.mjs`）：浮窗 1s 定时器加 `unref()`；VM 实测修复前 30s 仍挂起、修复后 5s 退出。
+
+### Verified
+- `npm run typecheck` 0、`npm run build` 0、`npm test` **1,349 项 / 1,347 通过 / 0 失败 / 2 skipped**、`git diff --check` 干净。
+- EvoCU-Bench Tool Layer（2027-01-01，Windows 宿主机，Node v24.21.0）：**9/9 PASS**，总耗时 12.7s，工具返回负载 24,873 字符 / 估算 6,222 tokens；T1 100/100（11 轮、0 图）；T5 mixed 回放 1,179ms；T6 回放 61ms vs 基线 788ms（-92%）；T7 双故障自愈 5 轮；T9 跨进程 `DESKTOP_BUSY` 与急停 63ms/13ms；零焦点抢占 / 零剪贴板变更 / 审计金丝雀零泄露。逐题结果见 `bench/evocu-bench/RESULTS.md`。
+- Win11 VM（VMware Workstation 17.0.2，Administrator，Node v24.22.3，源码部署 `C:\evocu-src-090c` + 复用插件内置 Chromium 运行时）：`npm test` **1,341 项 / 1,339 通过 / 0 失败 / 2 skipped**；实机脚本验证：`page_type`/`page_click` 自动锚点驱动后生成 `_drafts` 草稿（`{{arg_1}}`=hello，`tainted:false`）、`page_shot overlay:"som"` 标注 3 个元素并带图、`overlay:"grid"` 返回 12×8 网格提示、`procedure_save` + `procedure_run` 的 `ifExists` 控制流返回「完成。」；窗口枚举确认 headless 浏览器不再新增任何 `ConsoleWindowClass` 窗口、父进程退出后进程仍存活且端口文件就绪。
+- Win11 VM 双屏异构 DPI（2027-01-02，Virtual Display Driver MttVDD 模拟副屏）：主屏 150% 1920×1073 @(0,0)、副屏 100% 1920×1080 @(-1920,0)、虚拟桌面 3840×1080 origin (-1920,0)；`desktop click` 两屏落点误差均为 **0 px**（≤2 物理像素要求），SoM 标注 `click mark:1` 两屏落点误差均为 **0 px**，`overlay:"grid"` + `zoom cell:"D4"` 两屏正常；证据见 `docs/design/acceptance/v0.9.0-visual-grounding-auto-distill-2027-01-01.md` §2.4 与 `evidence/v0.9.0-2027-01-01-vm/`。
+- Win11 VM 真实 LLM 验收（2027-01-02，VM + 本机 magpie 网关 `group/cheap` + EvoCU-Bench 目标服务器）：T2 审批表单首次探索 9 次 LLM 调用 / 70,626 tokens / 34.8s 成功；自动蒸馏出 9 步 page 草稿（`_drafts`，`tainted`+`script` 风险）→ 真实 `POST /procedure-drafts/approve` 入库 `验收/审批表单提交` → 二次执行模型第 1 轮直接调 `procedure_run` 返回「完成。」（触发 LLM 1 次；工具层回放 1,248ms，零 LLM 直接回放 1,063ms），较首次探索 **下降 96.4%（≥70% 达标）**；证据见验收报告 §2.5 与 `evidence/v0.9.0-real-llm-2027-01-02/`。
+
 ## 0.8.1 (2027-01-01)
 
 ### Fixed

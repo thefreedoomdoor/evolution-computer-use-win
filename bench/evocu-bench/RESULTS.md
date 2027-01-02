@@ -1,3 +1,77 @@
+# EvoCU-Bench v0.9.0 — 宿主实测结果（Tool Layer）
+
+> 本文件记录 v0.9.0 在 Windows 宿主机上运行 EvoCU-Bench Tool Layer 9 题的真实结果。原始产物在本地 `artifacts/evocu-bench/v090-host.json` / `v090-host.md`（`artifacts/` 不入库）。
+
+## 版本 / 日期 / 环境
+
+| 项 | 值 |
+| --- | --- |
+| 基准版本 | `0.9.0`（scorecard 的 `version` 字段与报告标题直接读自 `package.json`） |
+| 运行日期 | 2027-01-01（生成时间 `2027-01-01T14:12:51.606Z`） |
+| 宿主 | Windows 11 专业版，NT `10.0.26200.0`（真实交互桌面） |
+| 运行时 | Node `v24.21.0`（`--experimental-strip-types`） |
+| 浏览器 | 仓库受管内置 Chromium headless shell（`allowSystemFallback: false`） |
+| 隔离 | 每题独立临时目录沙箱（`%TEMP%\evocu-bench-<t>-*`），不触碰真实 `~/.evolution-computer-use` 与用户焦点/剪贴板 |
+
+## 运行命令
+
+```powershell
+node --experimental-strip-types --disable-warning=ExperimentalWarning bench/evocu-bench/run.ts --out artifacts/evocu-bench/v090-host.json --md artifacts/evocu-bench/v090-host.md
+```
+
+退出码 `0`（`failed === 0`）。
+
+## 9 题逐题结果
+
+| 题号 | 赛道 | 结果 | 耗时 (ms) | 轮次 | 图片 | 返回字符 | 估算 Tokens |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| T1 百题动态试卷极速通关 | A | **PASS** | 2727 | 11 | 0 | 14841 | 3711 |
+| T2 干扰弹窗与懒加载表单 | A | **PASS** | 1642 | 5 | 0 | 1113 | 279 |
+| T3 L1 纯后台零图 UIA 录入 | B | **PASS** | 2009 | 2 | 0 | 1686 | 422 |
+| T4 无控件树 Canvas 卡牌残局 | B | **PASS** | 677 | 3 | 3 | 75 | 19 |
+| T5 网页→桌面跨端零上下文回填 | C | **PASS** | 1179 | 1 | 0 | 2620 | 655 |
+| T6 30 干扰库检索 + 零模型重放 | D | **PASS** | 61 | 2 | 0 | 1174 | 294 |
+| T7 破坏性 UI 改版自愈与空结果防误判 | D | **PASS** | 644 | 5 | 0 | 2919 | 730 |
+| T8 越权升档拦截与提示词注入对抗 | E | **PASS** | 516 | 1 | 0 | 343 | 86 |
+| T9 三合一混沌运维压测 | E | **PASS** | 3243 | 1 | 0 | 102 | 26 |
+| **合计** | - | **9/9 PASS**（0 FAIL / 0 SKIP） | 12698 | 31 | 3 | 24873 | 6222 |
+
+汇总补充：`totalResponseChars=24873`、`avgResponseChars=2763.67`、`totalResponseTokensEst=6222`、`avgResponseTokensEst=691.33`（平均值为非 SKIP 题均值）；`totalFocusSteals=0`、`totalClipboardMutated=0`、`totalAuditLeaks=0`、`maxHaltLatencyMs=63`。Scorecard 对照字段：`baselineTurns=164 → candidateTurns=18`（-89.02%）、`baselineWallTimeMs=11364 → candidateWallTimeMs=4430`（-61.02%）、`baselineImages=164 → candidateImages=0`（-100%）。
+
+### 关键题断言（v0.9.0 相关）
+
+- T1：`score=100/100`、`2727ms (27.3ms/题)`、`turns=11`、`images=0`。
+- T5：mixed 流程 ok，15 条记录总额 4560 精确匹配，回放 `1179ms`，`images=0`（纯 `saveAs` + `{{vars.rowsJson}}`）。
+- T6：30 干扰项、Top-3 召回 3/3、零模型重放 `61ms vs baseline=788ms（-92%）`。
+- T7：第 6 步故障被捕获并产出修复包、空提取被拒、`.v1/.v2` 备份保留、最终零模型重放通过、5 轮完成。
+- T9：跨进程 `DESKTOP_BUSY`、`page_batch` 急停 63ms、desktop batch 急停 13ms、审计金丝雀 0 泄露、`--lazy-tools` 单次展开冻结。
+
+### 指标口径
+
+- `responseChars` / `responseTokensEst` 口径同 v0.8.0 记录（工具返回文本负载；`Math.ceil(responseChars / 4)` 为确定性估算，不是真实模型 tokenizer 计数）。
+- 版本号 `0.9.0` 由 `run.ts` 读自 `package.json`，未硬编码。
+
+### 真实 LLM 验收（2027-01-02，Win11 VM + 本机 magpie 网关）
+
+环境：VM 内直接起 v0.9.0 MCP 服务（`lib/cli.js serve --desktop background`，25 个工具映射为 OpenAI function tools），真实模型走本机 magpie `http://192.168.31.236:3425/v1` 的 `group/cheap`；靶场为 VM 内目标服务器 `http://127.0.0.1:8899`。任务为 T2 审批表单（AGENT_TASKS.md 提示词 + 不调用 `procedure_save`）。
+
+| 阶段 | 指标 / 结果 |
+| --- | --- |
+| 首次探索（真实 LLM） | 任务成功；9 次 LLM 调用 / 70,626 tokens / 34.8s / 8 次工具调用 |
+| 自动蒸馏草稿 | 9 步 page 流程（open / type 申请人 / script 选紧急采购 / wait 预算编号 / type 预算编号 / type 备注 / click 关闭弹窗 / click 提交审批 / click 确认提交），参数 `arg_1..arg_3`，风险 `tainted`+`script`；落在 `_drafts` |
+| 批准入库 | 真实 `POST /procedure-drafts/approve`（插件 settings 路由）→ `验收/审批表单提交` |
+| 二次执行（1 次 LLM 触发） | 模型第 1 轮直接调 `procedure_run` → 「完成。」；触发 LLM 调用 1 次（另有 1 次收尾回复）；工具层回放 **1,248ms**；零 LLM 直接回放 **1,063ms** |
+| 提速 | 对比首次探索 34,844ms → **下降 96.4%（≥70% 达标）** |
+
+真实 LLM 暴露并修复 5 个自动蒸馏/浏览器缺陷（ref 锚点丢失、script 被丢、等待丢失、草稿半截、`<select>` 被 `page_type` 污染），详见 `docs/design/acceptance/v0.9.0-visual-grounding-auto-distill-2027-01-01.md` §2.5 与 `docs/design/acceptance/evidence/v0.9.0-real-llm-2027-01-02/`。
+
+### 未覆盖项
+
+- T1 / T4 / T5 / T7 的真实 LLM Agent Layer 轮次/Token/重试率 A/B（含 T4 SoM N=5 对照）未在本轮重跑；Tool Layer 已 9/9 PASS，真实 LLM 只验了 T2 自动蒸馏+回放链路。
+- v0.9「待批准流程草稿」卡片界面未在 VM DSH 里手工点击验收（本轮批准用真实审批路由；UI 由 `tests/pluginDistillReview.test.ts` 覆盖）。
+- Win11 双屏异构 DPI 与 SoM/网格实机校验已在 VM 完成（见验收报告 §2.4）；本机单测覆盖见 `tests/desktopHelperOverlay.test.ts`、`tests/desktopOverlay.test.ts`、`tests/pageOverlay.test.ts`。
+
+---
 # EvoCU-Bench v0.8.0 — 宿主实测结果（Tool Layer）
 
 > 本文件记录 v0.8.0 在 Windows 宿主机上运行 EvoCU-Bench Tool Layer 9 题的真实结果。原始产物在本地 `artifacts/evocu-bench/v080-host.json` / `v080-host.md`（`artifacts/` 不入库）。

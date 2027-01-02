@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,7 @@ import {
   readBrowserRuntimeModeFile,
   writeBrowserHeadedPref,
 } from '../src/browser/headed.ts';
-import { bundledLaunchArgs } from '../src/browser/runtime.ts';
+import { bundledLaunchArgs, quoteWindowsArg } from '../src/browser/runtime.ts';
 import { createComputerUse } from '../src/computer.ts';
 import { createMainDesktopSign } from '../src/desktop/sessionBanner.ts';
 import { Faults } from '../src/shared/faults.ts';
@@ -318,6 +318,30 @@ test('setOverlayActive keeps the top capsule shown alongside thought/audit overl
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(events.at(-1), { show: false, app: undefined });
   computer.stop();
+});
+
+test('headless browser launches go through the hidden PowerShell helper; headed and system launches hide the console', () => {
+  const runtime = readFileSync(new URL('../src/browser/runtime.ts', import.meta.url), 'utf8');
+  assert.equal(runtime.includes("detached: true, stdio: 'ignore', windowsHide: true"), true);
+  assert.equal(runtime.includes('windowsHide: headless'), false, 'runtime 不应按 headless 决定隐藏控制台');
+  assert.equal(runtime.includes('spawn-hidden.ps1'), true, 'headless 走隐藏启动助手');
+  assert.equal(runtime.includes('EVOCU_SPAWN_HIDDEN'), true, 'headless 请求隐藏控制台窗口');
+  assert.equal(runtime.includes('EVOCU_SPAWN_ARG_LINE_B64'), true, '参数经 base64 命令行传给助手');
+  const edge = readFileSync(new URL('../src/browser/edge.ts', import.meta.url), 'utf8');
+  assert.equal(edge.includes("detached: true, stdio: 'ignore', windowsHide: true"), true);
+  assert.equal(edge.includes('windowsHide: policy.headless'), false);
+  const helper = readFileSync(new URL('../scripts/spawn-hidden.ps1', import.meta.url), 'utf8');
+  assert.equal(helper.includes('Start-Process'), true);
+  assert.equal(helper.includes('WindowStyle'), true, '助手以隐藏窗口启动浏览器');
+  assert.equal(helper.includes('EVOCU_SPAWN_PIDFILE'), true, '助手把浏览器 PID 写回文件');
+});
+
+test('quoteWindowsArg quotes only arguments that need it', () => {
+  assert.equal(quoteWindowsArg('--no-first-run'), '--no-first-run');
+  assert.equal(quoteWindowsArg('--user-data-dir=C:\\profile'), '--user-data-dir=C:\\profile');
+  assert.equal(quoteWindowsArg('--user-data-dir=C:\\a b\\c'), '"--user-data-dir=C:\\a b\\c"');
+  assert.equal(quoteWindowsArg('a "b" c'), '"a \\"b\\" c"');
+  assert.equal(quoteWindowsArg('C:\\dir\\'), 'C:\\dir\\');
 });
 
 test('fetch-chromium-headed.mjs prints help and refuses unsafe short dest', () => {

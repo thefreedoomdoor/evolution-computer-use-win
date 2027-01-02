@@ -1643,6 +1643,11 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
 
   // ---------------- v0.8: 操作草稿审阅 / 人工盲接管 / 浏览器来源与只读桥接 / 冲突检测 ----------------
   const proceduresDir = join(dataDir, 'procedures');
+  const AUTO_DRAFT_DIR = '_drafts';
+  const PROCEDURE_ENTRY_NAME = /^[\p{L}\p{N}_-]{1,40}$/u;
+  const PROCEDURE_GUIDE_NAME = '目录';
+  const PROCEDURE_UNSORTED = '未分类';
+  const AUTO_DRAFT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
   const HANDOFF_FILE = join(dataDir, 'handoff.json');
   const HANDOFF_CONTROL_FILE = join(dataDir, 'handoff-control.json');
 
@@ -1660,7 +1665,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     const ls = (dir) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
     const isOwn = (name) => name.endsWith('.json') && !name.startsWith('.') && !/\.v\d+\.json$/.test(name);
     const root = ls(proceduresDir);
-    for (const dir of root.filter(entry => entry.isDirectory())) {
+    for (const dir of root.filter(entry => entry.isDirectory() && entry.name !== AUTO_DRAFT_DIR)) {
       for (const file of ls(join(proceduresDir, dir.name))) {
         if (file.isFile() && isOwn(file.name)) out.push({ category: dir.name, name: file.name.slice(0, -5), folder: join(proceduresDir, dir.name), file: join(proceduresDir, dir.name, file.name), path: `${dir.name}/${file.name.slice(0, -5)}` });
       }
@@ -1779,6 +1784,108 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     }
     if (restored === null) unlinkSync(entry.file);
     writeJson(res, 200, { ok: true, path: entry.path, restored, message: restored === null ? `已拒绝并删除 ${entry.path}（没有旧版本可恢复）。` : `已拒绝 ${entry.path}，已恢复第 ${restored} 版。`, drafts: listDraftProcedures() });
+  }
+
+  // ---------------- v0.9: 自动蒸馏流程草稿（<proceduresDir>/_drafts/<id>.json）待人工批准入库 ----------------
+  function autoDraftsDir() { return join(proceduresDir, AUTO_DRAFT_DIR); }
+  function autoDraftIdValid(id) {
+    return typeof id === 'string' && AUTO_DRAFT_ID.test(id) && !id.includes('..') && !id.includes('/') && !id.includes('\\') && basename(id) === id;
+  }
+  function autoDraftPath(id) { return join(autoDraftsDir(), id + '.json'); }
+  function isOwnAutoDraftFile(name) { return name.endsWith('.json') && !name.startsWith('.') && !/\.v\d+\.json$/.test(name); }
+  function plainRecord(value) { return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
+  function readAutoDraft(id) {
+    const obj = readJsonIfAny(autoDraftPath(id));
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : undefined;
+  }
+  function listAutoDrafts() {
+    const dir = autoDraftsDir();
+    let names = [];
+    try { names = readdirSync(dir).filter(isOwnAutoDraftFile); } catch { return []; }
+    const drafts = [];
+    for (const name of names) {
+      const obj = readJsonIfAny(join(dir, name));
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.draft !== true) continue;
+      const examples = {};
+      for (const [key, value] of Object.entries(plainRecord(obj.examples))) if (typeof value === 'string') examples[key] = value;
+      drafts.push({
+        id: name.slice(0, -5),
+        name: typeof obj.name === 'string' ? obj.name : '',
+        category: typeof obj.category === 'string' && obj.category.trim() ? obj.category.trim() : PROCEDURE_UNSORTED,
+        where: typeof obj.where === 'string' && obj.where.trim() ? obj.where.trim() : 'page',
+        description: typeof obj.description === 'string' ? obj.description : '',
+        stepCount: Array.isArray(obj.steps) ? obj.steps.length : 0,
+        params: plainRecord(obj.params),
+        riskFlags: Array.isArray(obj.riskFlags) ? obj.riskFlags.filter(flag => typeof flag === 'string') : [],
+        tainted: obj.tainted === true,
+        createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+        examples,
+      });
+    }
+    drafts.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') || a.id.localeCompare(b.id));
+    return drafts;
+  }
+  async function procedureDraftsRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    writeJson(res, 200, { ok: true, drafts: listAutoDrafts() });
+  }
+  async function readDraftPayload(req, res) {
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return undefined; }
+    return body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+  }
+  async function procedureDraftApproveRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const payload = await readDraftPayload(req, res);
+    if (payload === undefined) return;
+    const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+    if (!id) { writeJson(res, 400, { ok: false, message: '缺少草稿编号。' }); return; }
+    if (!autoDraftIdValid(id)) { writeJson(res, 400, { ok: false, message: '草稿编号不合法。' }); return; }
+    const draft = readAutoDraft(id);
+    if (!draft) { writeJson(res, 404, { ok: false, message: `没有 ${id} 这个流程草稿。` }); return; }
+    if (draft.draft !== true) { writeJson(res, 400, { ok: false, message: '这个文件不是待批准的流程草稿。' }); return; }
+    const rawName = payload.name !== undefined ? payload.name : draft.name;
+    if (typeof rawName !== 'string' || rawName.trim() === '') { writeJson(res, 400, { ok: false, message: '名称不能为空。' }); return; }
+    const name = rawName.trim();
+    if (!PROCEDURE_ENTRY_NAME.test(name) || name === PROCEDURE_GUIDE_NAME) { writeJson(res, 400, { ok: false, message: '名称只能用文字、数字、下划线和连字符，1 到 40 个字，不能是「目录」。' }); return; }
+    const fallbackCategory = typeof draft.category === 'string' && draft.category.trim() ? draft.category : PROCEDURE_UNSORTED;
+    const rawCategory = payload.category !== undefined ? payload.category : fallbackCategory;
+    if (typeof rawCategory !== 'string' || rawCategory.trim() === '') { writeJson(res, 400, { ok: false, message: '分类不能为空。' }); return; }
+    const category = rawCategory.trim();
+    if (!PROCEDURE_ENTRY_NAME.test(category) || category === PROCEDURE_GUIDE_NAME || category === AUTO_DRAFT_DIR) { writeJson(res, 400, { ok: false, message: '分类只能用文字、数字、下划线和连字符，1 到 40 个字，不能是「目录」或「_drafts」。' }); return; }
+    const rawDescription = payload.description !== undefined ? payload.description : draft.description;
+    const description = typeof rawDescription === 'string' ? rawDescription.trim() : '';
+    const steps = draft.steps;
+    if (!Array.isArray(steps) || steps.length < 1 || steps.length > 40) { writeJson(res, 400, { ok: false, message: '草稿的步骤为空或超过 40 步，不能入库。' }); return; }
+    const rawWhere = typeof draft.where === 'string' ? draft.where.trim() : '';
+    if (rawWhere && rawWhere !== 'page' && !['desktop', 'screen', 'session', 'mixed'].includes(rawWhere)) { writeJson(res, 400, { ok: false, message: '草稿的 where 不合法，不能入库。' }); return; }
+    const target = join(proceduresDir, category, name + '.json');
+    if (existsSync(target)) { writeJson(res, 409, { ok: false, message: `已经有一个叫 ${category}/${name} 的操作了，换个名字或分类再试。` }); return; }
+    const approved = { name, category, description, params: plainRecord(draft.params), ...(rawWhere && rawWhere !== 'page' ? { where: rawWhere } : {}), steps };
+    try {
+      atomicJson(target, approved);
+      unlinkSync(autoDraftPath(id));
+    } catch (error) {
+      writeJson(res, 500, { ok: false, message: '批准流程草稿失败：' + messageOf(error) });
+      return;
+    }
+    const path = `${category}/${name}`;
+    writeJson(res, 200, { ok: true, path, message: `已批准 ${path} 并入库，现在可以用 procedure_run 跑了。`, drafts: listAutoDrafts() });
+  }
+  async function procedureDraftDiscardRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const payload = await readDraftPayload(req, res);
+    if (payload === undefined) return;
+    const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+    if (!id) { writeJson(res, 400, { ok: false, message: '缺少草稿编号。' }); return; }
+    if (!autoDraftIdValid(id)) { writeJson(res, 400, { ok: false, message: '草稿编号不合法。' }); return; }
+    const file = autoDraftPath(id);
+    if (!existsSync(file)) { writeJson(res, 404, { ok: false, message: `没有 ${id} 这个流程草稿。` }); return; }
+    try { unlinkSync(file); } catch (error) { writeJson(res, 500, { ok: false, message: '丢弃流程草稿失败：' + messageOf(error) }); return; }
+    writeJson(res, 200, { ok: true, id, message: `已丢弃流程草稿 ${id}。`, drafts: listAutoDrafts() });
   }
 
   function readHandoffState() {
@@ -1967,6 +2074,9 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       { path: '/procedures/drafts', handler: guarded(proceduresDraftsRoute) },
       { path: '/procedures/approve', handler: guarded(proceduresApproveRoute) },
       { path: '/procedures/reject', handler: guarded(proceduresRejectRoute) },
+      { path: '/procedure-drafts', handler: guarded(procedureDraftsRoute) },
+      { path: '/procedure-drafts/approve', handler: guarded(procedureDraftApproveRoute) },
+      { path: '/procedure-drafts/discard', handler: guarded(procedureDraftDiscardRoute) },
       { path: '/handoff', handler: guarded(handoffRoute) },
       { path: '/handoff/continue', handler: guarded(handoffContinueRoute) },
       { path: '/handoff/cancel', handler: guarded(handoffCancelRoute) },
