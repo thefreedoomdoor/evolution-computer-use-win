@@ -235,3 +235,15 @@ test('a trailing failed expect does not block the draft when the last state acti
   const draft = distillAutoDraft(records as any);
   assert.deepEqual(draft.steps[draft.steps.length - 1], { click: { role: 'button', name: '提交' } });
 });
+
+test('desktop open by path distills to path instead of {"open":"open"}, and bare verb without target is dropped', () => {
+  const records = [
+    rec({ tool: 'desktop', action: 'open', path: 'C:\\Windows\\System32\\notepad.exe' } as any),
+    rec({ tool: 'desktop', action: 'open' } as any),
+    rec({ tool: 'desktop', action: 'type', text: 'ORD-1001', x: 300, y: 200 } as any),
+    rec({ tool: 'desktop', action: 'type', text: 'ORD-1002', x: 300, y: 220 } as any),
+  ];
+  const draft = distillAutoDraft(records as any);
+  assert.deepEqual(draft.steps[0], { open: 'C:\\Windows\\System32\\notepad.exe' });
+  assert.equal(draft.steps.some(step => 'open' in step && (step as { open: string }).open === 'open'), false);
+});

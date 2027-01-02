@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>ECU 浏览器桥接</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 14px;
+      font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+      font-size: 12px;
+      color: #0f172a;
+      background: #f8fafc;
+    }
+    h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #e2e8f0; color: #334155; }
+    .badge.ok { background: #dcfce7; color: #166534; }
+    .badge.warn { background: #fef3c7; color: #92400e; }
+    .badge.err { background: #fee2e2; color: #991b1b; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    .label { font-weight: 600; margin-bottom: 6px; color: #334155; }
+    .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+    input[type="number"], input[type="password"] {
+      flex: 1; min-width: 0; padding: 5px 7px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px;
+    }
+    button {
+      padding: 5px 9px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 12px;
+    }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button.active { background: #dbeafe; border-color: #2563eb; color: #1e40af; font-weight: 600; }
+    button.danger { background: #dc2626; border-color: #dc2626; color: #fff; width: 100%; font-weight: 600; padding: 7px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .hint { color: #64748b; font-size: 11px; line-height: 1.4; }
+    .err-text { color: #b91c1c; font-size: 11px; margin-top: 4px; }
+    .seg { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>ECU 浏览器桥接</span>
+    <span id="connBadge" class="badge">未连接</span>
+  </h1>
+
+  <!-- 1. 连接状态与配对码 -->
+  <div class="card">
+    <div class="label">1. 本机配对连接（127.0.0.1）</div>
+    <div class="row">
+      <input id="portInput" type="number" min="1" max="65535" placeholder="端口" />
+      <button id="connectBtn" class="primary">连接</button>
+    </div>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="一次性配对码（从 DSH 设置页复制）" />
+    </div>
+    <div id="connHint" class="hint">仅连接本机回环地址；配对信息仅保存在当前会话内存。</div>
+    <div id="errorText" class="err-text" hidden></div>
+  </div>
+
+  <!-- 2. 当前标签页授权开关 -->
+  <div class="card">
+    <div class="label">2. 当前标签页授权（默认 30 分钟）</div>
+    <div id="tabTitle" class="hint" style="margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">读取中…</div>
+    <div class="seg">
+      <button id="btnNone" data-access="none">未授权</button>
+      <button id="btnRo" data-access="readonly">仅只读</button>
+      <button id="btnRw" data-access="readwrite">允许读写</button>
+    </div>
+    <div id="tabStatus" class="hint" style="margin-top:6px;"></div>
+    <div class="row" style="margin-top:6px;margin-bottom:0;">
+      <button id="revokeBtn" style="flex:1;" hidden>立即收回</button>
+      <button id="resumeBtn" style="flex:1;" hidden>解除隐私幕布</button>
+    </div>
+  </div>
+
+  <!-- 3. 全局急停 / 隐私幕布 -->
+  <button id="haltBtn" class="danger">全局急停 / 开启隐私幕布</button>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
