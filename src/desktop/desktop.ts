@@ -23,6 +23,20 @@ export type Desktop = ReturnType<typeof createDesktop>;
 /** Shipped with the plugin: opens a document in a managed WinForms window when Windows has no default program. */
 export const DOCUMENT_VIEWER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'document-viewer.ps1');
 
+/** Best-effort Windows system directory lookup for safe simple executable names (no paths, spaces, or metacharacters). */
+export function resolveSystemExecutable(name: string, env: NodeJS.ProcessEnv = process.env, exists: (file: string) => boolean = existsSync): string | undefined {
+  const trimmed = String(name ?? '').trim();
+  if (!/^[a-z0-9_-]+(?:\.exe)?$/i.test(trimmed)) return undefined;
+  const fileName = trimmed.toLowerCase().endsWith('.exe') ? trimmed : `${trimmed}.exe`;
+  const systemRoot = env['SystemRoot'] || env['WINDIR'];
+  if (!systemRoot) return undefined;
+  for (const dir of [join(systemRoot, 'System32'), systemRoot]) {
+    const candidate = join(dir, fileName);
+    if (exists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 /**
  * A window that went away between steps (closed, minimized, into the tray): still named by the tools, but there is
  * nothing left to picture. Only the uia path treats it as a finished action; every other action still reports it.
@@ -664,7 +678,19 @@ export function createDesktop(deps: {
     const apps = ((await call('apps')).apps as { name: string; appId: string }[] | undefined) ?? [];
     const wanted = name.toLowerCase();
     const app = apps.find(entry => entry.name.toLowerCase() === wanted) ?? apps.find(entry => entry.name.toLowerCase().includes(wanted));
-    if (!app) throw new Error(`找不到叫「${name}」的程序：开着的窗口、托盘图标和开始菜单里都没有。不带 app 调 desktop open 看看开着哪些`);
+    if (!app) {
+      // Safe fallback for built-in Windows executables (e.g. `notepad`, `calc`) when localized Start menu names differ.
+      const sysExe = resolveSystemExecutable(name);
+      if (sysExe) {
+        const exe = sysExe.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
+        if (await running(exe)) throw new Error(`${name} 开着，但没有窗口，托盘里也找不到它的图标；再启动会多开一个，所以不启动。请用户把它打开。`);
+        await call('launch', { path: sysExe, args: '' });
+        const windows = await appear(name, exe, before);
+        if (!windows.length) throw new Error(`${name} 启动了，但 ${appearMs / 1000} 秒内没有出现窗口`);
+        return { windows, told: `${name} 没开，已从系统目录启动；${await giveBack(foreground)}\n` };
+      }
+      throw new Error(`找不到叫「${name}」的程序：开着的窗口、托盘图标和开始菜单里都没有。不带 app 调 desktop open 看看开着哪些`);
+    }
     const exe = executable(app.appId);
     if (exe && await running(exe)) throw new Error(`${app.name} 开着，但没有窗口，托盘里也找不到它的图标；再启动会多开一个，所以不启动。请用户把它打开。`);
     await call('launch', { appId: app.appId });
@@ -1051,7 +1077,13 @@ export function createDesktop(deps: {
       if (at) await call('click', { hwnd: current().hwnd, ...at, right: false, count: 1 });
       await call('type', { hwnd: current().hwnd, text: input.text, delay: input.stream === true ? 45 : 0 });
       if (input.submit) await call('key', { hwnd: current().hwnd, vk: VK.return, modifiers: [] });
-      return after(input.submit ? '已输入并回车。' : '已输入。', at, input.quiet === true, input.observe);
+      return after(
+        (input.submit ? '已输入并回车。' : '已输入。')
+        + (at ? '' : '（未指定 x、y；后台模式若目标编辑区未获焦点可能未写入，请看截图确认或传 x、y 先点编辑区，也可改用 uia setValue。）'),
+        at,
+        input.quiet === true,
+        input.observe,
+      );
     },
     // The user's shared text buffer: get is passive; set replaces what they copied; paste drops it into the window's
     // focused control. None of these moves the real pointer or takes the foreground.

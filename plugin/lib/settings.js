@@ -5,6 +5,7 @@
  * src/appearance.ts、src/policies.ts 逐一对应，保证插件写出去的文件就是
  * 服务器读到的规范值。
  */
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -546,4 +547,33 @@ export function atomicWriteJson(file, value) {
     }
     throw error;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 日常浏览器桥接（v0.10.0 MV3 扩展）偏好：默认关闭、默认禁止 page_eval、30 分钟 TTL
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_BROWSER_BRIDGE = {
+  enabled: false,
+  allowEval: false,
+  ttlMinutes: 30,
+  pairingToken: '',
+  halted: false,
+};
+
+export function generateBridgePairingToken() {
+  return randomBytes(24).toString('base64url');
+}
+
+export function normalizeBrowserBridgePref(raw) {
+  const src = obj(raw);
+  return {
+    enabled: flag(src.enabled, DEFAULT_BROWSER_BRIDGE.enabled),
+    allowEval: flag(src.allowEval, DEFAULT_BROWSER_BRIDGE.allowEval),
+    ttlMinutes: int(src.ttlMinutes, DEFAULT_BROWSER_BRIDGE.ttlMinutes, 1, 240),
+    pairingToken: typeof src.pairingToken === 'string' && src.pairingToken.trim()
+      ? src.pairingToken.trim().slice(0, 128)
+      : '',
+    halted: flag(src.halted, DEFAULT_BROWSER_BRIDGE.halted),
+  };
 }

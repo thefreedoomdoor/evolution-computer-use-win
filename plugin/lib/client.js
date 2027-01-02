@@ -3189,6 +3189,18 @@ window.__ModuleLoader__.load({
       const [portInput, setPortInput] = react.useState('');
 
       const browserSource = (status && status.browserSource) || { source: 'bundled', systemFallback: false, bridge: { port: 9222, tabId: '' }, bridgeConsent: null };
+      const browserBridge = (status && status.browserBridge) || {
+        enabled: false,
+        allowEval: false,
+        ttlMinutes: 30,
+        pairingToken: '',
+        running: false,
+        connected: false,
+        halted: false,
+        port: null,
+        authorizedTabs: [],
+        extensionDir: 'bridge-ext',
+      };
       const browserSourceValue = browserSource.source === 'system-bridge' ? 'system-bridge' : 'bundled';
       const bridge = browserSource.bridge || {};
       const portText = portInput !== '' ? portInput : String(bridge.port ? bridge.port : 9222);
@@ -3590,12 +3602,13 @@ window.__ModuleLoader__.load({
 
       const handoff = status && status.handoff ? status.handoff : null;
       const handoffActive = Boolean(handoff);
+      const bridgePolling = Boolean(browserBridge && browserBridge.enabled);
 
       react.useEffect(() => {
-        if (!handoffActive) return undefined;
+        if (!handoffActive && !bridgePolling) return undefined;
         const timer = setInterval(() => { load(false); }, 2000);
         return () => clearInterval(timer);
-      }, [handoffActive]);
+      }, [handoffActive, bridgePolling]);
 
       const checks = status && Array.isArray(status.checks) ? status.checks : [];
       const browser = status && status.browser ? status.browser : null;
@@ -3621,6 +3634,9 @@ window.__ModuleLoader__.load({
             {
               role: 'status',
               style: Object.assign({}, cardStyle, {
+                position: 'sticky',
+                top: 0,
+                zIndex: 20,
                 borderColor: 'var(--dsw-alias-state-warning, #e0a33b)',
                 background: 'var(--dsw-alias-bg-layer-2, rgba(224,163,59,.12))',
               }),
@@ -3658,6 +3674,264 @@ window.__ModuleLoader__.load({
         color: '#ffffff',
         borderColor: 'var(--dsw-alias-state-error-primary, #e5484d)',
       };
+
+      const patchBrowserBridge = (nextBridge) => {
+        if (!nextBridge) return;
+        setStatus((prev) => prev ? Object.assign({}, prev, { browserBridge: nextBridge }) : prev);
+      };
+
+      const updateBrowserBridgeConfig = (patch) => {
+        if (working) return;
+        setWorking('ext-bridge-config');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/config', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              patchBrowserBridge(data.browserBridge);
+              setMessage(data.message || '已更新日常浏览器桥接设置。');
+            } else {
+              setError(data.message || '更新日常浏览器桥接失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const rotateBridgeToken = () => {
+        if (working) return;
+        setWorking('ext-bridge-token');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/token/rotate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              patchBrowserBridge(data.browserBridge);
+              setMessage(data.message || '已重置一次性配对码。');
+            } else {
+              setError(data.message || '重置配对码失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const revokeExtBridgeTab = (tabId) => {
+        if (working || !tabId) return;
+        setWorking('ext-bridge-revoke');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/revoke', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ tabId: tabId }),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              patchBrowserBridge(data.browserBridge);
+              setMessage(data.message || '已请求收回标签页授权。');
+            } else {
+              setError(data.message || '收回授权失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const haltExtBridge = () => {
+        if (working) return;
+        setWorking('ext-bridge-halt');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/halt', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              patchBrowserBridge(data.browserBridge);
+              setMessage(data.message || '已触发全局急停。');
+            } else {
+              setError(data.message || '触发急停失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const clearHaltExtBridge = () => {
+        if (working) return;
+        setWorking('ext-bridge-clear-halt');
+        setError('');
+        setMessage('');
+        fetchJson(API + '/browser/bridge/clear-halt', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        })
+          .then((result) => {
+            if (!alive.current) return;
+            const data = result.data || {};
+            if (data.ok) {
+              patchBrowserBridge(data.browserBridge);
+              setMessage(data.message || '已解除急停。');
+            } else {
+              setError(data.message || '解除急停失败（HTTP ' + result.status + '）');
+            }
+          })
+          .catch(() => { if (alive.current) setError('请求失败：本机接口没有响应'); })
+          .finally(() => { if (alive.current) setWorking(''); });
+      };
+
+      const copyBridgeToken = () => {
+        const value = browserBridge && browserBridge.pairingToken ? String(browserBridge.pairingToken) : '';
+        if (!value) return;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(value).then(
+              () => { if (alive.current) setMessage('已复制一次性配对码。'); },
+              () => { if (alive.current) setMessage('请手动选中并复制配对码。'); }
+            );
+            return;
+          }
+        } catch { /* ignore */ }
+        setMessage('请手动选中并复制配对码。');
+      };
+
+      const browserBridgeTabs = Array.isArray(browserBridge.authorizedTabs) ? browserBridge.authorizedTabs : [];
+      const browserBridgeCard = h(
+        Card,
+        null,
+        h(CardTitle, null, '日常浏览器桥接（MV3 扩展）'),
+        h('div', { style: hintStyle }, '默认关闭。开启后通过本机回环（127.0.0.1）与轻量 MV3 扩展配对，仅暴露你显式授权的单个标签页；默认只读，无痕窗口永不接入，密码/OTP/支付控件会拦截并触发人工接管。'),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(browserBridge.enabled),
+            disabled: busy,
+            onChange: (event) => updateBrowserBridgeConfig({ enabled: Boolean(event.target.checked) }),
+          }),
+          '启用日常浏览器桥接（MV3 扩展）'
+        ),
+        h(
+          'div',
+          { style: hintStyle },
+          '状态：' + (
+            browserBridge.halted
+              ? '已急停（全部授权已收回）'
+              : browserBridge.running
+                ? ('运行中 · 127.0.0.1:' + browserBridge.port + (browserBridge.connected ? '（扩展已连接）' : '（等待扩展连接）'))
+                : (browserBridge.enabled ? '已开启配置（待 MCP 桥接服务启动监听端口）' : '未开启')
+          )
+        ),
+        browserBridge.enabled
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h(
+                'div',
+                { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                h('span', { style: labelStyle }, '配对码'),
+                h('input', {
+                  type: 'text',
+                  readOnly: true,
+                  value: browserBridge.pairingToken || '',
+                  style: Object.assign({}, boxStyle, { flex: '1 1 180px', fontFamily: 'monospace', fontSize: '11px' }),
+                }),
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy || !browserBridge.pairingToken,
+                  onClick: copyBridgeToken,
+                }, '复制'),
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle,
+                  disabled: busy,
+                  onClick: rotateBridgeToken,
+                }, working === 'ext-bridge-token' ? '重置中…' : '重置配对码')
+              ),
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(browserBridge.allowEval),
+                  disabled: busy,
+                  onChange: (event) => updateBrowserBridgeConfig({ allowEval: Boolean(event.target.checked) }),
+                }),
+                '允许在「允许读写」标签页执行 page_eval（高级，默认关闭）'
+              ),
+              h('div', { style: { fontSize: '12px', fontWeight: 600, marginTop: '2px' } }, '已授权标签页（' + browserBridgeTabs.length + '）'),
+              browserBridgeTabs.length
+                ? h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    browserBridgeTabs.map((item) =>
+                      h(
+                        'div',
+                        { key: item.id, style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '11px', padding: '4px 6px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2))' } },
+                        h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                          (item.locked ? '[已锁定] ' : item.access === 'readwrite' ? '[读写] ' : '[只读] ')
+                          + (item.title || item.origin || item.id)
+                          + (item.origin ? ' · ' + item.origin : '')
+                        ),
+                        h('button', {
+                          type: 'button',
+                          style: buttonStyle,
+                          disabled: busy,
+                          onClick: () => revokeExtBridgeTab(item.id),
+                        }, '立即收回')
+                      )
+                    )
+                  )
+                : h('div', { style: hintStyle }, '暂无已授权标签页。在 Edge/Chrome 打开扩展弹窗，为当前标签页点选「仅只读」或「允许读写」。'),
+              h(
+                'div',
+                { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '2px' } },
+                h('button', {
+                  type: 'button',
+                  style: Object.assign({}, buttonStyle, { color: 'var(--dsw-alias-state-danger, #e06c75)' }),
+                  disabled: busy,
+                  onClick: haltExtBridge,
+                }, working === 'ext-bridge-halt' ? '急停中…' : '全局急停 / 收回全部'),
+                browserBridge.halted
+                  ? h('button', {
+                      type: 'button',
+                      style: buttonStyle,
+                      disabled: busy,
+                      onClick: clearHaltExtBridge,
+                    }, working === 'ext-bridge-clear-halt' ? '解除中…' : '解除急停')
+                  : null
+              ),
+              h('div', { style: hintStyle }, '离线加载指引：打开 edge://extensions 或 chrome://extensions → 开启「开发者模式」→ 「加载解压缩的扩展」选择 ' + (browserBridge.extensionDir || 'bridge-ext') + '。')
+            )
+          : null
+      );
 
       const browserSourceCard = h(
         Card,
@@ -3946,6 +4220,7 @@ window.__ModuleLoader__.load({
           )
         ),
         browserSourceCard,
+        browserBridgeCard,
         conflictsCard,
         lastSelftest
           ? h(

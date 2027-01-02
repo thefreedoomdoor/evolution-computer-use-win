@@ -40,7 +40,10 @@ export type DesktopHands = Pick<Desktop, 'act'> & {
 };
 
 export interface ToolsDeps {
-  browser: Pick<Browser, 'run'> & Partial<Pick<Browser, 'tabs' | 'switchTab' | 'closePage'>>; library: ProcedureLibrary;
+  browser: Pick<Browser, 'run'> & Partial<Pick<Browser, 'tabs' | 'switchTab' | 'closePage'>> & {
+    open?(url: string, signal?: AbortSignal): Promise<void>;
+    activeBridgeTab?(): string | null;
+  }; library: ProcedureLibrary;
   /** Where what procedures read as messages is filed; without one the rows are only returned. */
   messages?: MessageSink;
   /** 会话污点跟踪：读过不受信任内容后保存 risky 操作要落草稿。 */
@@ -141,14 +144,26 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
   };
   const page: ToolSpec[] = [
     defineTool({ name: 'page_open', description: '在内置 Chromium 无头浏览器里打开一个地址（浏览器没开会先启动它，独立 profile，不打开、不触碰用户日常浏览器，不用用户的鼠标键盘），返回页面上的元素和文字，同 page_read。要扫码登录时用 page_shot 把二维码截给用户；登录态会留在专用 profile 里。只在需要 agent 专用浏览器时用；用户明确要求从子会话打开浏览器或网页时，改用 desktop 的 open(url=...)。', parameters: { url: { type: 'string', required: true }, reason: REASON },
-      execute: async ({ url }) => { if (!isWebAddress(url)) throw new Error(WEB_ONLY); return run(async p => { await p.open(url); const text = (await p.read()) + dialogNote(p); await markPageRead(p, 'page_open'); return text; }); } }),
+      execute: async ({ url }) => {
+        if (!isWebAddress(url)) throw new Error(WEB_ONLY);
+        if (deps.browser.open) await deps.browser.open(url);
+        return run(async p => {
+          if (!deps.browser.open) await p.open(url);
+          const text = (await p.read()) + dialogNote(p);
+          await markPageRead(p, 'page_open');
+          return text;
+        });
+      } }),
     ...(deps.browser?.tabs && deps.browser?.switchTab ? [
       defineTool({ name: 'page_tabs', description: '列出浏览器里开着的标签页（包括网页自己弹出的新窗口），按它们所在的窗口分组，标出当前在操作的那个；再用 page_switch 切过去。', parameters: { reason: REASON },
         execute: async () => {
           const tabs = await deps.browser.tabs!();
           if (!tabs.length) return '浏览器里没有标签页。';
           const arranged = arrangeTabs(tabs as TabInfo[]);
-          const line = (tab: TabInfo, n: number) => `${n}. ${tab.current ? '【当前】' : ''}${tab.title} · ${tab.url}`;
+          const line = (tab: TabInfo & { bridge?: boolean; access?: string }, n: number) => {
+            const bridgeTag = tab.bridge ? (tab.access === 'readwrite' ? '[桥接·读写] ' : '[桥接·只读] ') : '';
+            return `${n}. ${tab.current ? '【当前】' : ''}${bridgeTag}${tab.title} · ${tab.url}`;
+          };
           // 浏览器没给任何窗口信息：扁平列表 + 一句降级说明，序号仍与 page_switch 一致。
           if (arranged.length === 1 && arranged[0]!.win === undefined) {
             return arranged[0]!.tabs.map((tab, i) => line(tab, i + 1)).join('\n') + '\n（浏览器没给窗口分组，按标签顺序列出；page_switch 用上面的序号）';
@@ -227,10 +242,12 @@ export function computerTools(deps: ToolsDeps): ToolSpec[] {
           if (mode !== 'none' && typeof p.shotOverlay === 'function') { const over = await p.shotOverlay({ overlay: mode }); await markPageRead(p, 'page_shot'); return { ...over, applied: true }; }
           const shot = await p.shot(); await markPageRead(p, 'page_shot'); return { png: shot, text: '', applied: false };
         }, true);
-        const base = out.applied && mode === 'som' ? '这是专用浏览器当前页面的截图（[] 内是编号，直接用 page_read 的 ref 或 page_click(ref)）。'
-          : out.applied && mode === 'grid' ? '这是专用浏览器当前页面的截图（叠加 12×8 网格：列 A–L，行 1–8）。'
-          : mode !== 'none' ? `这是专用浏览器当前页面的截图（当前页面来源不支持 ${mode} 叠加，已按原图返回；编号/网格未叠加）。`
-          : '这是专用浏览器当前页面的截图。';
+        const isBridge = Boolean(deps.browser.activeBridgeTab?.());
+        const subject = isBridge ? '日常浏览器授权标签页' : '专用浏览器';
+        const base = out.applied && mode === 'som' ? `这是${subject}当前页面的截图（[] 内是编号，直接用 page_read 的 ref 或 page_click(ref)）。`
+          : out.applied && mode === 'grid' ? `这是${subject}当前页面的截图（叠加 12×8 网格：列 A–L，行 1–8）。`
+          : mode !== 'none' ? `这是${subject}当前页面的截图（当前页面来源不支持 ${mode} 叠加，已按原图返回；编号/网格未叠加）。`
+          : `这是${subject}当前页面的截图。`;
         return { text: out.text ? `${base}\n${out.text}` : base, images: [{ data: out.png, mediaType: 'image/png' }] };
       } }),
     defineTool({ name: 'page_eval', description: '在当前页面里执行一段 JS 函数体（必须写 return 返回能转成 JSON 的值，不要传未调用的 () => ...），只在专用浏览器的页面里。它读不到本机文件，但能读到这个页面的 DOM、cookie、localStorage，并能以这个专用浏览器里已登录的身份发请求——只在自己信任的站点用，别把敏感账号登录在这个 profile 里。十秒超时，结果截到 2000 字。', parameters: { script: { type: 'string', required: true }, reason: REASON },

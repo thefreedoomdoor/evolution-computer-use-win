@@ -5,6 +5,8 @@ import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
 import { Faults, errorText, extractErrorCode } from './shared/faults.ts';
 import { createBrowser, type Browser } from './browser/browser.ts';
+import { createBridgeHost } from './browser/bridgeHost.ts';
+import { createBrowserRouter } from './browser/router.ts';
 import { createProcedureLibrary } from './procedures/library.ts';
 import { createJsonlSink, type MessageSink } from './procedures/messages.ts';
 import { createRoutines } from './procedures/routines.ts';
@@ -252,7 +254,14 @@ export function createComputerUse(options: ComputerUseOptions) {
     onPrivacy: active => { if (active) { setOverlayActive(false); clearSessionIdle(); } },
   });
   const library = createProcedureLibrary(options.proceduresDir ?? join(options.dataDir, 'procedures'), { faults });
-  const browser = options.browser ?? createBrowser({ dataDir: options.dataDir, profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults });
+  const bridgeHost = options.browser ? undefined : createBridgeHost({ dataDir: options.dataDir });
+  const browser = options.browser ?? createBrowserRouter({
+    bundled: createBrowser({ dataDir: options.dataDir, profileDir: options.profileDir ?? join(options.dataDir, 'browser'), faults }),
+    getBroker: () => bridgeHost?.broker(),
+    taint,
+    handoff,
+  }) as unknown as Browser;
+  bridgeHost?.start();
   const messages = options.messages === false ? undefined : options.messages ?? createJsonlSink(join(options.dataDir, 'messages.jsonl'));
   const routines = createRoutines({ library, browser });
   const companion = () => options.name?.trim() || 'DSH';
@@ -1339,7 +1348,7 @@ export function createComputerUse(options: ComputerUseOptions) {
     show: () => browser.show(),
     /** Uninstall/explicit cleanup: kill the managed browser tree and remove its isolated profile/cache. */
     cleanupBrowser: () => { if (typeof (browser as unknown as { cleanup?: () => void }).cleanup === 'function') (browser as unknown as { cleanup: () => void }).cleanup(); },
-    stop: () => { overlayActive = false; void closeBrowserBanner(); stopSessionStartupGuard(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
+    stop: () => { overlayActive = false; void closeBrowserBanner(); stopSessionStartupGuard(); void bridgeHost?.stop(); browser.stop(); void stopSession('exit').catch(() => {}); stopDesktop(); library.clearFaults(); faults.clear('computer', 'desktop', 'foreground-mode'); },
   };
 }
 /** 去掉 URL 查询串与片段，避免把 token/code 等凭据写进审计 action。 */

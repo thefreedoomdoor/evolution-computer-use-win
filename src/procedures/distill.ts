@@ -339,7 +339,10 @@ function inputTextOf(action: RawAction): string | undefined {
 
 function openTargetOf(action: RawAction): string {
   if (action.surface === 'page') return str(action.fields.url) || firstToken(actionRemainder(action.record));
-  return str(action.fields.open) || str(action.fields.app) || firstToken(actionRemainder(action.record));
+  const explicit = str(action.fields.open) || str(action.fields.app) || str(action.fields.path);
+  if (explicit) return explicit;
+  const fallback = firstToken(actionRemainder(action.record));
+  return fallback && fallback.toLowerCase() !== 'open' ? fallback : '';
 }
 
 function outwardOf(action: RawAction): boolean {

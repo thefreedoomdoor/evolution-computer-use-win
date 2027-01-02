@@ -33,10 +33,12 @@ import {
   atomicWriteJson,
   ensureDir,
   fontFileName,
+  generateBridgePairingToken,
   isFreeFamily,
   legacyOverlayFromAppearance,
   legacyOverlayFromConfig,
   mergeAppearance,
+  normalizeBrowserBridgePref,
   normalizeLegacyOverlay,
   normalizePolicies,
   parseAppearance,
@@ -1300,6 +1302,7 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       browserInstall: browserInstallSnapshot(),
       autoInstall: readAutoInstallPref(),
       browserSource: (() => { const pref = readBrowserPref(); return { source: pref.source, systemFallback: pref.systemFallback, bridge: pref.bridge, bridgeConsent: pref.bridgeConsent }; })(),
+      browserBridge: readBrowserBridgeStatus(),
       proceduresDrafts: listDraftProcedures().length,
       handoff: readHandoffState(),
       conflicts: detectConflicts(),
@@ -1980,6 +1983,187 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
     writeJson(res, 200, { ok: true, tabId: next.bridge.tabId, message: '已断开只读桥接（保留端口设置）。' });
   }
 
+  // ---- v0.10.0 日常浏览器桥接（MV3 扩展 + 回环 Broker）配置与状态 ----
+  const BROWSER_BRIDGE_FILE = join(dataDir, 'browser-bridge.json');
+  const BRIDGE_PORT_FILE = join(dataDir, 'bridge-port.json');
+  const BRIDGE_STATE_FILE = join(dataDir, 'bridge-state.json');
+  const BRIDGE_CONTROL_FILE = join(dataDir, 'bridge-control.json');
+  const BRIDGE_EXT_DIR = join(REPO_ROOT, 'bridge-ext');
+
+  function readBrowserBridgePref() {
+    return normalizeBrowserBridgePref(readJsonFile(BROWSER_BRIDGE_FILE));
+  }
+  function writeBrowserBridgePref(patch) {
+    const current = readBrowserBridgePref();
+    const next = normalizeBrowserBridgePref({ ...current, ...(patch && typeof patch === 'object' ? patch : {}) });
+    if (next.enabled && !next.pairingToken) {
+      next.pairingToken = generateBridgePairingToken();
+    }
+    atomicWriteJson(BROWSER_BRIDGE_FILE, { version: 1, ...next });
+    return next;
+  }
+  function isPidAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; } catch (err) { return Boolean(err && err.code === 'EPERM'); }
+  }
+  function targetBrokerPid() {
+    const portInfo = readJsonIfAny(BRIDGE_PORT_FILE);
+    const pid = portInfo && Number.isSafeInteger(portInfo.pid) && portInfo.pid > 0 ? portInfo.pid : null;
+    return pid && isPidAlive(pid) ? pid : undefined;
+  }
+  function readBrowserBridgeStatus() {
+    const pref = readBrowserBridgePref();
+    const portInfo = readJsonIfAny(BRIDGE_PORT_FILE);
+    const stateInfo = readJsonIfAny(BRIDGE_STATE_FILE);
+    const portPidAlive = Boolean(portInfo && Number.isSafeInteger(portInfo.pid) && isPidAlive(portInfo.pid));
+    const port = portInfo && portInfo.host === '127.0.0.1' && Number.isSafeInteger(portInfo.port) && portPidAlive ? portInfo.port : null;
+    // Prefer pref.pairingToken so rotating the token immediately reflects the authoritative value in UI
+    // before the broker consumes bridge-control.json and adopts the exact same token.
+    const pairingToken = pref.pairingToken
+      || (portInfo && typeof portInfo.pairingToken === 'string' ? portInfo.pairingToken : '');
+    const nowMs = Date.now();
+    const authorizedTabs = stateInfo && Array.isArray(stateInfo.tabs)
+      ? stateInfo.tabs.filter(item => {
+          if (!item || typeof item.id !== 'string') return false;
+          if (item.locked) return true;
+          if (item.access !== 'readonly' && item.access !== 'readwrite') return false;
+          if (item.expiresAt !== null && item.expiresAt !== undefined) {
+            const exp = typeof item.expiresAt === 'number' ? item.expiresAt : Date.parse(String(item.expiresAt));
+            if (Number.isFinite(exp) && exp <= nowMs) return false;
+          }
+          return true;
+        }).map(item => ({
+          id: String(item.id),
+          title: typeof item.title === 'string' ? item.title : '',
+          origin: typeof item.origin === 'string' ? item.origin : '',
+          access: item.access === 'readwrite' ? 'readwrite' : item.access === 'readonly' ? 'readonly' : 'none',
+          expiresAt: item.expiresAt || null,
+          locked: Boolean(item.locked),
+          lockedReason: typeof item.lockedReason === 'string' ? item.lockedReason : '',
+        }))
+      : [];
+    return {
+      enabled: pref.enabled,
+      allowEval: pref.allowEval,
+      ttlMinutes: pref.ttlMinutes,
+      pairingToken,
+      running: Boolean(port),
+      connected: Boolean(port && stateInfo && stateInfo.connected),
+      halted: Boolean(pref.halted || (stateInfo && stateInfo.halted)),
+      port,
+      authorizedTabs,
+      extensionDir: BRIDGE_EXT_DIR,
+    };
+  }
+  async function browserBridgeConfigRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'GET') {
+      writeJson(res, 200, { ok: true, browserBridge: readBrowserBridgeStatus() });
+      return;
+    }
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const patch = {};
+    if (typeof payload.enabled === 'boolean') patch.enabled = payload.enabled;
+    if (typeof payload.allowEval === 'boolean') patch.allowEval = payload.allowEval;
+    if (payload.ttlMinutes !== undefined) {
+      if (typeof payload.ttlMinutes !== 'number' || !Number.isFinite(payload.ttlMinutes)) {
+        writeJson(res, 400, { ok: false, message: 'ttlMinutes 必须是 1 到 240 的数字。' });
+        return;
+      }
+      patch.ttlMinutes = payload.ttlMinutes;
+    }
+    writeBrowserBridgePref(patch);
+    const snapshot = readBrowserBridgeStatus();
+    writeJson(res, 200, {
+      ok: true,
+      browserBridge: snapshot,
+      message: patch.enabled === true
+        ? '已开启日常浏览器桥接（MV3 扩展）。请复制配对码并在扩展弹窗完成连接。'
+        : patch.enabled === false
+          ? '已关闭日常浏览器桥接。'
+          : '已更新日常浏览器桥接设置。',
+    });
+  }
+  async function browserBridgeTokenRotateRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const token = generateBridgePairingToken();
+    const targetPid = targetBrokerPid();
+    writeBrowserBridgePref({ pairingToken: token });
+    atomicWriteJson(BRIDGE_CONTROL_FILE, {
+      version: 1,
+      action: 'rotateToken',
+      pairingToken: token,
+      ...(targetPid ? { targetPid } : {}),
+      at: new Date().toISOString(),
+    });
+    const stateInfo = readJsonIfAny(BRIDGE_STATE_FILE);
+    if (stateInfo && typeof stateInfo === 'object') {
+      atomicWriteJson(BRIDGE_STATE_FILE, { ...stateInfo, updatedAt: new Date().toISOString(), connected: false, tabs: [] });
+    }
+    writeJson(res, 200, { ok: true, pairingToken: token, browserBridge: readBrowserBridgeStatus(), message: '已重置一次性配对码并撤销旧授权，请在浏览器扩展重新配对。' });
+  }
+  async function browserBridgeRevokeRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const body = await readBody(req, SMALL_BODY);
+    if (!body.ok) { writeJson(res, body.status || 400, { ok: false, message: body.message }); return; }
+    const payload = body.value && typeof body.value === 'object' && !Array.isArray(body.value) ? body.value : {};
+    const tabId = typeof payload.tabId === 'string' && payload.tabId.trim() ? payload.tabId.trim() : '';
+    if (!tabId) { writeJson(res, 400, { ok: false, message: 'tabId 必须是非空字符串。' }); return; }
+    const targetPid = targetBrokerPid();
+    atomicWriteJson(BRIDGE_CONTROL_FILE, {
+      version: 1,
+      action: 'revoke',
+      tabId,
+      ...(targetPid ? { targetPid } : {}),
+      at: new Date().toISOString(),
+    });
+    const stateInfo = readJsonIfAny(BRIDGE_STATE_FILE);
+    if (stateInfo && Array.isArray(stateInfo.tabs)) {
+      const nextTabs = stateInfo.tabs.filter(item => item && String(item.id) !== tabId);
+      atomicWriteJson(BRIDGE_STATE_FILE, { ...stateInfo, updatedAt: new Date().toISOString(), tabs: nextTabs });
+    }
+    writeJson(res, 200, { ok: true, tabId, browserBridge: readBrowserBridgeStatus(), message: `已请求收回标签页 ${tabId} 的授权。` });
+  }
+  async function browserBridgeHaltRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const targetPid = targetBrokerPid();
+    writeBrowserBridgePref({ halted: true });
+    atomicWriteJson(BRIDGE_CONTROL_FILE, {
+      version: 1,
+      action: 'halt',
+      ...(targetPid ? { targetPid } : {}),
+      at: new Date().toISOString(),
+    });
+    const stateInfo = readJsonIfAny(BRIDGE_STATE_FILE);
+    if (stateInfo && typeof stateInfo === 'object') {
+      atomicWriteJson(BRIDGE_STATE_FILE, { ...stateInfo, updatedAt: new Date().toISOString(), halted: true, tabs: [] });
+    }
+    writeJson(res, 200, { ok: true, browserBridge: readBrowserBridgeStatus(), message: '已触发浏览器桥接全局急停，所有标签页授权已收回。' });
+  }
+  async function browserBridgeClearHaltRoute(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'POST') { writeJson(res, 405, { ok: false, message: 'method not allowed' }); return; }
+    const targetPid = targetBrokerPid();
+    writeBrowserBridgePref({ halted: false });
+    atomicWriteJson(BRIDGE_CONTROL_FILE, {
+      version: 1,
+      action: 'clearHalt',
+      ...(targetPid ? { targetPid } : {}),
+      at: new Date().toISOString(),
+    });
+    const stateInfo = readJsonIfAny(BRIDGE_STATE_FILE);
+    if (stateInfo && typeof stateInfo === 'object') {
+      atomicWriteJson(BRIDGE_STATE_FILE, { ...stateInfo, updatedAt: new Date().toISOString(), halted: false });
+    }
+    writeJson(res, 200, { ok: true, browserBridge: readBrowserBridgeStatus(), message: '已解除浏览器桥接急停，请在扩展弹窗重新授权标签页。' });
+  }
+
   const CONFLICT_PATTERNS = [/computer[-_]?use/i, /desktop[-_]?use/i, /gui[-_]?agent/i];
   const SELF_PLUGIN_NAMES = new Set(['evolution-computer-use-win', 'evolution-computer-use-win/plugin', 'evolution-desktop-mode', 'evolution-computer-use']);
   function resolveProfileDir() {
@@ -2085,6 +2269,11 @@ const BROWSER_INSTALL_TIMEOUT_MS = 1_800_000;
       { path: '/browser/bridge/tabs', handler: guarded(browserBridgeTabsRoute) },
       { path: '/browser/bridge/select', handler: guarded(browserBridgeSelectRoute) },
       { path: '/browser/bridge/disconnect', handler: guarded(browserBridgeDisconnectRoute) },
+      { path: '/browser/bridge/config', handler: guarded(browserBridgeConfigRoute) },
+      { path: '/browser/bridge/token/rotate', handler: guarded(browserBridgeTokenRotateRoute) },
+      { path: '/browser/bridge/revoke', handler: guarded(browserBridgeRevokeRoute) },
+      { path: '/browser/bridge/halt', handler: guarded(browserBridgeHaltRoute) },
+      { path: '/browser/bridge/clear-halt', handler: guarded(browserBridgeClearHaltRoute) },
       { path: '/conflicts/disable-self', handler: guarded(conflictsDisableSelfRoute) },
       { path: '/quick-selftest', handler: guarded(quickSelftestRoute) },
     ],

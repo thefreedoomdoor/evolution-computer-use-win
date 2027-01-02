@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Evolution Computer Use Bridge",
+  "short_name": "ECU Bridge",
+  "version": "0.10.0",
+  "description": "Lightweight loopback-only bridge allowing explicit per-tab read-only or read-write access for evolution-computer-use-win. Incognito is never allowed.",
+  "incognito": "not_allowed",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "ECU 浏览器桥接",
+    "default_popup": "popup.html"
+  }
+}

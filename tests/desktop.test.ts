@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { writeFileSync } from 'node:fs';
-import { createDesktop, SETTLE_MS } from '../src/desktop/desktop.ts';
+import { createDesktop, resolveSystemExecutable, SETTLE_MS } from '../src/desktop/desktop.ts';
 
 type Args = Record<string, unknown>;
 const WECHAT = { hwnd: 67996, pid: 14568, exe: 'Weixin', title: '微信', minimized: false, width: 1750, height: 1400 };
@@ -396,4 +396,22 @@ test('open with path honors observe=none and observe=delta with zero screenshots
   assert.equal(noneRes.image, undefined, 'observe=none must return 0 screenshots');
   assert.equal(noneRes.text, '已启动 C:\\demo\\Demo.exe；已绑定窗口「EVOCU Demo Window」。');
   assert.equal(s2.calls.some(([op]) => op === 'shot'), false);
+});
+
+test('resolveSystemExecutable resolves safe built-in names only and rejects traversal or shell metacharacters', () => {
+  const fakeExists = (file: string) => file.toLowerCase().endsWith('\\system32\\notepad.exe');
+  assert.equal(resolveSystemExecutable('notepad', { SystemRoot: 'C:\\Windows' }, fakeExists), 'C:\\Windows\\System32\\notepad.exe');
+  assert.equal(resolveSystemExecutable('notepad.exe', { SystemRoot: 'C:\\Windows' }, fakeExists), 'C:\\Windows\\System32\\notepad.exe');
+  assert.equal(resolveSystemExecutable('..\\notepad', { SystemRoot: 'C:\\Windows' }, fakeExists), undefined);
+  assert.equal(resolveSystemExecutable('notepad && calc', { SystemRoot: 'C:\\Windows' }, fakeExists), undefined);
+  assert.equal(resolveSystemExecutable('画图', { SystemRoot: 'C:\\Windows' }, fakeExists), undefined);
+});
+
+test('desktop type warns when x/y are omitted and stays concise when coordinates are provided', async () => {
+  const s = setup();
+  await s.desktop.act({ action: 'open', app: '微信' });
+  const withoutPos = await s.desktop.act({ action: 'type', text: 'abc', observe: 'none' });
+  assert.equal(withoutPos.text, '已输入。（未指定 x、y；后台模式若目标编辑区未获焦点可能未写入，请看截图确认或传 x、y 先点编辑区，也可改用 uia setValue。）');
+  const withPos = await s.desktop.act({ action: 'type', text: 'abc', x: 100, y: 100, observe: 'none' });
+  assert.equal(withPos.text, '已输入。');
 });
